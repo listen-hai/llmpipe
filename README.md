@@ -11,10 +11,21 @@ reason: spending a Claude Code subscription instead of paying per token again.
 ## Run
 
 ```bash
-cargo run
+cargo build --release && cp target/release/llmpipe ~/.local/bin/
+llmpipe install     # register with launchd, start now and at login
+llmpipe status
+```
+
+`install` `uninstall` `start` `stop` `restart` `status` `serve` — supervision,
+restart-on-crash and logging are launchd's; these subcommands only write the
+plist and call `launchctl`. `serve` runs in the foreground instead.
+
+```bash
 curl localhost:42069/v1/chat/completions -H 'content-type: application/json' \
   -d '{"model":"claude-sonnet-5","messages":[{"role":"user","content":"hi"}]}'
 ```
+
+macOS only — `install` writes a LaunchAgent. `serve` runs anywhere.
 
 `LLMPIPE_PORT` (42069) · `LLMPIPE_MAX_CONCURRENT` (4) · `LLMPIPE_TOKEN` (bearer
 auth, off by default) · `LLMPIPE_CWD` (`~/.llmpipe/cwd`)

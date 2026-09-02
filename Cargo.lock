@@ -342,6 +342,7 @@ dependencies = [
  "async-stream",
  "axum",
  "futures",
+ "libc",
  "serde",
  "serde_json",
  "tokio",

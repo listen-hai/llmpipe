@@ -1,4 +1,5 @@
 mod cli;
+mod service;
 mod openai;
 mod sentinel;
 mod transcript;
@@ -15,9 +16,49 @@ pub struct State {
     pub token: Option<String>,
 }
 
+fn main() {
+    let cmd = std::env::args().nth(1).unwrap_or_else(|| "serve".into());
+    let port = env_port();
+    let r = match cmd.as_str() {
+        "serve" => return serve(),
+        "install" => service::install(port),
+        "uninstall" => service::uninstall(),
+        "start" => service::start(),
+        "stop" => service::stop(),
+        "restart" => service::stop().and_then(|_| service::start()),
+        "status" => return service::status(port),
+        "-h" | "--help" | "help" => return usage(),
+        other => Err(format!("unknown command: {other}")),
+    };
+    if let Err(e) = r {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn usage() {
+    println!(
+        "llmpipe — OpenAI-compatible gateway over the claude CLI
+
+  serve       run in the foreground (default)
+  install     register as a launchd agent and start it
+  uninstall   unregister
+  start       start the registered agent
+  stop        stop it (survives KeepAlive)
+  restart     stop then start
+  status      registration, liveness, port, log path
+
+env: LLMPIPE_PORT LLMPIPE_MAX_CONCURRENT LLMPIPE_TOKEN LLMPIPE_CWD"
+    );
+}
+
+fn env_port() -> u16 {
+    std::env::var("LLMPIPE_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(42069)
+}
+
 #[tokio::main]
-async fn main() {
-    let port: u16 = std::env::var("LLMPIPE_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(42069);
+async fn serve() {
+    let port = env_port();
     // A dedicated empty dir keeps git status and the directory tree out of the
     // model's context, and keeps session jsonl files in one bucket.
     let cwd = std::env::var("LLMPIPE_CWD")

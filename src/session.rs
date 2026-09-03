@@ -192,6 +192,12 @@ pub fn sweep(cwd: &str, older_than: std::time::Duration) -> usize {
     removed
 }
 
+/// Remove every transcript for this cwd. Only for uninstall: these are the
+/// session index, so dropping them costs a full replay on the next request.
+pub fn purge(cwd: &str) -> usize {
+    sweep(cwd, std::time::Duration::ZERO)
+}
+
 fn exists(cwd: &str, sid: &str) -> bool {
     transcript(cwd, sid).is_some_and(|p| p.exists())
 }

@@ -23,14 +23,16 @@ pub struct State {
 fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_else(|| "serve".into());
     let port = env_port();
+    let cwd = work_dir();
     let r = match cmd.as_str() {
         "serve" => return serve(),
         "install" => service::install(port),
-        "uninstall" => service::uninstall(),
+        "uninstall" => service::uninstall(&cwd),
         "start" => service::start(),
         "stop" => service::stop(),
         "restart" => service::stop().and_then(|_| service::start()),
         "status" => return service::status(port),
+        "clean" => service::clean(&cwd),
         "-h" | "--help" | "help" => return usage(),
         other => Err(format!("unknown command: {other}")),
     };
@@ -51,10 +53,26 @@ fn usage() {
   stop        stop it (survives KeepAlive)
   restart     stop then start
   status      registration, liveness, port, log path
+  clean       trim the log and drop transcripts older than a day
 
 env: LLMPIPE_PORT LLMPIPE_MAX_CONCURRENT LLMPIPE_TOKEN LLMPIPE_CWD
      LLMPIPE_TIMEOUT_SECS LLMPIPE_MODEL LLMPIPE_KEEP_SESSIONS_SECS"
     );
+}
+
+/// A dedicated empty dir keeps git status and the directory tree out of the
+/// model's context, and puts every session file in one bucket.
+///
+/// Resolved, because the CLI names its transcript directory after the *resolved*
+/// cwd: an unresolved path (a symlink, a trailing slash, /tmp vs /private/tmp)
+/// makes every session lookup miss silently and replay in full forever. Every
+/// subcommand derives it the same way, or `clean` would sweep a directory the
+/// daemon is not using.
+fn work_dir() -> String {
+    let cwd = std::env::var("LLMPIPE_CWD")
+        .unwrap_or_else(|_| format!("{}/.llmpipe/cwd", std::env::var("HOME").unwrap_or_default()));
+    std::fs::create_dir_all(&cwd).expect("create work dir");
+    std::fs::canonicalize(&cwd).map(|p| p.to_string_lossy().into_owned()).unwrap_or(cwd)
 }
 
 fn env_port() -> u16 {
@@ -64,17 +82,7 @@ fn env_port() -> u16 {
 #[tokio::main]
 async fn serve() {
     let port = env_port();
-    // A dedicated empty dir keeps git status and the directory tree out of the
-    // model's context, and keeps session jsonl files in one bucket.
-    let cwd = std::env::var("LLMPIPE_CWD")
-        .unwrap_or_else(|_| format!("{}/.llmpipe/cwd", std::env::var("HOME").unwrap_or_default()));
-    std::fs::create_dir_all(&cwd).expect("create work dir");
-    // The CLI names its transcript directory after the resolved cwd, so an
-    // unresolved path here (a symlink, a trailing slash, /tmp vs /private/tmp)
-    // makes every session lookup miss silently and replay in full forever.
-    let cwd = std::fs::canonicalize(&cwd)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or(cwd);
+    let cwd = work_dir();
 
     check_cli_version();
 

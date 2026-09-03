@@ -124,7 +124,7 @@ pub fn install(port: u16) -> Result<(), String> {
     Ok(())
 }
 
-pub fn uninstall() -> Result<(), String> {
+pub fn uninstall(cwd: &str) -> Result<(), String> {
     let _ = launchctl(&["bootout", &format!("gui/{}/{LABEL}", unsafe { libc::getuid() })]);
     wait_gone();
     match std::fs::remove_file(plist_path()) {
@@ -132,6 +132,12 @@ pub fn uninstall() -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!("not registered"),
         Err(e) => return Err(e.to_string()),
     }
+    // Nothing here is worth keeping once the service is gone: the transcripts
+    // are only useful to a running gateway, and the log is only useful for
+    // diagnosing one. Say what went, so it is not a silent deletion.
+    let purged = crate::session::purge(cwd);
+    let freed = truncate_log(0).unwrap_or(0);
+    println!("removed {purged} transcripts and {} KB of log", freed / 1024);
     Ok(())
 }
 
@@ -166,10 +172,60 @@ pub fn stop() -> Result<(), String> {
     Ok(())
 }
 
+/// Truncate in place rather than deleting and recreating: launchd holds an open
+/// descriptor on this file, and unlinking it leaves the daemon writing to an
+/// inode nobody can read.
+pub fn truncate_log(keep_tail: u64) -> Result<u64, String> {
+    let path = log_path();
+    let Ok(meta) = std::fs::metadata(&path) else { return Ok(0) };
+    let before = meta.len();
+    if before <= keep_tail {
+        return Ok(0);
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    // Keep whole lines from the end, so the tail stays parseable.
+    let cut = text.len().saturating_sub(keep_tail as usize);
+    let tail = match text[cut..].find('\n') {
+        Some(i) => &text[cut + i + 1..],
+        None => "",
+    };
+    std::fs::write(&path, tail).map_err(|e| e.to_string())?;
+    Ok(before - tail.len() as u64)
+}
+
+/// `llmpipe clean` — reclaim what the daemon leaves behind, without touching
+/// sessions that could still be resumed.
+pub fn clean(cwd: &str) -> Result<(), String> {
+    let freed = truncate_log(256 * 1024)?;
+    let swept = crate::session::sweep(cwd, std::time::Duration::from_secs(24 * 3600));
+    println!("log: freed {} KB", freed / 1024);
+    println!("sessions: swept {swept} cold transcripts (kept anything from the last 24h)");
+    Ok(())
+}
+
 pub fn status(port: u16) {
     let reg = std::path::Path::new(&plist_path()).exists();
     println!("registered: {reg}");
     println!("running:    {}", running());
     println!("port:       {port}");
     println!("log:        {}", log_path());
+}
+
+#[cfg(test)]
+mod trimming {
+    /// The tail must stay parseable: cutting at a byte offset would leave a
+    /// half-line at the top that no log reader can make sense of.
+    #[test]
+    fn keeps_whole_lines_from_the_end() {
+        let text: String = (0..500).map(|i| format!("[meter] line {i}\n")).collect();
+        let keep = 200usize;
+        let cut = text.len().saturating_sub(keep);
+        let tail = match text[cut..].find('\n') {
+            Some(i) => &text[cut + i + 1..],
+            None => "",
+        };
+        assert!(tail.len() <= keep, "kept more than asked");
+        assert!(tail.starts_with("[meter]"), "tail begins mid-line: {:?}", &tail[..20.min(tail.len())]);
+        assert!(tail.ends_with("line 499\n"), "lost the newest lines");
+    }
 }

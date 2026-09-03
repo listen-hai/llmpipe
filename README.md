@@ -30,7 +30,7 @@ llmpipe install     # register with launchd, start now and at login
 llmpipe status
 ```
 
-`install` `uninstall` `start` `stop` `restart` `status` `serve` — supervision,
+`install` `uninstall` `start` `stop` `restart` `status` `clean` `serve` — supervision,
 restart-on-crash and logging are launchd's; these subcommands only write the
 plist and call `launchctl`. `serve` runs in the foreground instead.
 
@@ -47,6 +47,9 @@ One request leaves one transcript, and they are the session index rather than
 logs. Cold ones are swept at startup — past the cache TTL a transcript can no
 longer earn a hit, so nothing resumable is touched. `LLMPIPE_KEEP_SESSIONS_SECS`
 sets the cutoff (default 24h).
+
+`llmpipe clean` does the same sweep on demand and trims the log to its last
+256 KB. `uninstall` drops both entirely, since neither outlives the service.
 
 macOS only — `install` writes a LaunchAgent. `serve` runs anywhere.
 

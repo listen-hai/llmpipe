@@ -81,18 +81,44 @@ fn uuid_len(c: &[char]) -> Option<usize> {
     Some(i)
 }
 
-/// `YYYY-MM-DD` plus an optional `THH:MM:SS` tail.
+/// `YYYY-MM-DD` plus an optional `THH:MM[:SS[.frac]][Z|±HH:MM]` tail.
+/// `Z`, or `+HH:MM` / `-HH:MM`.
+fn offset_len(c: &[char]) -> usize {
+    let digits = |c: &[char], n: usize| c.len() >= n && c[..n].iter().all(char::is_ascii_digit);
+    if c.first() == Some(&'Z') {
+        return 1;
+    }
+    if matches!(c.first(), Some('+') | Some('-')) && digits(&c[1..], 2) && c.get(3) == Some(&':') && digits(&c[4..], 2) {
+        return 6;
+    }
+    0
+}
+
 fn ts_len(c: &[char]) -> Option<usize> {
     let digits = |c: &[char], n: usize| c.len() >= n && c[..n].iter().all(char::is_ascii_digit);
     if !(digits(c, 4) && c.get(4) == Some(&'-') && digits(&c[5..], 2) && c.get(7) == Some(&'-') && digits(&c[8..], 2)) {
         return None;
     }
     let mut i = 10;
-    if c.get(i) == Some(&'T') && digits(&c[i + 1..], 2) && c.get(i + 3) == Some(&':') {
+    // Each field is checked before it is consumed: skipping over the minutes
+    // without verifying them swallows whatever follows the colon.
+    if c.get(i) == Some(&'T') && digits(&c[i + 1..], 2) && c.get(i + 3) == Some(&':') && digits(&c[i + 4..], 2) {
         i += 6; // THH:MM
         if c.get(i) == Some(&':') && digits(&c[i + 1..], 2) {
             i += 3;
+            // Python's isoformat() emits microseconds, which differ on every
+            // call — the whole point of masking.
+            if c.get(i) == Some(&'.') {
+                let mut j = i + 1;
+                while j < c.len() && c[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > i + 1 {
+                    i = j;
+                }
+            }
         }
+        i += offset_len(&c[i..]);
     }
     Some(i)
 }
@@ -107,7 +133,17 @@ fn fingerprint(messages: &[Value], tools: &[Value], model: &str) -> String {
     h.update(normalize(&serde_json::to_string(tools).unwrap_or_default()).as_bytes());
     for m in messages {
         h.update([0]);
-        h.update(normalize(&serde_json::to_string(m).unwrap_or_default()).as_bytes());
+        let raw = serde_json::to_string(m).unwrap_or_default();
+        // Masking is for a client that stamps the current time or a request id
+        // into its framing, where the churn is noise. Applied to user content or
+        // tool results it erases real differences: two questions about different
+        // dates, or two records with different ids, would collapse onto one
+        // session and the second would resume the first one's conversation.
+        let is_framing = matches!(
+            m.get("role").and_then(Value::as_str),
+            Some("system") | Some("developer")
+        );
+        h.update(if is_framing { normalize(&raw) } else { raw }.as_bytes());
     }
     let d = h.finalize();
     let x = |a: usize, b: usize| -> String { d[a..b].iter().map(|v| format!("{v:02x}")).collect() };
@@ -206,6 +242,21 @@ mod tests {
         assert_ne!(fingerprint(&m, &[], "sonnet"), fingerprint(&m, &[json!({"n": 1})], "sonnet"));
     }
 
+    /// H1: masking every role means two different user questions collapse to
+    /// one session, and the second one resumes the first one's conversation.
+    #[test]
+    fn different_user_questions_must_not_collide() {
+        let a = json!({"role": "user", "content": "what happened on 2024-01-15?"});
+        let b = json!({"role": "user", "content": "what happened on 2024-02-20?"});
+        assert_ne!(fingerprint(&[a], &[], "sonnet"), fingerprint(&[b], &[], "sonnet"));
+
+        let c = json!({"role": "tool", "tool_call_id": "c1", "content": "record 7fd6ba36-e114-4108-af48-a1de9ba08b18"});
+        let d = json!({"role": "tool", "tool_call_id": "c1", "content": "record 966b855d-fee2-4bd9-9f38-83d9a28208e9"});
+        assert_ne!(fingerprint(&[c], &[], "sonnet"), fingerprint(&[d], &[], "sonnet"));
+    }
+
+    /// A client that stamps the time into its system prompt would otherwise miss
+    /// its own session on every single turn.
     #[test]
     fn timestamps_and_uuids_do_not_break_the_match() {
         let a = json!({"role": "system", "content": "now 2026-09-02T20:41:57 req 7fd6ba36-e114-4108-af48-a1de9ba08b18"});
@@ -324,5 +375,37 @@ mod collision {
             Plan::Fresh { .. } => {}
             Plan::Fork { parent, .. } => assert_ne!(parent, empty),
         }
+    }
+}
+
+#[cfg(test)]
+mod ts {
+    use super::*;
+
+    /// Advancing past a field without checking it eats whatever follows.
+    #[test]
+    fn malformed_minutes_are_not_swallowed() {
+        assert_eq!(normalize("2026-09-02T12:zz rest"), "<ts>T12:zz rest");
+        assert_eq!(normalize("2026-09-02T12:"), "<ts>T12:");
+    }
+
+    #[test]
+    fn fractional_seconds_and_offsets_are_masked() {
+        for s in [
+            "2026-09-02T12:00:00.123456+00:00",
+            "2026-09-02T12:00:00.123Z",
+            "2026-09-02T12:00:00Z",
+            "2026-09-02T12:00:00-07:00",
+            "2026-09-02T12:00:00",
+            "2026-09-02T12:00",
+            "2026-09-02",
+        ] {
+            assert_eq!(normalize(s), "<ts>", "{s}");
+        }
+    }
+
+    #[test]
+    fn a_masked_timestamp_does_not_eat_the_next_word() {
+        assert_eq!(normalize("at 2026-09-02T12:00:00.5Z ok"), "at <ts> ok");
     }
 }

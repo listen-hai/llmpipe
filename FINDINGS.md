@@ -603,7 +603,32 @@ attributes.
 This is the shape of bug unit tests cannot reach: the defect lives in the
 feedback loop between what the model is shown and what it then emits.
 
-### 9.3 Smaller ones
+### 9.3 Two different questions shared one session
+
+`normalize()` masks uuids and timestamps so a client that stamps either into its
+framing still matches its own session. It was applied to **every** message, not
+just the framing, so real differences were erased:
+
+```
+"what happened on 2024-01-15?"  and  "what happened on 2024-02-20?"
+  -> 36ce452a-3d32-b0a5-e24a-2358119d6b6a   (identical)
+```
+
+The second question would resume the first one's session, and the model would
+answer with the wrong conversation behind it. Tool results are worse: logs and
+API responses carry timestamps and ids constantly, so an agent querying two
+different records shared a session.
+
+Masking now applies only to `system` and `developer` messages, where the churn
+really is noise.
+
+Related, in the scanner itself: `ts_len` advanced past the minutes without
+checking they were digits, so `2026-09-02T12:zz rest` masked as `<ts> rest` and
+ate the following text. It also stopped before fractional seconds and offsets,
+which is where the churn actually lives — `datetime.now().isoformat()` produces
+microseconds that differ on every call.
+
+### 9.4 Smaller ones
 
 - `classify()` tested `"limit"` before `"too long"`, so a context overflow
   returned 429 and clients retried a request that can never fit.

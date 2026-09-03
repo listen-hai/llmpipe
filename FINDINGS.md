@@ -663,28 +663,16 @@ microseconds that differ on every call.
 - No timeout anywhere: a hung CLI held its semaphore slot forever.
 
 ## 10. Open questions
-- Can codex/agy be reframed as plain models? codex CAN fully replace its prompt
-  (`-c model_instructions_file=...`) and remove tools (`--disable shell_tool`
-  etc., 13310 → 4360 tokens), but trimming loses its cache hits and nets out
-  slightly more expensive. agy can only APPEND (custom agent markdown body); it
-  still self-reports as "Gemini 3.8 Flash built by Google" and keeps a
-  `manage_task` tool. Its `init.tools` event lists the global registry, not the
-  active set — do not trust it.
-- **Billing bucket may have moved.** Multiple projects report a 400 reading
-  "Third-party apps now draw from your extra usage, not your plan limits", and
-  cite Anthropic support saying Agent SDK / `claude -p` usage draws on a
-  separate monthly credit rather than subscription limits. Not reproduced here —
-  our `rate_limit_event` still reports `five_hour`/`seven_day` windows — but it
-  would change the economics of this whole project. Worth watching.
-- Policy: `code.claude.com/docs/en/legal-and-compliance` forbids paying for,
-  reselling or intermediating Claude usage on *end users'* behalf, and forbids
-  collecting or intermediating Claude.ai credentials — llmpipe does none of
-  these (unmodified official binary, own login, own machine). The same page
-  explicitly permits "an end user signing in to the unmodified Claude Code
-  binary with their own subscription", and scopes plan limits to "ordinary,
-  individual usage of Claude Code and the Agent SDK". The consumer terms
-  separately restrict access "through automated or non-human means... whether
-  through a bot, script, or otherwise" except via an API key. Single-user,
-  loopback-only, low-concurrency sits near the permitted end; exposing the port,
-  sharing it, or high concurrency moves toward the prohibited end. Not legal
-  advice.
+
+- **Billing bucket.** Several projects report a 400 reading "Third-party apps
+  now draw from your extra usage, not your plan limits", and cite Anthropic
+  support saying Agent SDK / `claude -p` usage draws on a separate monthly
+  credit. **Not the case here, measured** — see 5.2: six requests totalling 238k
+  tokens moved the session window 61% -> 63%, and `rate_limit_event` still
+  reports `five_hour` / `seven_day` rather than an overage bucket. Worth
+  re-checking if the CLI updates or the quota header starts reading differently.
+- **codex / agy** as alternative backends: measured and parked. See BACKENDS.md.
+  The one question that decides whether codex is worth building is requirement 5
+  — subscription or API credits.
+- **Policy** is written up separately in COMPLIANCE.md, with the clauses quoted
+  and the measured billing attribution alongside them.

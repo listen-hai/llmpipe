@@ -4,8 +4,14 @@ What a CLI must provide to sit behind llmpipe's OpenAI-compatible surface, and
 how far `codex` and `agy` get. `claude` is the reference: everything in the
 Requirement column is something it does, measured.
 
-Nothing here is implemented for codex or agy — this is the record of what an
-implementation would have to overcome.
+**Status: parked.** Neither backend is implemented and neither is being worked
+on. `claude` is the only shipped path. This file is the record of what an
+implementation would face if either is picked up later — the measurements are
+real, so a future attempt starts from evidence rather than from scratch.
+
+Before writing any code for these, the one open question is requirement 5 for
+codex: whether `codex exec` draws on a ChatGPT subscription or on API credits.
+That decides whether it is worth building at all, and it is a half-hour test.
 
 ## The five requirements
 

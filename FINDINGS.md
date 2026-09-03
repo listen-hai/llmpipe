@@ -311,10 +311,28 @@ native API has — the gateway cannot tell that call from a legitimate one. That
 residual is the client's tool-execution policy to gate, and it is the same
 whether the model is reached through llmpipe or the real API.
 
-**Not guarding — fence tracking.** A model legitimately emitting a call while
-discussing code inside a fenced block would break, trading a routine failure for
-a rare one. Declaw + name validation cover the gateway-introduced vectors
-without it.
+**A quoted example still becomes a call — measured, 1 prompt in 3.** Asked to
+show an example of the syntax in a code block, the model wrote the live sentinel
+inside a fence; the parser lifted it out, leaving an empty fence in `content` and
+emitting a real `get_weather(Paris)`. Two fixes were tried and both rejected.
+
+*Framing.* Telling the system prompt that the sentinel is not a syntax to
+demonstrate, and to write it spaced when quoting, made it **worse** — 1 of 3
+prompts misfired before, 2 of 3 after. Reverted.
+
+*Fence tracking.* Reading the raw model output confirms the false positive sits
+inside a fence and a real call sits outside one, so tracking fences would
+separate them as the model behaves today. Rejected anyway: nothing holds that
+habit fixed across prompts and versions, and the first real call emitted inside
+a fence would be swallowed — `finish_reason: "stop"`, no error, a stopped agent
+loop, the same shape as the hardest defect in the review. A markdown crate does
+not help: the parser sees stream fragments (a sentinel arrives split mid-JSON),
+and deciding only once a fence closes means giving up streaming.
+
+**What it costs to leave it.** The false call names a *declared* tool, since
+undeclared names are already rejected, so the worst case is a redundant call to a
+tool the client itself offered — not an arbitrary command. A native model asked
+to demonstrate a tool call can equally just call it.
 
 **What one client happens to block** (`hermes approvals test`, not a gateway
 guarantee — pi, antigravity would differ):

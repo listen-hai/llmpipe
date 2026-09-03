@@ -1,1 +1,6 @@
 target/
+.DS_Store
+
+# research notes, kept out of the repo
+BACKENDS.md
+COMPLIANCE.md

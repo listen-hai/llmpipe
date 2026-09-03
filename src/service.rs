@@ -136,7 +136,7 @@ pub fn uninstall(cwd: &str) -> Result<(), String> {
     // are only useful to a running gateway, and the log is only useful for
     // diagnosing one. Say what went, so it is not a silent deletion.
     let purged = crate::session::purge(cwd);
-    let freed = truncate_log(0).unwrap_or(0);
+    let freed = truncate_log().unwrap_or(0);
     println!("removed {purged} transcripts and {} KB of log", freed / 1024);
     Ok(())
 }
@@ -172,60 +172,83 @@ pub fn stop() -> Result<(), String> {
     Ok(())
 }
 
-/// Truncate in place rather than deleting and recreating: launchd holds an open
-/// descriptor on this file, and unlinking it leaves the daemon writing to an
-/// inode nobody can read.
-pub fn truncate_log(keep_tail: u64) -> Result<u64, String> {
+/// Empty the log in place. Deleting it looks equivalent and is not: launchd
+/// holds an open descriptor, so after an unlink the daemon writes into an inode
+/// with no name and every later line is lost — verified, the file never comes
+/// back and the writes vanish silently. Writing an empty file keeps the
+/// descriptor valid.
+pub fn truncate_log() -> Result<u64, String> {
     let path = log_path();
     let Ok(meta) = std::fs::metadata(&path) else { return Ok(0) };
     let before = meta.len();
-    if before <= keep_tail {
-        return Ok(0);
-    }
-    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    // Keep whole lines from the end, so the tail stays parseable.
-    let cut = text.len().saturating_sub(keep_tail as usize);
-    let tail = match text[cut..].find('\n') {
-        Some(i) => &text[cut + i + 1..],
-        None => "",
-    };
-    std::fs::write(&path, tail).map_err(|e| e.to_string())?;
-    Ok(before - tail.len() as u64)
+    std::fs::write(&path, "").map_err(|e| e.to_string())?;
+    Ok(before)
+}
+
+/// Bytes and lines, for `status`.
+pub fn log_size() -> (u64, usize) {
+    let path = log_path();
+    let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let lines = std::fs::read_to_string(&path).map(|s| s.lines().count()).unwrap_or(0);
+    (bytes, lines)
 }
 
 /// `llmpipe clean` — reclaim what the daemon leaves behind, without touching
 /// sessions that could still be resumed.
 pub fn clean(cwd: &str) -> Result<(), String> {
-    let freed = truncate_log(256 * 1024)?;
+    let freed = truncate_log()?;
     let swept = crate::session::sweep(cwd, std::time::Duration::from_secs(24 * 3600));
     println!("log: freed {} KB", freed / 1024);
     println!("sessions: swept {swept} cold transcripts (kept anything from the last 24h)");
     Ok(())
 }
 
-pub fn status(port: u16) {
+pub fn status(port: u16, cwd: &str) {
     let reg = std::path::Path::new(&plist_path()).exists();
+    let (bytes, lines) = log_size();
     println!("registered: {reg}");
     println!("running:    {}", running());
     println!("port:       {port}");
-    println!("log:        {}", log_path());
+    println!("log:        {} ({}, {lines} lines)", log_path(), human(bytes));
+    let (n, size) = crate::session::disk_use(cwd);
+    println!("sessions:   {n} transcripts ({})", human(size));
+}
+
+fn human(b: u64) -> String {
+    match b {
+        0..=1023 => format!("{b} B"),
+        1024..=1_048_575 => format!("{:.1} KB", b as f64 / 1024.0),
+        _ => format!("{:.1} MB", b as f64 / 1_048_576.0),
+    }
 }
 
 #[cfg(test)]
 mod trimming {
-    /// The tail must stay parseable: cutting at a byte offset would leave a
-    /// half-line at the top that no log reader can make sense of.
+    use super::*;
+
     #[test]
-    fn keeps_whole_lines_from_the_end() {
-        let text: String = (0..500).map(|i| format!("[meter] line {i}\n")).collect();
-        let keep = 200usize;
-        let cut = text.len().saturating_sub(keep);
-        let tail = match text[cut..].find('\n') {
-            Some(i) => &text[cut + i + 1..],
-            None => "",
+    fn sizes_render_at_each_scale() {
+        assert_eq!(human(0), "0 B");
+        assert_eq!(human(999), "999 B");
+        assert_eq!(human(1024), "1.0 KB");
+        assert_eq!(human(1_048_576), "1.0 MB");
+    }
+
+    /// Emptying must keep the same inode: launchd writes through an open
+    /// descriptor, and a fresh file would silently swallow every later line.
+    #[test]
+    fn emptying_keeps_the_same_file() {
+        let p = std::env::temp_dir().join(format!("llmpipe-trunc-{}", std::process::id()));
+        std::fs::write(&p, "one\ntwo\n").unwrap();
+        let before = std::fs::metadata(&p).unwrap();
+        std::fs::write(&p, "").unwrap();
+        let after = std::fs::metadata(&p).unwrap();
+        let same = {
+            use std::os::unix::fs::MetadataExt;
+            before.ino() == after.ino()
         };
-        assert!(tail.len() <= keep, "kept more than asked");
-        assert!(tail.starts_with("[meter]"), "tail begins mid-line: {:?}", &tail[..20.min(tail.len())]);
-        assert!(tail.ends_with("line 499\n"), "lost the newest lines");
+        std::fs::remove_file(&p).ok();
+        assert!(same, "rewriting replaced the file instead of emptying it");
+        assert_eq!(after.len(), 0);
     }
 }

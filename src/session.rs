@@ -198,6 +198,19 @@ pub fn purge(cwd: &str) -> usize {
     sweep(cwd, std::time::Duration::ZERO)
 }
 
+/// Count and total size of this cwd's transcripts, for `status`.
+pub fn disk_use(cwd: &str) -> (usize, u64) {
+    let Some(dir) = transcript(cwd, "x").and_then(|p| p.parent().map(Path::to_path_buf)) else {
+        return (0, 0);
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else { return (0, 0) };
+    entries
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+        .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+        .fold((0, 0), |(n, sum), len| (n + 1, sum + len))
+}
+
 fn exists(cwd: &str, sid: &str) -> bool {
     transcript(cwd, sid).is_some_and(|p| p.exists())
 }

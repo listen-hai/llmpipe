@@ -31,7 +31,7 @@ fn main() {
         "start" => service::start(),
         "stop" => service::stop(),
         "restart" => service::stop().and_then(|_| service::start()),
-        "status" => return service::status(port),
+        "status" => return service::status(port, &cwd),
         "clean" => service::clean(&cwd),
         "-h" | "--help" | "help" => return usage(),
         other => Err(format!("unknown command: {other}")),

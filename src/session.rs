@@ -191,3 +191,47 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod probe {
+    use super::*;
+    use serde_json::json;
+
+    /// Hand-rolled scanners index into a char slice; hostile input must not panic.
+    #[test]
+    fn normalize_survives_hostile_input() {
+        for s in [
+            "", "-", "----", "2026", "2026-", "2026-09", "2026-09-0", "2026-09-02T",
+            "2026-09-02T1", "2026-09-02T12:", "2026-09-02T12:00:", "2026-09-02T12:00:0",
+            "abcdefgh-", "abcdefgh-1234-", "abcdefgh-1234-5678-9abc-",
+            "abcdefgh-1234-5678-9abc-de", "日本語テキスト", "🎉🎉🎉",
+            "2026-09-02T12:00:00日本", "7fd6ba36-e114-4108-af48-a1de9ba08b1",
+            "\u{0}\u{1}\u{2}", "\r\n\r\n",
+        ] {
+            let _ = normalize(s);
+        }
+        // long multibyte tail right at a scanner boundary
+        let _ = normalize(&format!("{}日", "2026-09-02T12:00:0"));
+        let _ = normalize(&"7fd6ba36-e114-4108-af48-a1de9ba08b18".repeat(50));
+    }
+
+    #[test]
+    fn different_splits_do_not_collide() {
+        let a = vec![json!({"role":"user","content":"ab"}), json!({"role":"user","content":"c"})];
+        let b = vec![json!({"role":"user","content":"a"}), json!({"role":"user","content":"bc"})];
+        assert_ne!(fingerprint(&a, &[], "m"), fingerprint(&b, &[], "m"));
+    }
+
+    #[test]
+    fn prefix_is_not_the_same_as_the_whole() {
+        let m = vec![json!({"role":"user","content":"x"}), json!({"role":"user","content":"y"})];
+        assert_ne!(fingerprint(&m[..1], &[], "m"), fingerprint(&m, &[], "m"));
+    }
+
+    #[test]
+    fn partial_timestamp_is_left_intact() {
+        // must not swallow following characters
+        assert_eq!(normalize("2026-09-02T12:00"), "<ts>");
+        assert_eq!(normalize("on 2026-09-02 ok"), "on <ts> ok");
+    }
+}

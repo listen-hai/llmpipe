@@ -39,6 +39,10 @@ curl localhost:42069/v1/chat/completions -H 'content-type: application/json' \
   -d '{"model":"claude-sonnet-5","messages":[{"role":"user","content":"hi"}]}'
 ```
 
+`install` carries LLMPIPE_TOKEN, LLMPIPE_MAX_CONCURRENT, LLMPIPE_CWD,
+LLMPIPE_MODEL and LLMPIPE_TIMEOUT_SECS from the installing shell into the
+plist, along with its PATH.
+
 macOS only — `install` writes a LaunchAgent. `serve` runs anywhere.
 
 `LLMPIPE_PORT` (42069) · `LLMPIPE_MAX_CONCURRENT` (4) · `LLMPIPE_TOKEN` (bearer

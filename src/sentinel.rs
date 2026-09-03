@@ -5,7 +5,10 @@
 //! ` "Osaka", "unit": "c"}}\n</tool_call>`), so we buffer from the open tag
 //! until the close tag before deciding text-vs-call.
 
-const OPEN: &str = "<tool_call>";
+/// Matched as a prefix, not a whole tag: prior turns are rendered back with an
+/// `id=` attribute, so the model sees that form and reproduces it. Requiring the
+/// bare tag made those calls parse as plain text and silently end the tool loop.
+const OPEN: &str = "<tool_call";
 const CLOSE: &str = "</tool_call>";
 
 #[derive(Debug, PartialEq)]
@@ -35,10 +38,19 @@ impl Sentinel {
             } else {
                 match self.buf.find(OPEN) {
                     Some(i) => {
+                        // Skip whatever attributes follow the tag name. The '>'
+                        // may not have arrived yet, so wait rather than treating
+                        // a split tag as text.
+                        let Some(gt) = self.buf[i..].find('>') else {
+                            if i > 0 {
+                                out.push(Event::Text(self.buf.drain(..i).collect::<String>()));
+                            }
+                            break;
+                        };
                         if i > 0 {
                             out.push(Event::Text(self.buf[..i].to_string()));
                         }
-                        self.buf.drain(..i + OPEN.len());
+                        self.buf.drain(..i + gt + 1);
                         self.in_call = true;
                     }
                     None => {
@@ -64,7 +76,7 @@ impl Sentinel {
         }
         let mut s = std::mem::take(&mut self.buf);
         if self.in_call {
-            s.insert_str(0, OPEN);
+            s.insert_str(0, "<tool_call>");
             self.in_call = false;
         }
         Some(Event::Text(s))
@@ -147,5 +159,44 @@ mod tests {
     fn multibyte_tail_is_safe() {
         // partial_tail must not slice inside a UTF-8 sequence.
         assert_eq!(run(&["日本語"]), vec![Event::Text("日本語".into())]);
+    }
+}
+
+#[cfg(test)]
+mod attrs {
+    use super::*;
+
+    fn drive(chunks: &[&str]) -> Vec<Event> {
+        let mut s = Sentinel::default();
+        let mut out: Vec<Event> = chunks.iter().flat_map(|c| s.push(c)).collect();
+        out.extend(s.finish());
+        out
+    }
+
+    /// Prior turns are rendered back with an id attribute, so the model emits
+    /// that form; requiring the bare tag ended the tool loop silently.
+    #[test]
+    fn open_tag_with_attributes_parses() {
+        let ev = drive(&[r#"<tool_call id="call_1">{"name":"f","arguments":{}}</tool_call>"#]);
+        match &ev[..] {
+            [Event::Call(b)] => assert_eq!(b.trim(), r#"{"name":"f","arguments":{}}"#),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn attributes_split_across_chunks() {
+        let ev = drive(&[r#"<tool_call id="ca"#, r#"ll_9">{"name":"g","#, r#""arguments":{}}</tool_call>"#]);
+        match &ev[..] {
+            [Event::Call(b)] => assert!(b.contains(r#""name":"g""#), "{b}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn unterminated_tag_still_becomes_text() {
+        let ev = drive(&["hello <tool_call id=\"x\""]);
+        let joined: String = ev.iter().map(|e| match e { Event::Text(t) => t.clone(), Event::Call(c) => c.clone() }).collect();
+        assert!(joined.contains("hello"), "{joined}");
     }
 }

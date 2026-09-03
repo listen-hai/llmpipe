@@ -29,29 +29,51 @@ fn map_model(requested: &str) -> &'static str {
         .unwrap_or("sonnet")
 }
 
-pub async fn models() -> Json<Value> {
+/// Every endpoint that reveals the gateway exists is behind the token, not just
+/// the one that spends quota.
+fn authorized(state: &State, headers: &HeaderMap) -> Result<(), Response> {
+    let Some(want) = &state.token else { return Ok(()) };
+    let got = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
+    if got.strip_prefix("Bearer ") == Some(want.as_str()) {
+        Ok(())
+    } else {
+        Err(err(StatusCode::UNAUTHORIZED, "bad token", "invalid_api_key"))
+    }
+}
+
+pub async fn models(St(state): St<Arc<State>>, headers: HeaderMap) -> Response {
     // supported_parameters is deliberately short and honest: temperature, top_p,
     // seed, n and logprobs have no CLI equivalent, so we advertise their absence
     // instead of silently ignoring them.
+    if let Err(e) = authorized(&state, &headers) {
+        return e;
+    }
     Json(json!({
         "object": "list",
         "data": MODELS.iter().map(|(id, _)| json!({
             "id": id, "object": "model", "owned_by": "llmpipe",
             "supported_parameters": ["tools", "tool_choice", "stream"],
         })).collect::<Vec<_>>()
-    }))
+    })).into_response()
+}
+
+/// OpenAI clients branch on `type`, not just the HTTP status.
+fn err_type(code: &str) -> &'static str {
+    match code {
+        "rate_limit_exceeded" => "rate_limit_error",
+        "invalid_api_key" => "authentication_error",
+        "upstream_error" | "spawn_failed" | "write_failed" => "server_error",
+        _ => "invalid_request_error",
+    }
 }
 
 fn err(status: StatusCode, msg: &str, code: &str) -> Response {
-    (status, Json(json!({"error": {"message": msg, "type": "invalid_request_error", "code": code}}))).into_response()
+    (status, Json(json!({"error": {"message": msg, "type": err_type(code), "code": code}}))).into_response()
 }
 
 pub async fn chat(St(state): St<Arc<State>>, headers: HeaderMap, body: Json<Value>) -> Response {
-    if let Some(want) = &state.token {
-        let got = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
-        if got.strip_prefix("Bearer ") != Some(want.as_str()) {
-            return err(StatusCode::UNAUTHORIZED, "bad token", "invalid_api_key");
-        }
+    if let Err(e) = authorized(&state, &headers) {
+        return e;
     }
     let Some(messages) = body.get("messages").and_then(Value::as_array).filter(|m| !m.is_empty())
     else {
@@ -78,14 +100,15 @@ pub async fn chat(St(state): St<Arc<State>>, headers: HeaderMap, body: Json<Valu
         return err(StatusCode::BAD_GATEWAY, &format!("write failed: {e}"), "write_failed");
     }
 
+    let deadline = state.timeout;
     if streaming {
         // Take the pipes here, eagerly: the SSE generator body does not run until
         // the first poll, and anything left owned by it can be dropped first.
         let out = child.stdout.take().expect("piped");
         let errp = child.stderr.take();
-        Sse::new(stream(child, out, errp, permit)).into_response()
+        Sse::new(stream(child, out, errp, permit, deadline)).into_response()
     } else {
-        collect(child, permit).await
+        collect(child, permit, deadline).await
     }
 }
 
@@ -102,12 +125,27 @@ fn to_tool_call(idx: usize, body: &str) -> Option<Value> {
     }))
 }
 
-fn chunk(delta: Value, finish: Option<&str>) -> String {
+/// Some clients key their streaming state on `id` and reject a chunk without
+/// one, so every chunk in a response carries the same generated id.
+fn chunk(id: &str, delta: Value, finish: Option<&str>) -> String {
     json!({
+        "id": id,
         "object": "chat.completion.chunk",
+        "created": now(),
         "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
     })
     .to_string()
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn response_id() -> String {
+    format!("chatcmpl-{}", uuid::Uuid::new_v4().simple())
 }
 
 fn stream(
@@ -115,6 +153,7 @@ fn stream(
     stdout: tokio::process::ChildStdout,
     stderr: Option<tokio::process::ChildStderr>,
     permit: tokio::sync::OwnedSemaphorePermit,
+    deadline: std::time::Duration,
 ) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
     async_stream::stream! {
         // Held so kill_on_drop fires when the client disconnects mid-stream.
@@ -138,8 +177,15 @@ fn stream(
         let mut sent = sentinel::Sentinel::default();
         let mut calls = 0usize;
         let mut saw_result = false;
+        let id = response_id();
+        // OpenAI's first chunk announces the role; clients that build the
+        // message incrementally expect it before any content.
+        yield Ok(Event::default().data(chunk(&id, json!({"role": "assistant", "content": ""}), None)));
 
-        while let Ok(Some(line)) = lines.next_line().await {
+        let started = std::time::Instant::now();
+        while let Ok(Ok(Some(line))) =
+            tokio::time::timeout(deadline.saturating_sub(started.elapsed()), lines.next_line()).await
+        {
             let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
             match v.get("type").and_then(Value::as_str) {
                 Some("stream_event") => {
@@ -150,14 +196,14 @@ fn stream(
                     let Some(text) = d.and_then(|d| d.get("text")).and_then(Value::as_str) else { continue };
                     for ev in sent.push(text) {
                         match ev {
-                            sentinel::Event::Text(t) => yield Ok(Event::default().data(chunk(json!({"content": t}), None))),
+                            sentinel::Event::Text(t) => yield Ok(Event::default().data(chunk(&id, json!({"content": t}), None))),
                             sentinel::Event::Call(body) => {
                                 // A malformed body is returned as text, never as a
                                 // fabricated call.
                                 match to_tool_call(calls, &body) {
                                     Some(tc) => { calls += 1;
-                                        yield Ok(Event::default().data(chunk(json!({"tool_calls": [tc]}), None))); }
-                                    None => yield Ok(Event::default().data(chunk(json!({"content": body}), None))),
+                                        yield Ok(Event::default().data(chunk(&id, json!({"tool_calls": [tc]}), None))); }
+                                    None => yield Ok(Event::default().data(chunk(&id, json!({"content": body}), None))),
                                 }
                             }
                         }
@@ -177,6 +223,7 @@ fn stream(
                     // decide when to compact; without it they never do.
                     if let Some(u) = v.get("usage") {
                         yield Ok(Event::default().data(json!({
+                            "id": id,
                             "object": "chat.completion.chunk",
                             "choices": [],
                             "usage": openai_usage(u),
@@ -191,7 +238,7 @@ fn stream(
             }
         }
         if let Some(sentinel::Event::Text(t)) = sent.finish() {
-            yield Ok(Event::default().data(chunk(json!({"content": t}), None)));
+            yield Ok(Event::default().data(chunk(&id, json!({"content": t}), None)));
         }
         // A stream that ended without a result line is a dead CLI, not an empty
         // answer; say so rather than closing with a clean finish_reason.
@@ -201,12 +248,16 @@ fn stream(
             yield Ok(Event::default().data(json!({"error": {"message": m, "code": classify(&m)}}).to_string()));
         }
         let finish = if calls > 0 { "tool_calls" } else { "stop" };
-        yield Ok(Event::default().data(chunk(json!({}), Some(finish))));
+        yield Ok(Event::default().data(chunk(&id, json!({}), Some(finish))));
         yield Ok(Event::default().data("[DONE]"));
     }
 }
 
-async fn collect(mut child: tokio::process::Child, permit: tokio::sync::OwnedSemaphorePermit) -> Response {
+async fn collect(
+    mut child: tokio::process::Child,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    deadline: std::time::Duration,
+) -> Response {
     let _permit = permit;
     let stdout = child.stdout.take().expect("piped");
     // Drain stderr concurrently: it is where the CLI reports a refused
@@ -229,7 +280,10 @@ async fn collect(mut child: tokio::process::Child, permit: tokio::sync::OwnedSem
     let (mut text, mut usage) = (String::new(), json!({}));
     let mut cli_err = None;
 
-    while let Ok(Some(line)) = lines.next_line().await {
+    let started = std::time::Instant::now();
+    while let Ok(Ok(Some(line))) =
+        tokio::time::timeout(deadline.saturating_sub(started.elapsed()), lines.next_line()).await
+    {
         let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
         if v.get("type").and_then(Value::as_str) == Some("result") {
             saw_result = true;
@@ -276,7 +330,9 @@ async fn collect(mut child: tokio::process::Child, permit: tokio::sync::OwnedSem
         "tool_calls"
     };
     Json(json!({
+        "id": response_id(),
         "object": "chat.completion",
+        "created": now(),
         "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
         "usage": openai_usage(&usage),
     })).into_response()
@@ -305,12 +361,24 @@ fn meter(kind: &str, v: &Value) {
     );
 }
 
+/// Order matters: a context overflow says "limit" too, and misreading it as a
+/// rate limit makes the client retry a request that can never fit.
 fn classify(msg: &str) -> &'static str {
     let m = msg.to_lowercase();
-    if m.contains("limit") || m.contains("quota") { "rate_limit_exceeded" }
-    else if m.contains("too long") { "context_length_exceeded" }
-    else if m.contains("auth") || m.contains("login") { "invalid_api_key" }
-    else { "upstream_error" }
+    if m.contains("too long") || m.contains("context window") || m.contains("context length") {
+        "context_length_exceeded"
+    } else if m.contains("auth") || m.contains("login") || m.contains("credential") {
+        "invalid_api_key"
+    } else if m.contains("rate limit")
+        || m.contains("quota")
+        || m.contains("usage limit")
+        // The CLI's own wording when a subscription window is exhausted.
+        || (m.contains("limit") && (m.contains("resets") || m.contains("upgrade")))
+    {
+        "rate_limit_exceeded"
+    } else {
+        "upstream_error"
+    }
 }
 
 #[cfg(test)]
@@ -340,5 +408,22 @@ mod tests {
     fn quota_error_classified() {
         assert_eq!(classify("You've hit your limit · resets at 5pm"), "rate_limit_exceeded");
         assert_eq!(classify("Prompt is too long"), "context_length_exceeded");
+    }
+
+    /// A context overflow that says "limit" must not be retryable — the client
+    /// would resend a request that can never fit.
+    #[test]
+    fn overflow_is_not_a_rate_limit() {
+        for m in ["Input exceeds the context window limit", "context length limit reached"] {
+            assert_eq!(classify(m), "context_length_exceeded", "{m}");
+        }
+        assert_eq!(classify("max_tokens must be below the model limit"), "upstream_error");
+    }
+
+    #[test]
+    fn error_type_tracks_the_code() {
+        assert_eq!(err_type("rate_limit_exceeded"), "rate_limit_error");
+        assert_eq!(err_type("invalid_api_key"), "authentication_error");
+        assert_eq!(err_type("missing_messages"), "invalid_request_error");
     }
 }

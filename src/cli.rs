@@ -45,8 +45,10 @@ pub fn spawn(
     cmd.spawn()
 }
 
-/// Write the prompt and CLOSE stdin. Without the close the CLI waits for
-/// interactive input when auth has expired, and the request hangs forever.
+/// Write the prompt, then drop stdin to close it. Without the close the CLI
+/// waits for interactive input when auth has expired and the request hangs
+/// forever. (`shutdown()` is a no-op on a unix pipe; dropping the handle is what
+/// actually closes it.)
 pub async fn feed(child: &mut Child, prompt: &str) -> std::io::Result<()> {
     let mut stdin = child.stdin.take().expect("stdin piped");
     stdin.write_all(prompt.as_bytes()).await?;

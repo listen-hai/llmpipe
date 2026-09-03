@@ -48,6 +48,45 @@ fn launchctl(args: &[&str]) -> Result<(), String> {
     Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
 }
 
+/// launchd starts with a bare environment, so anything the daemon needs has to
+/// be written into the plist. Carrying the caller's settings over means
+/// `LLMPIPE_TOKEN=x llmpipe install` installs an authenticated service rather
+/// than silently dropping the token.
+fn env_block(port: u16) -> String {
+    let mut out = format!("    <key>LLMPIPE_PORT</key><string>{port}</string>\n");
+    for k in [
+        "LLMPIPE_TOKEN",
+        "LLMPIPE_MAX_CONCURRENT",
+        "LLMPIPE_CWD",
+        "LLMPIPE_MODEL",
+        "LLMPIPE_TIMEOUT_SECS",
+    ] {
+        if let Ok(v) = std::env::var(k) {
+            out.push_str(&format!("    <key>{k}</key><string>{}</string>\n", xml(&v)));
+        }
+    }
+    out
+}
+
+/// Keep the installing shell's PATH: a `claude` installed by nvm, volta or a
+/// custom prefix is not on any fixed list, and without it the daemon exits at
+/// startup and KeepAlive restarts it forever.
+fn inherited_path() -> String {
+    let mut p = std::env::var("PATH").unwrap_or_default();
+    for extra in [format!("{}/.local/bin", home()), "/opt/homebrew/bin".into(), "/usr/local/bin".into()] {
+        if !p.split(':').any(|d| d == extra) {
+            p.push(':');
+            p.push_str(&extra);
+        }
+    }
+    p
+}
+
+/// Paths and tokens are interpolated into the plist, so they must be escaped.
+fn xml(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
 pub fn install(port: u16) -> Result<(), String> {
     std::fs::create_dir_all(format!("{}/Library/LaunchAgents", home())).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(format!("{}/.llmpipe", home())).map_err(|e| e.to_string())?;
@@ -61,8 +100,7 @@ pub fn install(port: u16) -> Result<(), String> {
   <key>Label</key><string>{LABEL}</string>
   <key>ProgramArguments</key><array><string>{exe}</string><string>serve</string></array>
   <key>EnvironmentVariables</key><dict>
-    <key>LLMPIPE_PORT</key><string>{port}</string>
-    <key>PATH</key><string>{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+{env}    <key>PATH</key><string>{path}</string>
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -71,9 +109,10 @@ pub fn install(port: u16) -> Result<(), String> {
 </dict>
 </plist>
 "#,
-        exe = exe(),
-        home = home(),
-        log = log_path()
+        exe = xml(&exe()),
+        env = env_block(port),
+        path = xml(&inherited_path()),
+        log = xml(&log_path())
     );
     std::fs::write(plist_path(), plist).map_err(|e| e.to_string())?;
 

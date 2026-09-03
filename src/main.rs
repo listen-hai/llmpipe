@@ -15,6 +15,9 @@ pub struct State {
     pub slots: Arc<Semaphore>,
     pub cwd: String,
     pub token: Option<String>,
+    /// A hung CLI would otherwise hold its slot forever; four of them wedge the
+    /// gateway until every client gives up.
+    pub timeout: std::time::Duration,
 }
 
 fn main() {
@@ -49,7 +52,8 @@ fn usage() {
   restart     stop then start
   status      registration, liveness, port, log path
 
-env: LLMPIPE_PORT LLMPIPE_MAX_CONCURRENT LLMPIPE_TOKEN LLMPIPE_CWD"
+env: LLMPIPE_PORT LLMPIPE_MAX_CONCURRENT LLMPIPE_TOKEN LLMPIPE_CWD
+     LLMPIPE_TIMEOUT_SECS LLMPIPE_MODEL"
     );
 }
 
@@ -65,14 +69,23 @@ async fn serve() {
     let cwd = std::env::var("LLMPIPE_CWD")
         .unwrap_or_else(|_| format!("{}/.llmpipe/cwd", std::env::var("HOME").unwrap_or_default()));
     std::fs::create_dir_all(&cwd).expect("create work dir");
+    // The CLI names its transcript directory after the resolved cwd, so an
+    // unresolved path here (a symlink, a trailing slash, /tmp vs /private/tmp)
+    // makes every session lookup miss silently and replay in full forever.
+    let cwd = std::fs::canonicalize(&cwd)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or(cwd);
 
     check_cli_version();
 
-    let max: usize = std::env::var("LLMPIPE_MAX_CONCURRENT").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
+    let max: usize = std::env::var("LLMPIPE_MAX_CONCURRENT").ok().and_then(|s| s.parse().ok()).filter(|n| *n > 0).unwrap_or(4);
     let state = Arc::new(State {
         slots: Arc::new(Semaphore::new(max)),
         cwd,
         token: std::env::var("LLMPIPE_TOKEN").ok(),
+        timeout: std::time::Duration::from_secs(
+            std::env::var("LLMPIPE_TIMEOUT_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(600),
+        ),
     });
 
     let app = Router::new()

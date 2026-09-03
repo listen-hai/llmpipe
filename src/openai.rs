@@ -1,7 +1,8 @@
-//! OpenAI protocol surface. Stateless: every request is a fresh process fed the
-//! client's full messages[]. No session map, no resume — under a custom system
-//! prompt the CLI reports zero cache hits either way, so resume buys nothing
-//! and costs session-pollution bugs.
+//! OpenAI wire shapes over the `claude` CLI.
+//!
+//! A request whose prefix was served before resumes that session and sends only
+//! the delta; anything else replays in full. See `session` for why the id is the
+//! prefix hash and why resumes fork.
 
 use crate::{cli, sentinel, session, transcript, State};
 use axum::{
@@ -52,12 +53,13 @@ pub async fn chat(St(state): St<Arc<State>>, headers: HeaderMap, body: Json<Valu
             return err(StatusCode::UNAUTHORIZED, "bad token", "invalid_api_key");
         }
     }
-    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+    let Some(messages) = body.get("messages").and_then(Value::as_array).filter(|m| !m.is_empty())
+    else {
         return err(StatusCode::BAD_REQUEST, "messages required", "missing_messages");
     };
     let tools = body.get("tools").and_then(Value::as_array).cloned().unwrap_or_default();
     let model = map_model(body.get("model").and_then(Value::as_str).unwrap_or(""));
-    let plan = session::plan(messages, &tools, model, &state.cwd);
+    let plan = session::plan_free(messages, &tools, model, &state.cwd);
     let prompt = match &plan {
         session::Plan::Fresh { prompt, .. } => prompt.clone(),
         session::Plan::Fork { delta, .. } => delta.clone(),
@@ -118,13 +120,24 @@ fn stream(
         // Held so kill_on_drop fires when the client disconnects mid-stream.
         let _child = child;
         let _permit = permit;
-        if let Some(e) = stderr {
-            let mut l = BufReader::new(e).lines();
-            tokio::spawn(async move { while let Ok(Some(x)) = l.next_line().await { eprintln!("[cli-stderr] {x}"); } });
-        }
+        // Kept, not just echoed: if the CLI dies without answering, its last
+        // stderr line is the only explanation the client can be given.
+        let errs = tokio::spawn(async move {
+            let mut buf = String::new();
+            if let Some(e) = stderr {
+                let mut l = BufReader::new(e).lines();
+                while let Ok(Some(x)) = l.next_line().await {
+                    eprintln!("[cli-stderr] {x}");
+                    buf.push_str(&x);
+                    buf.push('\n');
+                }
+            }
+            buf
+        });
         let mut lines = BufReader::new(stdout).lines();
         let mut sent = sentinel::Sentinel::default();
         let mut calls = 0usize;
+        let mut saw_result = false;
 
         while let Ok(Some(line)) = lines.next_line().await {
             let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
@@ -159,6 +172,16 @@ fn stream(
                 }
                 Some("result") => {
                     meter("stream", &v);
+                    saw_result = true;
+                    // Clients need prompt_tokens to see the context growing and
+                    // decide when to compact; without it they never do.
+                    if let Some(u) = v.get("usage") {
+                        yield Ok(Event::default().data(json!({
+                            "object": "chat.completion.chunk",
+                            "choices": [],
+                            "usage": openai_usage(u),
+                        }).to_string()));
+                    }
                     if v.get("is_error").and_then(Value::as_bool) == Some(true) {
                         let m = v.get("result").and_then(Value::as_str).unwrap_or("cli error");
                         yield Ok(Event::default().data(json!({"error": {"message": m, "code": classify(m)}}).to_string()));
@@ -170,6 +193,13 @@ fn stream(
         if let Some(sentinel::Event::Text(t)) = sent.finish() {
             yield Ok(Event::default().data(chunk(json!({"content": t}), None)));
         }
+        // A stream that ended without a result line is a dead CLI, not an empty
+        // answer; say so rather than closing with a clean finish_reason.
+        if !saw_result {
+            let e = errs.await.unwrap_or_default();
+            let m = e.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("cli produced no result").to_string();
+            yield Ok(Event::default().data(json!({"error": {"message": m, "code": classify(&m)}}).to_string()));
+        }
         let finish = if calls > 0 { "tool_calls" } else { "stop" };
         yield Ok(Event::default().data(chunk(json!({}), Some(finish))));
         yield Ok(Event::default().data("[DONE]"));
@@ -179,13 +209,30 @@ fn stream(
 async fn collect(mut child: tokio::process::Child, permit: tokio::sync::OwnedSemaphorePermit) -> Response {
     let _permit = permit;
     let stdout = child.stdout.take().expect("piped");
+    // Drain stderr concurrently: it is where the CLI reports a refused
+    // --session-id or a resume miss, and leaving it unread can also block the
+    // child on a full pipe.
+    let errp = child.stderr.take();
+    let errs = tokio::spawn(async move {
+        let mut buf = String::new();
+        if let Some(e) = errp {
+            let mut l = BufReader::new(e).lines();
+            while let Ok(Some(line)) = l.next_line().await {
+                buf.push_str(&line);
+                buf.push('\n');
+            }
+        }
+        buf
+    });
     let mut lines = BufReader::new(stdout).lines();
+    let mut saw_result = false;
     let (mut text, mut usage) = (String::new(), json!({}));
     let mut cli_err = None;
 
     while let Ok(Some(line)) = lines.next_line().await {
         let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
         if v.get("type").and_then(Value::as_str) == Some("result") {
+            saw_result = true;
             if v.get("is_error").and_then(Value::as_bool) == Some(true) {
                 cli_err = Some(v.get("result").and_then(Value::as_str).unwrap_or("cli error").to_string());
             }
@@ -198,6 +245,15 @@ async fn collect(mut child: tokio::process::Child, permit: tokio::sync::OwnedSem
         let code = classify(&m);
         let status = if code == "rate_limit_exceeded" { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::BAD_GATEWAY };
         return err(status, &m, code);
+    }
+    // No result line means the CLI died before answering. It exits 0 in at least
+    // one such case, so the exit status cannot be trusted either — the absence
+    // of the result is the signal. Returning 200 here would hand the client an
+    // empty assistant message and look like a normal reply.
+    if !saw_result {
+        let e = errs.await.unwrap_or_default();
+        let m = e.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("cli produced no result");
+        return err(StatusCode::BAD_GATEWAY, m, classify(m));
     }
 
     let mut sent = sentinel::Sentinel::default();

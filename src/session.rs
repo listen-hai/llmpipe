@@ -27,6 +27,15 @@ pub enum Plan {
     Fork { parent: String, sid: String, delta: String },
 }
 
+impl Plan {
+    /// The id this run will write to, which must not already exist.
+    fn sid(&self) -> &str {
+        match self {
+            Plan::Fresh { sid, .. } | Plan::Fork { sid, .. } => sid,
+        }
+    }
+}
+
 /// Cosmetic differences that would otherwise make every request a miss.
 /// A client that stamps the current time or a fresh request id into its system
 /// prompt has a different prefix every turn; mask those before hashing.
@@ -127,7 +136,9 @@ pub fn plan(messages: &[Value], tools: &[Value], model: &str, cwd: &str) -> Plan
 
     // Walk back from the newest message looking for a prefix we have already
     // served. Longest match first: it sends the least and reads the most cache.
-    let lo = messages.len().saturating_sub(MAX_LOOKBACK);
+    // The lower bound is 1: forking off the empty-prefix session would put every
+    // single-message request downstream of whatever the first such request said.
+    let lo = messages.len().saturating_sub(MAX_LOOKBACK).max(1);
     for k in (lo..messages.len()).rev() {
         let parent = fingerprint(&messages[..k], tools, model);
         if !exists(cwd, &parent) {
@@ -144,6 +155,31 @@ pub fn plan(messages: &[Value], tools: &[Value], model: &str, cwd: &str) -> Plan
     }
 
     Plan::Fresh { sid, prompt: crate::transcript::build(messages, tools) }
+}
+
+/// The CLI refuses `--session-id` when that transcript already exists — and it
+/// says so on stderr while exiting 0 with no `result` line, which reads as an
+/// empty success. A replayed request (an SDK retry, a client reconnect, two
+/// callers with the same opening) hits this, so the writing id gets a suffix
+/// until it is free. The parent being resumed is unaffected, so the cache still
+/// hits; only the new transcript's name changes.
+pub fn plan_free(messages: &[Value], tools: &[Value], model: &str, cwd: &str) -> Plan {
+    let mut p = plan(messages, tools, model, cwd);
+    if !exists(cwd, p.sid()) {
+        return p;
+    }
+    let base = p.sid().to_string();
+    for n in 1..=u16::MAX {
+        // Vary the last group, keeping the shape --session-id requires.
+        let cand = format!("{}{:04x}", &base[..base.len() - 4], n);
+        if !exists(cwd, &cand) {
+            match &mut p {
+                Plan::Fresh { sid, .. } | Plan::Fork { sid, .. } => *sid = cand,
+            }
+            return p;
+        }
+    }
+    p
 }
 
 #[cfg(test)]
@@ -233,5 +269,60 @@ mod probe {
         // must not swallow following characters
         assert_eq!(normalize("2026-09-02T12:00"), "<ts>");
         assert_eq!(normalize("on 2026-09-02 ok"), "on <ts> ok");
+    }
+}
+
+#[cfg(test)]
+mod collision {
+    use super::*;
+    use serde_json::json;
+
+    /// The CLI refuses a --session-id whose transcript exists, on stderr, exiting
+    /// 0 with no result line — which the gateway would otherwise serve as an
+    /// empty 200. A replayed request must therefore get a free id.
+    #[test]
+    fn replayed_request_gets_a_free_id() {
+        let dir = std::env::temp_dir().join(format!("llmpipe-collide-{}", std::process::id()));
+        let msgs = vec![json!({"role": "user", "content": "hello"})];
+        let taken = plan(&msgs, &[], "sonnet", dir.to_str().unwrap());
+        let sid = match &taken {
+            Plan::Fresh { sid, .. } | Plan::Fork { sid, .. } => sid.clone(),
+        };
+
+        // Materialize the transcript the first run would have written.
+        let home = std::env::var("HOME").unwrap();
+        let slug: String = dir
+            .to_str()
+            .unwrap()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let pdir = std::path::Path::new(&home).join(".claude/projects").join(slug);
+        std::fs::create_dir_all(&pdir).unwrap();
+        let f = pdir.join(format!("{sid}.jsonl"));
+        std::fs::write(&f, "{}").unwrap();
+
+        let second = plan_free(&msgs, &[], "sonnet", dir.to_str().unwrap());
+        let sid2 = match &second {
+            Plan::Fresh { sid, .. } | Plan::Fork { sid, .. } => sid.clone(),
+        };
+
+        std::fs::remove_file(&f).ok();
+        std::fs::remove_dir(&pdir).ok();
+
+        assert_ne!(sid, sid2, "replay reused a taken session id");
+        assert_eq!(sid2.split('-').map(str::len).collect::<Vec<_>>(), vec![8, 4, 4, 4, 12]);
+    }
+
+    /// Forking off the empty-prefix session would put every single-message
+    /// request downstream of whatever the first such request happened to say.
+    #[test]
+    fn lookback_never_reaches_the_empty_prefix() {
+        let empty = fingerprint(&[], &[], "sonnet");
+        let msgs = vec![json!({"role": "user", "content": "solo"})];
+        match plan(&msgs, &[], "sonnet", "/nonexistent-llmpipe-test") {
+            Plan::Fresh { .. } => {}
+            Plan::Fork { parent, .. } => assert_ne!(parent, empty),
+        }
     }
 }

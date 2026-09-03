@@ -15,7 +15,7 @@ the new messages; anything else replays in full. The session id IS the prefix
 hash, so there is no table to keep in sync — the transcript files under
 `~/.claude/projects` are the index.
 
-Measured over 4 turns of a 21K-token conversation: **$0.392 -> $0.113**. After
+Measured over 4 turns of a 21K-token conversation: **$0.392 -> $0.031**. After
 the first turn each turn writes ~72 tokens and reads back the whole history.
 
 Resuming forks rather than continuing the parent, because two processes
@@ -46,21 +46,14 @@ auth, off by default) · `LLMPIPE_CWD` (`~/.llmpipe/cwd`)
 
 ## Design
 
-Stateless, like the OpenAI API it imitates. Every request spawns one `claude -p`
-fed the client's full `messages[]` as a transcript. No session map, no `--resume`.
+Wrapped as a model, not an agent: `--tools ""` removes Claude Code's own tools
+and a framing system prompt tells it it cannot execute anything. Either alone
+fails — with tools removed but no framing, it hallucinates tool calls and
+fabricates their output.
 
-That is not a shortcut. Measured: under a custom `--system-prompt` the CLI
-reports **zero** cache hits — `--resume` and stateless cost exactly the same, so
-resume buys nothing while costing session pollution, per-sid locking, fork
-handling, and compact drift. Subscription quota is a utilization ratio over
-5h/7d windows anyway, not a token bill; it is surfaced as an `llmpipe.quota` SSE
-event so clients can back off.
-
-Claude Code is an agent; this presents it as a model. `--tools ""` removes its
-own Read/Bash/Edit, and the system prompt tells it it cannot execute anything —
-both are needed, since with tools merely removed it still hallucinates calls and
-fabricates their output. Client `tools[]` come back as `<tool_call>` sentinels
-parsed into OpenAI `tool_calls`.
+Tool calls come back as `<tool_call>{...}</tool_call>` sentinels and are parsed
+into OpenAI `tool_calls` for the client to execute. Measurements and the
+reasoning behind each choice are in FINDINGS.md.
 
 ## Known limits
 
@@ -71,7 +64,7 @@ parsed into OpenAI `tool_calls`.
 - Text only — image parts are dropped.
 - ~1.3s process floor per request; each `claude` is 200-400MB of node.
 - The CLI is an unversioned contract (`--restricted` already diverges from its
-  own docs). Verified against 2.1.251; all CLI contact is in `src/cli.rs`.
+  own docs). Verified against 2.1.259; all CLI contact is in `src/cli.rs`.
 - Using a subscription to back third-party agent frameworks is a grey area under
   Anthropic's consumer terms. Read them before relying on this.
 

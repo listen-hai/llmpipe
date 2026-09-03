@@ -393,6 +393,52 @@ The 12-call loop is the most informative: hit rate rises with loop length,
 because the prefix stabilizes after the first couple of turns. Early calls miss
 while the session is being established.
 
+## 5.2 Billing attribution: llmpipe draws on the subscription
+
+The pi ecosystem's Claude plugins exist almost entirely to keep Anthropic's
+classifier from billing a request to extra usage rather than the subscription:
+they rewrite tool names to `mcp__*`, replace "pi" with "the cli" in the system
+prompt, and force a Claude Code identity line into `system[0]`. None of that is
+needed here — we run the real binary, so the identity is real. Verified rather
+than assumed, using the endpoint those plugins poll:
+
+```
+GET https://api.anthropic.com/api/oauth/usage
+    authorization: Bearer <oat token>
+    anthropic-beta: oauth-2025-04-20
+```
+
+```
+before:  session 61%   weekly_all 8%
+6 requests through llmpipe, 238,074 prompt tokens
+after:   session 63%   weekly_all 8%
+```
+
+The session window moved, so the requests were billed to the plan. One request
+is invisible at this endpoint's 1% granularity — several large ones are needed
+to see the change.
+
+The same plugins watch the response header
+`anthropic-ratelimit-unified-overage-in-use`; `"true"` means that request did
+not come out of the subscription. The CLI does not forward response headers, so
+llmpipe cannot read it directly, but the usage endpoint above answers the same
+question after the fact.
+
+### 5.3 Quota reaches the client on every response
+
+The CLI emits a `rate_limit_event` before its result. It was only forwarded as a
+custom SSE event, so non-streaming clients never saw it and — worse — a request
+that failed dropped it entirely, which is exactly when a client needs to know
+how much window is left. It is now captured independently of how the request
+ends and returned as `x-llmpipe-quota` on success, on a 429, and on a 502:
+
+```
+x-llmpipe-quota: {"five_hour":{"resetsAt":...,"utilization":0.63},
+                  "seven_day":{"resetsAt":...,"utilization":0.08}}
+```
+
+A header works for any client, including ones that ignore unknown SSE events.
+
 ## 6. CLI comparison
 
 | | claude | codex | agy |

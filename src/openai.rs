@@ -294,6 +294,7 @@ async fn collect(
     });
     let mut lines = BufReader::new(stdout).lines();
     let mut saw_result = false;
+    let mut quota: Option<String> = None;
     let (mut text, mut usage) = (String::new(), json!({}));
     let mut cli_err = None;
 
@@ -302,6 +303,11 @@ async fn collect(
         tokio::time::timeout(deadline.saturating_sub(started.elapsed()), lines.next_line()).await
     {
         let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        // The quota event arrives before the result and is also present on runs
+        // that then fail, so capture it regardless of how this request ends.
+        if let Some(u) = v.pointer("/rate_limit_info/unifiedWindows") {
+            quota = Some(u.to_string());
+        }
         if v.get("type").and_then(Value::as_str) == Some("result") {
             saw_result = true;
             if v.get("is_error").and_then(Value::as_bool) == Some(true) {
@@ -315,7 +321,7 @@ async fn collect(
     if let Some(m) = cli_err {
         let code = classify(&m);
         let status = if code == "rate_limit_exceeded" { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::BAD_GATEWAY };
-        return err(status, &m, code);
+        return with_quota(err(status, &m, code), quota);
     }
     // No result line means the CLI died before answering. It exits 0 in at least
     // one such case, so the exit status cannot be trusted either — the absence
@@ -324,7 +330,7 @@ async fn collect(
     if !saw_result {
         let e = errs.await.unwrap_or_default();
         let m = e.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("cli produced no result");
-        return err(StatusCode::BAD_GATEWAY, m, classify(m));
+        return with_quota(err(StatusCode::BAD_GATEWAY, m, classify(m)), quota);
     }
 
     let mut sent = sentinel::Sentinel::default();
@@ -346,13 +352,26 @@ async fn collect(
         msg["tool_calls"] = json!(tool_calls);
         "tool_calls"
     };
-    Json(json!({
+    with_quota(Json(json!({
         "id": response_id(),
         "object": "chat.completion",
         "created": now(),
         "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
         "usage": openai_usage(&usage),
-    })).into_response()
+    })).into_response(), quota)
+}
+
+/// Subscription quota is a utilization ratio over rolling windows, not a token
+/// count, so it has no place in `usage`. A header carries it on every response —
+/// including the 429 that needs it most — without depending on the client
+/// understanding a custom SSE event.
+fn with_quota(mut r: Response, quota: Option<String>) -> Response {
+    if let Some(q) = quota {
+        if let Ok(v) = axum::http::HeaderValue::from_str(&q) {
+            r.headers_mut().insert("x-llmpipe-quota", v);
+        }
+    }
+    r
 }
 
 /// OpenAI's prompt_tokens must include cached reads and writes, or clients never

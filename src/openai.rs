@@ -59,7 +59,7 @@ fn err_type(code: &str) -> &'static str {
     match code {
         "rate_limit_exceeded" => "rate_limit_error",
         "invalid_api_key" => "authentication_error",
-        "upstream_error" | "spawn_failed" | "write_failed" => "server_error",
+        "upstream_error" | "spawn_failed" | "write_failed" | "timeout" => "server_error",
         _ => "invalid_request_error",
     }
 }
@@ -68,7 +68,18 @@ fn err(status: StatusCode, msg: &str, code: &str) -> Response {
     (status, Json(json!({"error": {"message": msg, "type": err_type(code), "code": code}}))).into_response()
 }
 
-pub async fn chat(St(state): St<Arc<State>>, headers: HeaderMap, body: Json<Value>) -> Response {
+pub async fn chat(
+    St(state): St<Arc<State>>,
+    headers: HeaderMap,
+    // Rejected here rather than by the extractor: axum's own rejection is plain
+    // text, and a client parsing every failure as an OpenAI error chokes on it
+    // at the first malformed body.
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let body = match body {
+        Ok(b) => b,
+        Err(e) => return err(StatusCode::BAD_REQUEST, &e.body_text(), "invalid_request"),
+    };
     if let Some(e) = authorized(&state, &headers) {
         return e;
     }
@@ -199,9 +210,14 @@ fn stream(
         yield Ok(Event::default().data(chunk(&id, json!({"role": "assistant", "content": ""}), None)));
 
         let started = std::time::Instant::now();
-        while let Ok(Ok(Some(line))) =
-            tokio::time::timeout(deadline.saturating_sub(started.elapsed()), lines.next_line()).await
-        {
+        let mut timed_out = false;
+        loop {
+            let left = deadline.saturating_sub(started.elapsed());
+            let Ok(read) = tokio::time::timeout(left, lines.next_line()).await else {
+                timed_out = true;
+                break;
+            };
+            let Ok(Some(line)) = read else { break };
             let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
             match v.get("type").and_then(Value::as_str) {
                 Some("stream_event") => {
@@ -258,7 +274,10 @@ fn stream(
         }
         // A stream that ended without a result line is a dead CLI, not an empty
         // answer; say so rather than closing with a clean finish_reason.
-        if !saw_result {
+        if timed_out {
+            let m = format!("timed out after {}s", deadline.as_secs());
+            yield Ok(Event::default().data(json!({"error": {"message": m, "code": "timeout"}}).to_string()));
+        } else if !saw_result {
             let e = errs.await.unwrap_or_default();
             let m = e.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("cli produced no result").to_string();
             yield Ok(Event::default().data(json!({"error": {"message": m, "code": classify(&m)}}).to_string()));
@@ -299,9 +318,14 @@ async fn collect(
     let mut cli_err = None;
 
     let started = std::time::Instant::now();
-    while let Ok(Ok(Some(line))) =
-        tokio::time::timeout(deadline.saturating_sub(started.elapsed()), lines.next_line()).await
-    {
+    let mut timed_out = false;
+    loop {
+        let left = deadline.saturating_sub(started.elapsed());
+        let Ok(read) = tokio::time::timeout(left, lines.next_line()).await else {
+            timed_out = true;
+            break;
+        };
+        let Ok(Some(line)) = read else { break };
         let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
         // The quota event arrives before the result and is also present on runs
         // that then fail, so capture it regardless of how this request ends.
@@ -327,6 +351,12 @@ async fn collect(
     // one such case, so the exit status cannot be trusted either — the absence
     // of the result is the signal. Returning 200 here would hand the client an
     // empty assistant message and look like a normal reply.
+    if timed_out {
+        // Say who gave up. Blaming the CLI for a deadline we set sends the
+        // client looking in the wrong place.
+        let m = format!("timed out after {}s", deadline.as_secs());
+        return with_quota(err(StatusCode::GATEWAY_TIMEOUT, &m, "timeout"), quota);
+    }
     if !saw_result {
         let e = errs.await.unwrap_or_default();
         let m = e.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("cli produced no result");

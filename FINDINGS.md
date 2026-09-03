@@ -439,6 +439,29 @@ x-llmpipe-quota: {"five_hour":{"resetsAt":...,"utilization":0.63},
 
 A header works for any client, including ones that ignore unknown SSE events.
 
+### 5.4 Every failure is an OpenAI error
+
+Audited each way a request can fail, because a client that parses failures
+uniformly breaks on the first one that is shaped differently:
+
+| failure | status | code |
+|---|---|---|
+| no / empty `messages` | 400 | `missing_messages` |
+| malformed JSON, wrong content-type | 400 | `invalid_request` |
+| CLI reported an error | 429 or 502 | classified from the message |
+| CLI died without a result | 502 | classified from stderr |
+| deadline exceeded | 504 | `timeout` |
+
+Two were wrong until this pass. Malformed JSON came back as axum's plain-text
+rejection rather than an error object. And a timeout was reported as "cli
+produced no result" — blaming the CLI for a deadline the gateway set, which
+sends the client looking in the wrong place.
+
+Streaming carries these as an `error` event in the stream, since the status line
+is long gone by then. The quota header is likewise unavailable on a stream: SSE
+headers are fixed before the CLI reports its windows, so streaming clients get
+the `llmpipe.quota` event instead. That is a protocol limit, not an oversight.
+
 ## 6. CLI comparison
 
 | | claude | codex | agy |

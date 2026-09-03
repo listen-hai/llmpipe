@@ -132,12 +132,18 @@ pub fn uninstall(cwd: &str) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!("not registered"),
         Err(e) => return Err(e.to_string()),
     }
-    // Nothing here is worth keeping once the service is gone: the transcripts
-    // are only useful to a running gateway, and the log is only useful for
-    // diagnosing one. Say what went, so it is not a silent deletion.
+    // Nothing here outlives the service: the transcripts are only useful to a
+    // running gateway, the log only useful for diagnosing one. The file is
+    // removed rather than emptied — safe here, unlike in `clean`, because
+    // bootout above already reaped the daemon holding the descriptor. Say what
+    // went, so it is not a silent deletion.
     let purged = crate::session::purge(cwd);
-    let freed = truncate_log().unwrap_or(0);
-    println!("removed {purged} transcripts and {} KB of log", freed / 1024);
+    let (bytes, _) = log_size();
+    let removed = std::fs::remove_file(log_path()).is_ok();
+    println!(
+        "removed {purged} transcripts{}",
+        if removed { format!(" and the log ({})", human(bytes)) } else { String::new() }
+    );
     Ok(())
 }
 

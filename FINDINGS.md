@@ -364,6 +364,23 @@ llmpipe's own framing overhead: **664 tokens**.
 
 ---
 
+### 5.1 Real hermes tool loops
+
+Run end to end against the gateway, each answered correctly:
+
+| scenario | result |
+|---|---|
+| single tool (`echo`) | correct output reported |
+| two steps (write, then read back) | correct |
+| three tools mixed (write, glob, read) | all three steps correct |
+| tool failure then recovery (read a missing file, create it, re-read) | correct |
+| **12-call loop** (create 5 files, read all 5 back) | all correct, **cache hit 10/12** |
+| conversation continuation (`hermes -c` across invocations) | recalled across processes |
+
+The 12-call loop is the most informative: hit rate rises with loop length,
+because the prefix stabilizes after the first couple of turns. Early calls miss
+while the session is being established.
+
 ## 6. CLI comparison
 
 | | claude | codex | agy |

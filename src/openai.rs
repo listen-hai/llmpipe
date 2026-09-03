@@ -77,10 +77,10 @@ pub async fn chat(St(state): St<Arc<State>>, headers: HeaderMap, body: Json<Valu
         return err(StatusCode::BAD_REQUEST, "messages required", "missing_messages");
     };
     let tools = body.get("tools").and_then(Value::as_array).cloned().unwrap_or_default();
-    let declared: Vec<String> = tools
-        .iter()
-        .filter_map(|t| t.pointer("/function/name").and_then(Value::as_str).map(str::to_owned))
-        .collect();
+    // OpenAI nests the name under `function`, but clients also send it flat, and
+    // a name we fail to recognize here silently turns that tool's calls into
+    // plain text — the tool loop then just stops, with no error anywhere.
+    let declared: Vec<String> = tools.iter().filter_map(tool_name).collect();
     let model = map_model(body.get("model").and_then(Value::as_str).unwrap_or(""));
     let plan = session::plan_free(messages, &tools, model, &state.cwd);
     let prompt = match &plan {
@@ -111,6 +111,14 @@ pub async fn chat(St(state): St<Arc<State>>, headers: HeaderMap, body: Json<Valu
     } else {
         collect(child, permit, deadline, declared).await
     }
+}
+
+/// A tool's name, however the client shaped its declaration.
+fn tool_name(t: &Value) -> Option<String> {
+    t.pointer("/function/name")
+        .or_else(|| t.get("name"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
 }
 
 /// One assembled tool call, ready to emit in OpenAI shape.
@@ -445,5 +453,21 @@ mod tests {
         assert_eq!(err_type("rate_limit_exceeded"), "rate_limit_error");
         assert_eq!(err_type("invalid_api_key"), "authentication_error");
         assert_eq!(err_type("missing_messages"), "invalid_request_error");
+    }
+}
+
+#[cfg(test)]
+mod decl {
+    use super::*;
+
+    /// Both shapes appear in the wild. Missing one makes that client's tool
+    /// calls arrive as text and ends its loop with finish_reason "stop".
+    #[test]
+    fn tool_names_read_from_either_shape() {
+        let nested = json!({"type": "function", "function": {"name": "terminal"}});
+        let flat = json!({"name": "terminal", "description": "run"});
+        assert_eq!(tool_name(&nested).as_deref(), Some("terminal"));
+        assert_eq!(tool_name(&flat).as_deref(), Some("terminal"));
+        assert_eq!(tool_name(&json!({"description": "no name"})), None);
     }
 }

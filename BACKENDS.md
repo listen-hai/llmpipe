@@ -32,56 +32,97 @@ worth using rather than the API directly.
 
 Fixed overhead after framing: **664 tokens**.
 
-## `codex` — measured so far
+## `codex` — meets requirements 1-4, measured
 
 ```
-codex exec --json --ignore-user-config --skip-git-repo-check   # prompt on stdin
+codex exec --json --ignore-user-config --skip-git-repo-check \
+  --disable shell_tool --disable unified_exec \
+  -c model_instructions_file=<framing.md>              # prompt on stdin
 ```
 
-NDJSON: `thread.started` → `turn.started` → `item.completed` (`item.type`
-`agent_message`, text in `.text`) → `turn.completed` (usage).
+NDJSON: `thread.started` -> `turn.started` -> `item.completed` (`item.type`
+`agent_message`, text in `.text`) -> `turn.completed` (usage).
 
-| | |
+| # | result |
 |---|---|
-| baseline overhead | **13,795** input tokens (21× claude's) |
-| cross-process cache | **11,136 `cached_input_tokens` on a fresh process** |
-| result field | `item.agent_message.text` |
+| 1 suppress the agent | **yes**. Default runs the command — the stream carries `command_execution` items and the reply is the real `AGENT_TEST`. `--disable shell_tool --disable unified_exec` removes it: no `command_execution`, and the model says it could not execute. |
+| 2 replace the persona | **yes**, `-c model_instructions_file=<path>` replaces rather than appends: 27,501 -> 9,711 input tokens. Needed — with tools removed but the persona intact it still fabricated the output ("would print exactly: AGENT_TEST"). |
+| 3 sentinel, then stop | **yes**. Emitted `<tool_call>{"name":"get_weather","arguments":{"city":"Osaka"}}</tool_call>` and nothing else. |
+| 4 session reuse | **yes**. `codex exec resume <thread_id>` recalled across processes with `cached_input_tokens: 9472 / 9685` — a 98% hit. |
 
-Open questions are the whole of requirements 1-5; a research pass is in flight.
-One finding to verify carefully: trimming the prompt to ~4,360 tokens reportedly
-drove `cached_input_tokens` to **0**, making the trimmed version net *more*
-expensive — the default prefix appears to be shared and kept warm globally.
-If true, minimizing tokens is the wrong objective here.
+### The trimming trade
 
-## `agy` — measured so far
+Replacing the persona costs the shared cache. Measured, twice each:
+
+| config | raw input | cached | effective (uncached + cached x 0.1) |
+|---|---|---|---|
+| default persona | 27,501 | 13,056 | 15,751 |
+| trimmed + replaced | 9,711 | **0** | **9,711** |
+
+The default prefix is kept warm globally; a custom one is not, and re-running
+the trimmed config gives `cached_input_tokens: 0` again. An earlier note
+claimed this made trimming net *more* expensive — it does not: 9,711 beats
+15,751. But the gap is much smaller than the raw token drop suggests, and
+resume is what recovers the cache, not trimming.
+
+## `agy` — meets 1-3, fails 4
 
 ```
-agy --output-format json --disable-slash-commands -p='prompt'
+agy --output-format json --disable-slash-commands --agent=<name> -p='<prompt>'
 ```
 
-Go-style flags: `-p` takes the prompt attached with `=`, and every other flag
-must precede it. `echo p | agy -p --output-format json` is parsed as `-p` taking
-`--output-format` as its value.
+Go-style flags: the prompt attaches to `-p` with `=`, every other flag precedes
+it. `echo p | agy -p --output-format json` parses `--output-format` as `-p`'s
+value. Returns one JSON object, not a stream: `{conversation_id, status,
+response, usage{input_tokens, output_tokens, thinking_tokens, cache_read_tokens}}`.
 
-Returns a single JSON object, not a stream: `{conversation_id, status, response,
-duration_seconds, num_turns, usage{input_tokens, output_tokens, thinking_tokens,
-cache_read_tokens, total_tokens}}`.
-
-| | |
+| # | result |
 |---|---|
-| baseline overhead | **15,237** input tokens (23× claude's) |
-| cache | `cache_read_tokens: 0` |
-| result field | `response` |
+| 1 suppress the agent | **already suppressed**. Even with no custom agent it answered "I cannot run shell commands because I do not have access to a terminal" — no fabrication, unlike codex. |
+| 2 replace the persona | **partly**. A custom agent's markdown body is the framing: 15,286 -> 4,057 input tokens (-73%) and the behaviour is right. Whether the Google persona is fully gone or merely outweighed is unverified. |
+| 3 sentinel, then stop | **yes**, and it survives trimming: emitted the call and stopped at 4,170 input tokens. |
+| 4 session reuse | **no cache**. `--conversation <id>` recalls correctly across processes, but `cache_read_tokens` stayed **0** and input grew 4,170 -> 8,424 as history accumulated. Resume buys memory, not cost. |
 
-Docs: https://antigravity.google/docs/cli/headless
+The agent file, at `~/.gemini/config/agents/<name>.md`:
 
-Same open questions; research in flight. The one already-suspected blocker is
-requirement 2: the built-in persona appears to be append-only, so the model may
-keep identifying as a Google agent no matter what framing is added.
+```
+---
+name: lpmodel
+description: Plain text model with no tools, for gateway use
+tools: []
+mainAgent: true
+subagent: false
+---
 
-## Why the overhead gap matters
+You are a model served over an OpenAI-compatible API. You are NOT an agent...
+```
 
-`claude` costs 664 tokens per request after framing because `--system-prompt`
-replaces the persona outright. codex and agy start 20× higher. That is a fixed
-tax on every request, and under stateless serving it is paid every turn. It
-matters less if requirement 4 is achievable, since a cached prefix costs 0.1×.
+### Thinking tokens are the hidden cost
+
+Every reply carries a large reasoning tail: 4,834 output tokens of which
+**4,812 were thinking**, for a one-sentence answer. Even trimmed it was 1,257 /
+1,230. Whether `--effort low` reduces it is untested.
+
+## Where each lands
+
+| | claude | codex | agy |
+|---|---|---|---|
+| 1 suppress agent | `--tools ""` | `--disable shell_tool` | default |
+| 2 replace persona | `--system-prompt` | `model_instructions_file` | agent body, partly |
+| 3 sentinel + stop | yes | yes | yes |
+| 4 session cache | yes, 4 turns $0.392 -> $0.031 | yes, 98% hit on resume | **no, cache always 0** |
+| 5 subscription | verified, 61% -> 63% | untested | untested |
+| framed overhead | **664** | 9,711 | 4,057 |
+
+**codex is implementable.** All four mechanical requirements hold, and resume
+recovers the cache that replacing the persona costs. The open question is
+requirement 5 — whether `codex exec` draws on a ChatGPT subscription or on API
+credits. That decides whether it is worth building, not whether it can be built.
+
+**agy is implementable but has no cost story.** It clears 1-3 more easily than
+codex, and its framed overhead is the lower of the two, but `cache_read_tokens`
+never left 0 and the reasoning tail is large. Without session caching every turn
+of a long conversation pays full price for the whole history — the O(n^2) shape
+the claude backend exists to avoid.
+
+Neither is written. This records what an implementation would face.

@@ -36,11 +36,19 @@ fn content_text(m: &Value) -> String {
 
 pub fn build(messages: &[Value], tools: &[Value]) -> String {
     let mut out = String::new();
-
     out.push_str("<tools>\n");
     out.push_str(&serde_json::to_string(&tools).unwrap_or_else(|_| "[]".into()));
     out.push_str("\n</tools>\n\n<conversation>\n");
+    out.push_str(&render(messages));
+    out.push_str("</conversation>\n");
+    out
+}
 
+/// The transcript body alone. A resumed session already carries the tools and
+/// the history, so it is sent only the messages it has not seen — rendered by
+/// this same function so the two paths cannot drift apart.
+pub fn render(messages: &[Value]) -> String {
+    let mut out = String::new();
     for m in messages {
         let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
         match role {
@@ -83,7 +91,6 @@ pub fn build(messages: &[Value], tools: &[Value]) -> String {
             _ => out.push_str(&format!("[user]: {}\n", content_text(m))),
         }
     }
-    out.push_str("</conversation>\n");
     out
 }
 

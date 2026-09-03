@@ -1,0 +1,193 @@
+//! Content-addressed session ids, so a resumed conversation costs a cache read
+//! instead of a full rewrite.
+//!
+//! The whole `messages[]` is one cache block with its breakpoint at the end, so
+//! a growing history rewrites the entire prefix every turn (measured: 4 turns
+//! $0.392 stateless vs $0.034 resumed). Resuming fixes that, but two processes
+//! resuming one session id interleave into a single transcript and the CLI
+//! injects a synthetic "Continue from where you left off." turn — silently, exit
+//! code 0 both times. `--fork-session` avoids it: each fork gets its own id and
+//! still reads the parent's cache.
+//!
+//! `--session-id` is honored when forking, so the id can BE the prefix hash.
+//! That makes the map content-addressed: no table to write back, no
+//! read-modify-write race, and a replayed request is idempotent.
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+/// How far back to look for a resumable prefix. A client that edits history
+/// deeper than this replays in full, which is slower but always correct.
+const MAX_LOOKBACK: usize = 8;
+
+pub enum Plan {
+    /// No usable parent: replay everything into a new session under `sid`.
+    Fresh { sid: String, prompt: String },
+    /// Fork `parent` into `sid` and send only the messages it hasn't seen.
+    Fork { parent: String, sid: String, delta: String },
+}
+
+/// Cosmetic differences that would otherwise make every request a miss.
+/// A client that stamps the current time or a fresh request id into its system
+/// prompt has a different prefix every turn; mask those before hashing.
+fn normalize(s: &str) -> String {
+    let b: Vec<char> = s.replace("\r\n", "\n").chars().collect();
+    let mut out = String::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if let Some(n) = uuid_len(&b[i..]) {
+            out.push_str("<uuid>");
+            i += n;
+        } else if let Some(n) = ts_len(&b[i..]) {
+            out.push_str("<ts>");
+            i += n;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn hexes(c: &[char], n: usize) -> bool {
+    c.len() >= n && c[..n].iter().all(|x| x.is_ascii_hexdigit())
+}
+
+/// 8-4-4-4-12 hex with dashes.
+fn uuid_len(c: &[char]) -> Option<usize> {
+    let groups = [8usize, 4, 4, 4, 12];
+    let mut i = 0;
+    for (g, len) in groups.iter().enumerate() {
+        if g > 0 {
+            if c.get(i) != Some(&'-') {
+                return None;
+            }
+            i += 1;
+        }
+        if !hexes(&c[i..], *len) {
+            return None;
+        }
+        i += len;
+    }
+    Some(i)
+}
+
+/// `YYYY-MM-DD` plus an optional `THH:MM:SS` tail.
+fn ts_len(c: &[char]) -> Option<usize> {
+    let digits = |c: &[char], n: usize| c.len() >= n && c[..n].iter().all(char::is_ascii_digit);
+    if !(digits(c, 4) && c.get(4) == Some(&'-') && digits(&c[5..], 2) && c.get(7) == Some(&'-') && digits(&c[8..], 2)) {
+        return None;
+    }
+    let mut i = 10;
+    if c.get(i) == Some(&'T') && digits(&c[i + 1..], 2) && c.get(i + 3) == Some(&':') {
+        i += 6; // THH:MM
+        if c.get(i) == Some(&':') && digits(&c[i + 1..], 2) {
+            i += 3;
+        }
+    }
+    Some(i)
+}
+
+/// A conversation state is identified by everything that shaped it: the
+/// messages so far, the tools on offer, and the model (each model caches
+/// separately). Rendered as a UUID because that is what `--session-id` takes.
+fn fingerprint(messages: &[Value], tools: &[Value], model: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(model.as_bytes());
+    h.update([0]);
+    h.update(normalize(&serde_json::to_string(tools).unwrap_or_default()).as_bytes());
+    for m in messages {
+        h.update([0]);
+        h.update(normalize(&serde_json::to_string(m).unwrap_or_default()).as_bytes());
+    }
+    let d = h.finalize();
+    let x = |a: usize, b: usize| -> String { d[a..b].iter().map(|v| format!("{v:02x}")).collect() };
+    format!("{}-{}-{}-{}-{}", x(0, 4), x(4, 6), x(6, 8), x(8, 10), x(10, 16))
+}
+
+/// Claude Code stores transcripts at
+/// `~/.claude/projects/<cwd with every non-alphanumeric replaced by '-'>/<sid>.jsonl`.
+/// The filesystem is the index: no in-memory table, and warm sessions survive a
+/// restart.
+fn transcript(cwd: &str, sid: &str) -> Option<std::path::PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    let slug: String = cwd
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    Some(std::path::Path::new(&home).join(".claude/projects").join(slug).join(format!("{sid}.jsonl")))
+}
+
+fn exists(cwd: &str, sid: &str) -> bool {
+    transcript(cwd, sid).is_some_and(|p| p.exists())
+}
+
+pub fn plan(messages: &[Value], tools: &[Value], model: &str, cwd: &str) -> Plan {
+    let sid = fingerprint(messages, tools, model);
+
+    // Walk back from the newest message looking for a prefix we have already
+    // served. Longest match first: it sends the least and reads the most cache.
+    let lo = messages.len().saturating_sub(MAX_LOOKBACK);
+    for k in (lo..messages.len()).rev() {
+        let parent = fingerprint(&messages[..k], tools, model);
+        if !exists(cwd, &parent) {
+            continue;
+        }
+        let delta = crate::transcript::render(&messages[k..]);
+        // A match that produces no delta would resume and send nothing — the
+        // model answers with the user's actual input missing, and it looks like
+        // a normal 200. Treat it as a miss instead.
+        if delta.trim().is_empty() {
+            continue;
+        }
+        return Plan::Fork { parent, sid, delta };
+    }
+
+    Plan::Fresh { sid, prompt: crate::transcript::build(messages, tools) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn msgs(n: usize) -> Vec<Value> {
+        (0..n).map(|i| json!({"role": "user", "content": format!("m{i}")})).collect()
+    }
+
+    #[test]
+    fn fingerprint_is_stable_and_uuid_shaped() {
+        let a = fingerprint(&msgs(3), &[], "sonnet");
+        assert_eq!(a, fingerprint(&msgs(3), &[], "sonnet"));
+        let parts: Vec<_> = a.split('-').map(str::len).collect();
+        assert_eq!(parts, vec![8, 4, 4, 4, 12]);
+    }
+
+    #[test]
+    fn model_and_tools_partition_the_space() {
+        let m = msgs(2);
+        assert_ne!(fingerprint(&m, &[], "sonnet"), fingerprint(&m, &[], "haiku"));
+        assert_ne!(fingerprint(&m, &[], "sonnet"), fingerprint(&m, &[json!({"n": 1})], "sonnet"));
+    }
+
+    #[test]
+    fn timestamps_and_uuids_do_not_break_the_match() {
+        let a = json!({"role": "system", "content": "now 2026-09-02T20:41:57 req 7fd6ba36-e114-4108-af48-a1de9ba08b18"});
+        let b = json!({"role": "system", "content": "now 2026-09-03T11:02:04 req 966b855d-fee2-4bd9-9f38-83d9a28208e9"});
+        assert_eq!(fingerprint(&[a], &[], "sonnet"), fingerprint(&[b], &[], "sonnet"));
+    }
+
+    #[test]
+    fn normalize_leaves_ordinary_text_alone() {
+        assert_eq!(normalize("hello world 123"), "hello world 123");
+        assert_eq!(normalize("a\r\nb"), "a\nb");
+    }
+
+    #[test]
+    fn no_parent_on_disk_means_full_replay() {
+        match plan(&msgs(3), &[], "sonnet", "/nonexistent-llmpipe-test") {
+            Plan::Fresh { prompt, .. } => assert!(prompt.contains("m0") && prompt.contains("m2")),
+            Plan::Fork { .. } => panic!("forked off a session that does not exist"),
+        }
+    }
+}

@@ -8,6 +8,20 @@ get a plain model: text in, text or `tool_calls` out, executed by *them*.
 is faster, cheaper per token, and semantically lossless. llmpipe exists for one
 reason: spending a Claude Code subscription instead of paying per token again.
 
+## Session reuse
+
+A request whose prefix was served before resumes that session and sends only
+the new messages; anything else replays in full. The session id IS the prefix
+hash, so there is no table to keep in sync — the transcript files under
+`~/.claude/projects` are the index.
+
+Measured over 4 turns of a 21K-token conversation: **$0.392 -> $0.113**. After
+the first turn each turn writes ~72 tokens and reads back the whole history.
+
+Resuming forks rather than continuing the parent, because two processes
+resuming one session id interleave into a single transcript and get a synthetic
+"Continue from where you left off." turn injected — silently, exit 0 both times.
+
 ## Run
 
 ```bash

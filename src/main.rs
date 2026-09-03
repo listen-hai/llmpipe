@@ -2,6 +2,7 @@ mod cli;
 mod service;
 mod openai;
 mod sentinel;
+mod session;
 mod transcript;
 
 use axum::{routing::{get, post}, Router};

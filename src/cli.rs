@@ -11,8 +11,28 @@ use tokio::process::{Child, Command};
 /// - `--system-prompt`       replace the ~6600-token agent persona
 /// - `--setting-sources ''`  ignore user hooks/plugins (8.9s -> 4.2s cold start)
 /// - `--strict-mcp-config`   no MCP servers, so no grandchild processes
-pub fn spawn(model: &str, system_prompt: &str, cwd: &str) -> std::io::Result<Child> {
+/// `plan` decides whether this is a fresh session or a fork of a warm one.
+/// Forking (rather than a bare `--resume`) is what makes concurrency safe: two
+/// processes resuming one id interleave into a single transcript and get a
+/// synthetic "Continue from where you left off." turn injected, silently.
+pub fn spawn(
+    plan: &crate::session::Plan,
+    model: &str,
+    system_prompt: &str,
+    cwd: &str,
+) -> std::io::Result<Child> {
+    use crate::session::Plan;
     let mut cmd = Command::new("claude");
+    match plan {
+        Plan::Fresh { sid, .. } => {
+            cmd.args(["--session-id", sid]);
+        }
+        Plan::Fork { parent, sid, .. } => {
+            // --session-id is honored alongside --fork-session, which is what
+            // lets the id be the prefix hash instead of a mutable mapping.
+            cmd.args(["--resume", parent, "--fork-session", "--session-id", sid]);
+        }
+    }
     cmd.args(["-p", "--tools", "", "--model", model])
         .args(["--system-prompt", system_prompt])
         .args(["--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands"])

@@ -3,7 +3,7 @@
 //! prompt the CLI reports zero cache hits either way, so resume buys nothing
 //! and costs session-pollution bugs.
 
-use crate::{cli, sentinel, transcript, State};
+use crate::{cli, sentinel, session, transcript, State};
 use axum::{
     extract::{Json, State as St},
     http::{HeaderMap, StatusCode},
@@ -57,14 +57,18 @@ pub async fn chat(St(state): St<Arc<State>>, headers: HeaderMap, body: Json<Valu
     };
     let tools = body.get("tools").and_then(Value::as_array).cloned().unwrap_or_default();
     let model = map_model(body.get("model").and_then(Value::as_str).unwrap_or(""));
-    let prompt = transcript::build(messages, &tools);
+    let plan = session::plan(messages, &tools, model, &state.cwd);
+    let prompt = match &plan {
+        session::Plan::Fresh { prompt, .. } => prompt.clone(),
+        session::Plan::Fork { delta, .. } => delta.clone(),
+    };
     let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
     let Ok(permit) = state.slots.clone().acquire_owned().await else {
         return err(StatusCode::SERVICE_UNAVAILABLE, "shutting down", "unavailable");
     };
 
-    let mut child = match cli::spawn(model, transcript::SYSTEM_PROMPT, &state.cwd) {
+    let mut child = match cli::spawn(&plan, model, transcript::SYSTEM_PROMPT, &state.cwd) {
         Ok(c) => c,
         Err(e) => return err(StatusCode::BAD_GATEWAY, &format!("spawn failed: {e}"), "spawn_failed"),
     };

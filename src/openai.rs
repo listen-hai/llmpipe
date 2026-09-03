@@ -31,21 +31,18 @@ fn map_model(requested: &str) -> &'static str {
 
 /// Every endpoint that reveals the gateway exists is behind the token, not just
 /// the one that spends quota.
-fn authorized(state: &State, headers: &HeaderMap) -> Result<(), Response> {
-    let Some(want) = &state.token else { return Ok(()) };
+fn authorized(state: &State, headers: &HeaderMap) -> Option<Response> {
+    let want = state.token.as_ref()?;
     let got = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
-    if got.strip_prefix("Bearer ") == Some(want.as_str()) {
-        Ok(())
-    } else {
-        Err(err(StatusCode::UNAUTHORIZED, "bad token", "invalid_api_key"))
-    }
+    (got.strip_prefix("Bearer ") != Some(want.as_str()))
+        .then(|| err(StatusCode::UNAUTHORIZED, "bad token", "invalid_api_key"))
 }
 
 pub async fn models(St(state): St<Arc<State>>, headers: HeaderMap) -> Response {
     // supported_parameters is deliberately short and honest: temperature, top_p,
     // seed, n and logprobs have no CLI equivalent, so we advertise their absence
     // instead of silently ignoring them.
-    if let Err(e) = authorized(&state, &headers) {
+    if let Some(e) = authorized(&state, &headers) {
         return e;
     }
     Json(json!({
@@ -72,7 +69,7 @@ fn err(status: StatusCode, msg: &str, code: &str) -> Response {
 }
 
 pub async fn chat(St(state): St<Arc<State>>, headers: HeaderMap, body: Json<Value>) -> Response {
-    if let Err(e) = authorized(&state, &headers) {
+    if let Some(e) = authorized(&state, &headers) {
         return e;
     }
     let Some(messages) = body.get("messages").and_then(Value::as_array).filter(|m| !m.is_empty())

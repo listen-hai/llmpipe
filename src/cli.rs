@@ -6,11 +6,14 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
 
 /// Flags verified against the CLI:
-/// - `--tools ""`            remove Claude Code's own tools (--restricted is NOT
-///                           enough; Bash/WebFetch survive it)
-/// - `--system-prompt`       replace the ~6600-token agent persona
-/// - `--setting-sources ''`  ignore user hooks/plugins (8.9s -> 4.2s cold start)
-/// - `--strict-mcp-config`   no MCP servers, so no grandchild processes
+///
+/// - `--tools ""` removes Claude Code's own tools. `--restricted` is not enough;
+///   Bash and WebFetch survive it.
+/// - `--system-prompt` replaces the ~6600-token agent persona.
+/// - `--setting-sources ''` ignores user hooks and plugins (8.9s -> 4.2s cold
+///   start).
+/// - `--strict-mcp-config` means no MCP servers, so no grandchild processes.
+///
 /// `plan` decides whether this is a fresh session or a fork of a warm one.
 /// Forking (rather than a bare `--resume`) is what makes concurrency safe: two
 /// processes resuming one id interleave into a single transcript and get a

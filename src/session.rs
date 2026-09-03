@@ -15,6 +15,7 @@
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::path::Path;
 
 /// How far back to look for a resumable prefix. A client that edits history
 /// deeper than this replays in full, which is slower but always correct.
@@ -161,6 +162,34 @@ fn transcript(cwd: &str, sid: &str) -> Option<std::path::PathBuf> {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
     Some(std::path::Path::new(&home).join(".claude/projects").join(slug).join(format!("{sid}.jsonl")))
+}
+
+/// Transcripts are the session index, so they cannot be deleted freely — but a
+/// cold one is dead weight: past the cache TTL nothing will resume it, and its
+/// prefix would be rewritten from scratch anyway. Sweeping them keeps the
+/// directory bounded without ever removing a session still worth resuming.
+///
+/// Claude Code's own `cleanupPeriodDays` is 30 days, far past the point where a
+/// transcript can still earn a cache hit.
+pub fn sweep(cwd: &str, older_than: std::time::Duration) -> usize {
+    let Some(dir) = transcript(cwd, "x").and_then(|p| p.parent().map(Path::to_path_buf)) else {
+        return 0;
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else { return 0 };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0;
+    for e in entries.flatten() {
+        let cold = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age > older_than);
+        if cold && e.path().extension().is_some_and(|x| x == "jsonl") && std::fs::remove_file(e.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 fn exists(cwd: &str, sid: &str) -> bool {
@@ -407,5 +436,42 @@ mod ts {
     #[test]
     fn a_masked_timestamp_does_not_eat_the_next_word() {
         assert_eq!(normalize("at 2026-09-02T12:00:00.5Z ok"), "at <ts> ok");
+    }
+}
+
+#[cfg(test)]
+mod sweeping {
+    use super::*;
+
+    /// A sweep that removed a warm transcript would silently turn every
+    /// following turn into a full replay.
+    #[test]
+    fn sweeps_only_the_cold() {
+        let dir = std::env::temp_dir().join(format!("llmpipe-sweep-{}", std::process::id()));
+        let cwd = dir.to_str().unwrap();
+        let home = std::env::var("HOME").unwrap();
+        let slug: String = cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+        let pdir = std::path::Path::new(&home).join(".claude/projects").join(slug);
+        std::fs::create_dir_all(&pdir).unwrap();
+
+        let warm = pdir.join("warm.jsonl");
+        let cold = pdir.join("cold.jsonl");
+        let other = pdir.join("keep.txt");
+        for f in [&warm, &cold, &other] {
+            std::fs::write(f, "{}").unwrap();
+        }
+        // Backdate the cold one an hour.
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        filetime::set_file_mtime(&cold, filetime::FileTime::from_system_time(old)).unwrap();
+
+        let n = sweep(cwd, std::time::Duration::from_secs(600));
+
+        let (w, c, o) = (warm.exists(), cold.exists(), other.exists());
+        std::fs::remove_dir_all(&pdir).ok();
+
+        assert_eq!(n, 1, "swept the wrong number");
+        assert!(w, "removed a warm transcript");
+        assert!(!c, "kept a cold transcript");
+        assert!(o, "removed a non-transcript file");
     }
 }

@@ -43,6 +43,11 @@ curl localhost:42069/v1/chat/completions -H 'content-type: application/json' \
 LLMPIPE_MODEL and LLMPIPE_TIMEOUT_SECS from the installing shell into the
 plist, along with its PATH.
 
+One request leaves one transcript, and they are the session index rather than
+logs. Cold ones are swept at startup — past the cache TTL a transcript can no
+longer earn a hit, so nothing resumable is touched. `LLMPIPE_KEEP_SESSIONS_SECS`
+sets the cutoff (default 24h).
+
 macOS only — `install` writes a LaunchAgent. `serve` runs anywhere.
 
 `LLMPIPE_PORT` (42069) · `LLMPIPE_MAX_CONCURRENT` (4) · `LLMPIPE_TOKEN` (bearer

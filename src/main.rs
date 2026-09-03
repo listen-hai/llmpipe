@@ -53,7 +53,7 @@ fn usage() {
   status      registration, liveness, port, log path
 
 env: LLMPIPE_PORT LLMPIPE_MAX_CONCURRENT LLMPIPE_TOKEN LLMPIPE_CWD
-     LLMPIPE_TIMEOUT_SECS LLMPIPE_MODEL"
+     LLMPIPE_TIMEOUT_SECS LLMPIPE_MODEL LLMPIPE_KEEP_SESSIONS_SECS"
     );
 }
 
@@ -77,6 +77,18 @@ async fn serve() {
         .unwrap_or(cwd);
 
     check_cli_version();
+
+    // One request leaves one transcript, and they are the session index rather
+    // than logs, so they cannot simply be turned off. Sweeping the cold ones at
+    // startup bounds the directory without touching anything still resumable —
+    // past the cache TTL a transcript can no longer earn a hit anyway.
+    let keep = std::time::Duration::from_secs(
+        std::env::var("LLMPIPE_KEEP_SESSIONS_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(24 * 3600),
+    );
+    let swept = session::sweep(&cwd, keep);
+    if swept > 0 {
+        println!("swept {swept} cold transcripts");
+    }
 
     let max: usize = std::env::var("LLMPIPE_MAX_CONCURRENT").ok().and_then(|s| s.parse().ok()).filter(|n| *n > 0).unwrap_or(4);
     let state = Arc::new(State {

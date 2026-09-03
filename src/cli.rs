@@ -11,7 +11,7 @@ use tokio::process::{Child, Command};
 /// - `--system-prompt`       replace the ~6600-token agent persona
 /// - `--setting-sources ''`  ignore user hooks/plugins (8.9s -> 4.2s cold start)
 /// - `--strict-mcp-config`   no MCP servers, so no grandchild processes
-pub fn spawn(prompt: &str, model: &str, system_prompt: &str, cwd: &str) -> std::io::Result<Child> {
+pub fn spawn(model: &str, system_prompt: &str, cwd: &str) -> std::io::Result<Child> {
     let mut cmd = Command::new("claude");
     cmd.args(["-p", "--tools", "", "--model", model])
         .args(["--system-prompt", system_prompt])
@@ -22,7 +22,6 @@ pub fn spawn(prompt: &str, model: &str, system_prompt: &str, cwd: &str) -> std::
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let _ = prompt;
     cmd.spawn()
 }
 

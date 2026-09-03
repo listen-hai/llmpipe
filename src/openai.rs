@@ -64,7 +64,7 @@ pub async fn chat(St(state): St<Arc<State>>, headers: HeaderMap, body: Json<Valu
         return err(StatusCode::SERVICE_UNAVAILABLE, "shutting down", "unavailable");
     };
 
-    let mut child = match cli::spawn(&prompt, model, transcript::SYSTEM_PROMPT, &state.cwd) {
+    let mut child = match cli::spawn(model, transcript::SYSTEM_PROMPT, &state.cwd) {
         Ok(c) => c,
         Err(e) => return err(StatusCode::BAD_GATEWAY, &format!("spawn failed: {e}"), "spawn_failed"),
     };
@@ -154,6 +154,7 @@ fn stream(
                     }
                 }
                 Some("result") => {
+                    meter("stream", &v);
                     if v.get("is_error").and_then(Value::as_bool) == Some(true) {
                         let m = v.get("result").and_then(Value::as_str).unwrap_or("cli error");
                         yield Ok(Event::default().data(json!({"error": {"message": m, "code": classify(m)}}).to_string()));
@@ -184,6 +185,7 @@ async fn collect(mut child: tokio::process::Child, permit: tokio::sync::OwnedSem
             if v.get("is_error").and_then(Value::as_bool) == Some(true) {
                 cli_err = Some(v.get("result").and_then(Value::as_str).unwrap_or("cli error").to_string());
             }
+            meter("json", &v);
             text = v.get("result").and_then(Value::as_str).unwrap_or("").to_string();
             usage = v.get("usage").cloned().unwrap_or(json!({}));
         }
@@ -227,6 +229,20 @@ fn openai_usage(u: &Value) -> Value {
     let prompt = n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
     let completion = n("output_tokens");
     json!({"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion})
+}
+
+/// One line per request. Subscription quota is a utilization ratio with ~1%
+/// granularity, useless per-request, so meter with the CLI's own cost figure.
+fn meter(kind: &str, v: &Value) {
+    let u = v.get("usage").cloned().unwrap_or(json!({}));
+    let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+    println!(
+        "[meter] {kind} cost=${:.5} in={} cache_r={} cache_w={} out={} ms={}",
+        v.get("total_cost_usd").and_then(Value::as_f64).unwrap_or(0.0),
+        n("input_tokens"), n("cache_read_input_tokens"),
+        n("cache_creation_input_tokens"), n("output_tokens"),
+        v.get("duration_ms").and_then(Value::as_u64).unwrap_or(0),
+    );
 }
 
 fn classify(msg: &str) -> &'static str {

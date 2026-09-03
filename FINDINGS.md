@@ -22,9 +22,15 @@ re-derived by anyone who doesn't see the refutation.
 
 Consequences that matter here:
 
-- **A cache write that is never read costs 25% MORE than not caching.** Writes
+- **A cache write that is never read costs MORE than not caching.** Writes
   cannot be disabled independently; they happen whenever the prompt is long
   enough and a breakpoint is set.
+- **On a subscription, `claude -p` writes at 1h TTL = 2×, not 1.25×.** Verified:
+  `"cache_creation": {"ephemeral_1h_input_tokens": 32705, "ephemeral_5m_input_tokens": 0}`.
+  Break-even is therefore **3 reads per write**, not 2.
+- Env vars that change this (official): `DISABLE_PROMPT_CACHING=1` (measured:
+  $0.15166 → $0.08744, −42%), `FORCE_PROMPT_CACHING_5M=1` (2× → 1.25×),
+  `CLAUDE_CODE_PROMPT_CACHE_TTL=5m|1h`.
 - Minimum cacheable length is model-dependent: **Sonnet 5 = 1024 tokens**,
   Haiku 4.5 = 4096, Opus 5 = 512. Below the floor, *no error* — both
   `cache_creation` and `cache_read` are silently 0.
@@ -55,8 +61,21 @@ any byte and the block's prefix hash changes; there is no earlier block
 boundary to fall back to, so no partial hit is possible.
 
 > **Therefore: under stateless fork-per-request, a multi-turn agent's cache hit
-> rate is structurally 0.** Every turn pays the 1.25× write and reads nothing.
-> This is not an unoptimized implementation; it is the design.
+> rate is structurally 0.** Every turn pays the write multiplier and reads
+> nothing. This is not an unoptimized implementation; it is the design.
+
+Measured over 4 simulated turns with a growing 21K history, stateless:
+
+```
+turn1: cache_w=21046 cache_r=0  $0.09781
+turn2: cache_w=21077 cache_r=0  $0.09794
+turn3: cache_w=21108 cache_r=0  $0.09809
+turn4: cache_w=21139 cache_r=0  $0.09824      4 turns = $0.39208
+```
+
+The write grows by ~31 tokens per turn (the appended message) yet the whole 21K
+is rewritten each time. **Longer sessions make this worse, not better**: cost is
+O(n) per turn over n turns = O(n²).
 
 ### 1.4 CORRECTION — "custom system prompt disables caching" was WRONG
 
@@ -107,6 +126,74 @@ overhead, it is **42× more expensive per turn than `--resume`**.
 | `--resume` + prefix-hash map | ~$0.007 | **-92%** |
 
 ---
+
+### 1.8 `--fork-session` + a derived `--session-id` is the answer
+
+Two processes resuming the SAME session id concurrently both succeed, but the
+transcript interleaves into one file and the CLI injects a synthetic
+`"Continue from where you left off."` turn into the second one. Silent
+corruption, exit code 0 both times.
+
+Adding `--fork-session` fixes it. Two concurrent forks off one parent:
+
+```
+fork1 -> sid=c56d62f1 create=234 read=21018 $0.00518 'F1'
+fork2 -> sid=2c7c4f92 create=234 read=21018 $0.00518 'F2'
+parent transcript: still 9 lines, uncontaminated
+```
+
+**Both forks got a full cache hit AND independent session ids.** Copy-on-write
+session semantics.
+
+The child id can be *specified* rather than assigned — `--session-id` is honored
+when `--fork-session` is set:
+
+```
+want sid = a40ad037-7588-a0c7-151d-374ca30809e8
+got  sid = a40ad037-7588-a0c7-151d-374ca30809e8    match=True
+create=229 read=21018
+```
+
+> **So the session id can BE the prefix hash.** `uuid_from(sha256(prefix)[..16])`
+> is content-addressed: no LRU write-back, no read-modify-write race, and a
+> replayed request is idempotent by construction.
+
+### 1.9 Four turns via `--resume`, same history as 1.3
+
+```
+turn1: cache_w=0   cache_r=21018  $0.01941
+turn2: cache_w=224 cache_r=21018  $0.00513
+turn3: cache_w=62  cache_r=21242  $0.00453
+turn4: cache_w=62  cache_r=21304  $0.00454      4 turns = $0.03361
+```
+
+**$0.39208 → $0.03361, −91.4%.** Only the delta is written; the full history is
+read back. Cost is O(1) per turn.
+
+| turns | stateless | resume | ratio |
+|---|---|---|---|
+| 4 | $0.392 | $0.034 | 12× |
+| 10 | ~$0.98 | ~$0.06 | 16× |
+| 20 | ~$1.96 | ~$0.11 | 18× |
+
+### 1.10 Should caching be left on? Depends entirely on the read/write ratio
+
+Break-even at 1h TTL is 3 reads per write. Measured over 12 real requests in
+the meter log **before** any resume work:
+
+```
+writes: 9 requests, 82,642 tokens
+reads:  1 request,   3,009 tokens
+ratio:  0.04        (need > 3.0)
+```
+
+The single hit was a hand-constructed duplicate request; the real hermes loop
+(4 spawns) hit zero. **Under stateless serving, caching is a pure 2× loss** —
+`DISABLE_PROMPT_CACHING=1` saves 42%.
+
+But that is the wrong fix. With `--resume`/`--fork-session` the ratio inverts to
+several hundred, and caching becomes the single largest saving available.
+**Turn caching off only if resume is not being implemented.**
 
 ## 2. Wrapping an agent CLI as a plain model
 
@@ -295,13 +382,59 @@ expired and the request hangs forever.
 
 ---
 
-## 8. Open questions
+## 8. Prior art
 
-- Does the `--resume` + prefix-hash design survive concurrent requests on the
-  same prefix? (Two `--resume` calls on one session id both returned correct
-  answers, but the session jsonl showed interleaved turns and a synthetic
-  "Continue from where you left off." entry — needs a per-session lock.)
-- Can codex/agy be reframed as plain models without a `--system-prompt`
-  equivalent?
-- Policy: serving a Claude subscription to third-party agent frameworks is not
-  clearly permitted by consumer terms. Unresolved.
+Three published implementations of prefix-hash → session mapping, found by
+survey. All three send only the delta on a hit and fall back to full replay on a
+miss; they differ in how they defend concurrency.
+
+| project | key | concurrency defence |
+|---|---|---|
+| `vibec0re/trollshell` (Rust) | FNV-1a-64 over the transcript prefix; the hash IS the session title | **none** — measured the silent fork, fix specced not shipped |
+| `salaesp/claude-code-openai-wrapper` (Py) | sha256[:24] of canonicalized JSON, matches trailing prefixes up to 6 back | `fork_session=True` on every resume |
+| `rynfar/meridian` (TS, 1973★) | sha256 lineage hash + per-message hashes, classifies continuation/compaction/undo/diverged | cross-process file lock |
+
+Failure modes they hit, worth stealing the fixes for:
+
+- **Identical openings collide.** A pure content hash puts two callers who send
+  byte-identical first messages on one session. trollshell mixes the OpenAI
+  `user` field into a structurally disjoint id space.
+- **Unbounded growth.** One stable prefix → one session that nothing compacts →
+  permanent `PromptTooLong`. Fix is generation rotation on 413, with the retired
+  map persisted (an in-memory one replays the overflow after every restart).
+- **False suffix match.** meridian shipped a bug where a wrong match resumed with
+  an empty delta, so the request reached the model *with the user's input
+  missing* — HTTP 200, fluent reply, nothing in the logs. Sharpest edge in the
+  pattern; a match must be verified, not assumed.
+- **Normalize before hashing.** CRLF, ISO timestamps and UUIDs in a prompt make
+  every request a miss. Mask them.
+
+Nobody published a cache-cost measurement. The numbers in §1 appear to be the
+first.
+
+## 9. Open questions
+- Can codex/agy be reframed as plain models? codex CAN fully replace its prompt
+  (`-c model_instructions_file=...`) and remove tools (`--disable shell_tool`
+  etc., 13310 → 4360 tokens), but trimming loses its cache hits and nets out
+  slightly more expensive. agy can only APPEND (custom agent markdown body); it
+  still self-reports as "Gemini 3.8 Flash built by Google" and keeps a
+  `manage_task` tool. Its `init.tools` event lists the global registry, not the
+  active set — do not trust it.
+- **Billing bucket may have moved.** Multiple projects report a 400 reading
+  "Third-party apps now draw from your extra usage, not your plan limits", and
+  cite Anthropic support saying Agent SDK / `claude -p` usage draws on a
+  separate monthly credit rather than subscription limits. Not reproduced here —
+  our `rate_limit_event` still reports `five_hour`/`seven_day` windows — but it
+  would change the economics of this whole project. Worth watching.
+- Policy: `code.claude.com/docs/en/legal-and-compliance` forbids paying for,
+  reselling or intermediating Claude usage on *end users'* behalf, and forbids
+  collecting or intermediating Claude.ai credentials — llmpipe does none of
+  these (unmodified official binary, own login, own machine). The same page
+  explicitly permits "an end user signing in to the unmodified Claude Code
+  binary with their own subscription", and scopes plan limits to "ordinary,
+  individual usage of Claude Code and the Agent SDK". The consumer terms
+  separately restrict access "through automated or non-human means... whether
+  through a bot, script, or otherwise" except via an API key. Single-user,
+  loopback-only, low-concurrency sits near the permitted end; exposing the port,
+  sharing it, or high concurrency moves toward the prohibited end. Not legal
+  advice.

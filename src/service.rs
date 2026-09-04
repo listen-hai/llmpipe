@@ -48,21 +48,37 @@ fn launchctl(args: &[&str]) -> Result<(), String> {
     Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
 }
 
+const AUTH_TOKEN: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+
+/// An exported-but-empty variable is as good as unset: it would be written to
+/// the plist and reported as a token while the CLI treats it as nothing.
+fn env_var(k: &str) -> Option<String> {
+    std::env::var(k).ok().filter(|v| !v.is_empty())
+}
+
+/// One spelling of the plist key, shared by the writer and the reader below.
+fn plist_key(k: &str) -> String {
+    format!("<key>{k}</key>")
+}
+
 /// launchd starts with a bare environment, so anything the daemon needs has to
 /// be written into the plist. Carrying the caller's settings over means
 /// `LLMPIPE_TOKEN=x llmpipe install` installs an authenticated service rather
-/// than silently dropping the token.
+/// than silently dropping the token. `CLAUDE_CODE_OAUTH_TOKEN` rides along the
+/// same way: the spawned CLI inherits it and authenticates with that static
+/// token instead of the user's keychain login.
 fn env_block(port: u16) -> String {
-    let mut out = format!("    <key>LLMPIPE_PORT</key><string>{port}</string>\n");
+    let mut out = format!("    {}<string>{port}</string>\n", plist_key("LLMPIPE_PORT"));
     for k in [
         "LLMPIPE_TOKEN",
         "LLMPIPE_MAX_CONCURRENT",
         "LLMPIPE_CWD",
         "LLMPIPE_MODEL",
         "LLMPIPE_TIMEOUT_SECS",
+        AUTH_TOKEN,
     ] {
-        if let Ok(v) = std::env::var(k) {
-            out.push_str(&format!("    <key>{k}</key><string>{}</string>\n", xml(&v)));
+        if let Some(v) = env_var(k) {
+            out.push_str(&format!("    {}<string>{}</string>\n", plist_key(k), xml(&v)));
         }
     }
     out
@@ -88,6 +104,14 @@ fn xml(s: &str) -> String {
 }
 
 pub fn install(port: u16) -> Result<(), String> {
+    // The daemon's claude has no login of its own, so a plist without the token
+    // registers a service that fails every request — and KeepAlive keeps it
+    // failing. Refuse instead. This also protects an existing token: install
+    // rewrites the plist from the shell, so a re-install without the variable
+    // would silently drop the only copy.
+    if env_var(AUTH_TOKEN).is_none() {
+        return Err(format!("{AUTH_TOKEN} not set — run `claude setup-token`, then `{AUTH_TOKEN}=<token> llmpipe install`"));
+    }
     std::fs::create_dir_all(format!("{}/Library/LaunchAgents", home())).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(format!("{}/.llmpipe", home())).map_err(|e| e.to_string())?;
 
@@ -124,7 +148,7 @@ pub fn install(port: u16) -> Result<(), String> {
     Ok(())
 }
 
-pub fn uninstall(cwd: &str) -> Result<(), String> {
+pub fn uninstall() -> Result<(), String> {
     let _ = launchctl(&["bootout", &format!("gui/{}/{LABEL}", unsafe { libc::getuid() })]);
     wait_gone();
     match std::fs::remove_file(plist_path()) {
@@ -132,18 +156,20 @@ pub fn uninstall(cwd: &str) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!("not registered"),
         Err(e) => return Err(e.to_string()),
     }
-    // Nothing here outlives the service: the transcripts are only useful to a
-    // running gateway, the log only useful for diagnosing one. The file is
-    // removed rather than emptied — safe here, unlike in `clean`, because
-    // bootout above already reaped the daemon holding the descriptor. Say what
-    // went, so it is not a silent deletion.
-    let purged = crate::session::purge(cwd);
+    // Nothing here outlives the service: the CLI's config dir holds only the
+    // daemon's transcripts and state, the log only helps diagnose a running
+    // daemon. The log is removed rather than emptied — safe here, unlike in
+    // `clean`, because bootout above already reaped the daemon holding the
+    // descriptor. Say what went, so it is not a silent deletion, and only what
+    // actually went.
+    let dir = crate::session::config_dir();
+    if std::fs::remove_dir_all(&dir).is_ok() {
+        println!("removed {dir}");
+    }
     let (bytes, _) = log_size();
-    let removed = std::fs::remove_file(log_path()).is_ok();
-    println!(
-        "removed {purged} transcripts{}",
-        if removed { format!(" and the log ({})", human(bytes)) } else { String::new() }
-    );
+    if std::fs::remove_file(log_path()).is_ok() {
+        println!("removed the log ({})", human(bytes));
+    }
     Ok(())
 }
 
@@ -218,58 +244,24 @@ pub fn status(port: u16, cwd: &str) {
     println!("log:        {} ({}, {lines} lines)", log_path(), human(bytes));
     let (n, size) = crate::session::disk_use(cwd);
     println!("sessions:   {n} transcripts ({})", human(size));
-    println!("auth:       {}", auth_status().unwrap_or_else(|| "unreadable".into()));
+    println!("auth:       {}", auth_status(true));
 }
 
-/// The CLI keeps its OAuth in the login keychain. Reading it here is a status
-/// report, not authentication — llmpipe never touches these values otherwise,
-/// and the CLI holds and refreshes them itself.
-///
-/// Two clocks matter and only one is fatal: `expiresAt` lapses hourly and the
-/// CLI silently refreshes past it, while `refreshTokenExpiresAt` is the point
-/// where nothing can recover without a new login.
-fn auth_status() -> Option<String> {
-    let out = std::process::Command::new("security")
-        .args(["find-generic-password", "-s", "Claude Code-credentials", "-w"])
-        .output()
-        .ok()?;
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    let o = v.get("claudeAiOauth")?;
-    // A cleared field reads as 0, which is not a timestamp from 1970 — it is the
-    // CLI having given up on that credential.
-    let ms = |k: &str| o.get(k).and_then(serde_json::Value::as_f64).filter(|v| *v > 0.0);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_secs_f64();
-    let left = |k: &str| ms(k).map(|t| t / 1000.0 - now);
-
-    let plan = o.get("subscriptionType").and_then(serde_json::Value::as_str).unwrap_or("?");
-    let access = match left("expiresAt") {
-        // Lapsing is normal — the CLI refreshes on the next request — but the
-        // refresh can itself fail, and then requests 401 while this clock still
-        // says the login is good for weeks. Report the lapse without claiming
-        // it will recover.
-        Some(s) if s < 0.0 => format!("lapsed {} ago", span(-s)),
-        Some(s) => span(s),
-        None => "cleared — re-login needed".into(),
-    };
-    let refresh = match left("refreshTokenExpiresAt") {
-        Some(s) if s < 0.0 => "EXPIRED — run `claude` and /login".to_string(),
-        Some(s) => span(s),
-        None => "?".into(),
-    };
-    Some(format!("{plan}, token {access}, login valid {refresh}"))
-}
-
-fn span(secs: f64) -> String {
-    let h = secs / 3600.0;
-    if h < 1.0 {
-        format!("{:.0}m", secs / 60.0)
-    } else if h < 48.0 {
-        format!("{h:.1}h")
+/// How the spawned CLI authenticates. It runs under its own config dir with no
+/// login, so the static token is the only source — from the plist for the
+/// daemon, from this process's environment for a foreground `serve`. Reported,
+/// not verified: llmpipe never uses the value, and a revoked or expired token
+/// looks the same here until a request fails.
+pub fn auth_status(daemon: bool) -> String {
+    let present = if daemon {
+        std::fs::read_to_string(plist_path()).is_ok_and(|p| p.contains(&plist_key(AUTH_TOKEN)))
     } else {
-        format!("{:.0}d", h / 24.0)
+        env_var(AUTH_TOKEN).is_some()
+    };
+    if present {
+        format!("static token ({AUTH_TOKEN}{})", if daemon { " in plist" } else { "" })
+    } else {
+        format!("NONE — run `claude setup-token`, then `{AUTH_TOKEN}=<token> llmpipe install`")
     }
 }
 
@@ -309,17 +301,5 @@ mod trimming {
         std::fs::remove_file(&p).ok();
         assert!(same, "rewriting replaced the file instead of emptying it");
         assert_eq!(after.len(), 0);
-    }
-}
-
-#[cfg(test)]
-mod spans {
-    use super::*;
-
-    #[test]
-    fn durations_pick_a_readable_unit() {
-        assert_eq!(span(1800.0), "30m");
-        assert_eq!(span(5400.0), "1.5h");
-        assert_eq!(span(90.0 * 3600.0), "4d");
     }
 }

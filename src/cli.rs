@@ -18,6 +18,15 @@ use tokio::process::{Child, Command};
 /// Forking (rather than a bare `--resume`) is what makes concurrency safe: two
 /// processes resuming one id interleave into a single transcript and get a
 /// synthetic "Continue from where you left off." turn injected, silently.
+/// Every `claude` this process runs. Its own config dir keeps the CLI's state
+/// and credentials out of ~/.claude; auth is `CLAUDE_CODE_OAUTH_TOKEN`,
+/// inherited from the environment (the plist, for the daemon).
+pub fn command() -> Command {
+    let mut cmd = Command::new("claude");
+    cmd.env("CLAUDE_CONFIG_DIR", crate::session::config_dir());
+    cmd
+}
+
 pub fn spawn(
     plan: &crate::session::Plan,
     model: &str,
@@ -25,7 +34,7 @@ pub fn spawn(
     cwd: &str,
 ) -> std::io::Result<Child> {
     use crate::session::Plan;
-    let mut cmd = Command::new("claude");
+    let mut cmd = command();
     match plan {
         Plan::Fresh { sid, .. } => {
             cmd.args(["--session-id", sid]);

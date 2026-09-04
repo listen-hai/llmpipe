@@ -151,17 +151,32 @@ fn fingerprint(messages: &[Value], tools: &[Value], model: &str) -> String {
     format!("{}-{}-{}-{}-{}", x(0, 4), x(4, 6), x(6, 8), x(8, 10), x(10, 16))
 }
 
+/// The CLI's config dir for every process llmpipe spawns, passed as
+/// `CLAUDE_CONFIG_DIR`. Everything the CLI keeps — transcripts, `.claude.json`,
+/// sessions — lands here instead of in the user's `~/.claude`, and it never
+/// reads the user's login: the CLI keys its keychain lookup to this path, and
+/// nothing has logged in under it. So the daemon never touches the user's
+/// OAuth refresh chain (a single-use refresh token spent by one process logs
+/// the other out), and `uninstall` can remove the whole directory. The CLI
+/// creates it on first run.
+pub fn config_dir() -> String {
+    format!("{}/.llmpipe/claude", std::env::var("HOME").unwrap_or_default())
+}
+
 /// Claude Code stores transcripts at
-/// `~/.claude/projects/<cwd with every non-alphanumeric replaced by '-'>/<sid>.jsonl`.
+/// `<config dir>/projects/<cwd with every non-alphanumeric replaced by '-'>/<sid>.jsonl`.
 /// The filesystem is the index: no in-memory table, and warm sessions survive a
 /// restart.
-fn transcript(cwd: &str, sid: &str) -> Option<std::path::PathBuf> {
-    let home = std::env::var("HOME").ok()?;
+fn project_dir(cwd: &str) -> std::path::PathBuf {
     let slug: String = cwd
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    Some(std::path::Path::new(&home).join(".claude/projects").join(slug).join(format!("{sid}.jsonl")))
+    Path::new(&config_dir()).join("projects").join(slug)
+}
+
+fn transcript(cwd: &str, sid: &str) -> std::path::PathBuf {
+    project_dir(cwd).join(format!("{sid}.jsonl"))
 }
 
 /// Transcripts are the session index, so they cannot be deleted freely — but a
@@ -172,10 +187,7 @@ fn transcript(cwd: &str, sid: &str) -> Option<std::path::PathBuf> {
 /// Claude Code's own `cleanupPeriodDays` is 30 days, far past the point where a
 /// transcript can still earn a cache hit.
 pub fn sweep(cwd: &str, older_than: std::time::Duration) -> usize {
-    let Some(dir) = transcript(cwd, "x").and_then(|p| p.parent().map(Path::to_path_buf)) else {
-        return 0;
-    };
-    let Ok(entries) = std::fs::read_dir(&dir) else { return 0 };
+    let Ok(entries) = std::fs::read_dir(project_dir(cwd)) else { return 0 };
     let now = std::time::SystemTime::now();
     let mut removed = 0;
     for e in entries.flatten() {
@@ -192,18 +204,9 @@ pub fn sweep(cwd: &str, older_than: std::time::Duration) -> usize {
     removed
 }
 
-/// Remove every transcript for this cwd. Only for uninstall: these are the
-/// session index, so dropping them costs a full replay on the next request.
-pub fn purge(cwd: &str) -> usize {
-    sweep(cwd, std::time::Duration::ZERO)
-}
-
 /// Count and total size of this cwd's transcripts, for `status`.
 pub fn disk_use(cwd: &str) -> (usize, u64) {
-    let Some(dir) = transcript(cwd, "x").and_then(|p| p.parent().map(Path::to_path_buf)) else {
-        return (0, 0);
-    };
-    let Ok(entries) = std::fs::read_dir(&dir) else { return (0, 0) };
+    let Ok(entries) = std::fs::read_dir(project_dir(cwd)) else { return (0, 0) };
     entries
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
@@ -212,7 +215,7 @@ pub fn disk_use(cwd: &str) -> (usize, u64) {
 }
 
 fn exists(cwd: &str, sid: &str) -> bool {
-    transcript(cwd, sid).is_some_and(|p| p.exists())
+    transcript(cwd, sid).exists()
 }
 
 pub fn plan(messages: &[Value], tools: &[Value], model: &str, cwd: &str) -> Plan {
@@ -389,16 +392,9 @@ mod collision {
         };
 
         // Materialize the transcript the first run would have written.
-        let home = std::env::var("HOME").unwrap();
-        let slug: String = dir
-            .to_str()
-            .unwrap()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect();
-        let pdir = std::path::Path::new(&home).join(".claude/projects").join(slug);
+        let f = transcript(dir.to_str().unwrap(), &sid);
+        let pdir = project_dir(dir.to_str().unwrap());
         std::fs::create_dir_all(&pdir).unwrap();
-        let f = pdir.join(format!("{sid}.jsonl"));
         std::fs::write(&f, "{}").unwrap();
 
         let second = plan_free(&msgs, &[], "sonnet", dir.to_str().unwrap());
@@ -459,6 +455,23 @@ mod ts {
 }
 
 #[cfg(test)]
+mod layout {
+    use super::*;
+
+    /// The CLI decides this layout, not us. If it drifts, every lookup misses
+    /// silently and each request replays in full — so pin the literal shape.
+    #[test]
+    fn transcript_path_matches_the_cli_layout() {
+        let p = transcript("/Users/x/.llmpipe/cwd", "abc");
+        assert!(
+            p.ends_with(".llmpipe/claude/projects/-Users-x--llmpipe-cwd/abc.jsonl"),
+            "{}",
+            p.display()
+        );
+    }
+}
+
+#[cfg(test)]
 mod sweeping {
     use super::*;
 
@@ -468,9 +481,7 @@ mod sweeping {
     fn sweeps_only_the_cold() {
         let dir = std::env::temp_dir().join(format!("llmpipe-sweep-{}", std::process::id()));
         let cwd = dir.to_str().unwrap();
-        let home = std::env::var("HOME").unwrap();
-        let slug: String = cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-        let pdir = std::path::Path::new(&home).join(".claude/projects").join(slug);
+        let pdir = project_dir(cwd);
         std::fs::create_dir_all(&pdir).unwrap();
 
         let warm = pdir.join("warm.jsonl");

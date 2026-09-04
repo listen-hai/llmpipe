@@ -27,7 +27,7 @@ fn main() {
     let r = match cmd.as_str() {
         "serve" => return serve(),
         "install" => service::install(port),
-        "uninstall" => service::uninstall(&cwd),
+        "uninstall" => service::uninstall(),
         "start" => service::start(),
         "stop" => service::stop(),
         "restart" => service::stop().and_then(|_| service::start()),
@@ -56,7 +56,9 @@ fn usage() {
   clean       trim the log and drop transcripts older than a day
 
 env: LLMPIPE_PORT LLMPIPE_MAX_CONCURRENT LLMPIPE_TOKEN LLMPIPE_CWD
-     LLMPIPE_TIMEOUT_SECS LLMPIPE_MODEL LLMPIPE_KEEP_SESSIONS_SECS"
+     LLMPIPE_TIMEOUT_SECS LLMPIPE_MODEL LLMPIPE_KEEP_SESSIONS_SECS
+     CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`; the spawned CLI
+     runs with its own config dir, ~/.llmpipe/claude, and no other login)"
     );
 }
 
@@ -84,7 +86,9 @@ async fn serve() {
     let port = env_port();
     let cwd = work_dir();
 
-    check_cli_version();
+    check_cli_version().await;
+    println!("claude config dir: {}", session::config_dir());
+    println!("auth: {}", service::auth_status(false));
 
     // One request leaves one transcript, and they are the session index rather
     // than logs, so they cannot simply be turned off. Sweeping the cold ones at
@@ -122,8 +126,8 @@ async fn serve() {
 
 /// The CLI is an unversioned contract: `--restricted` already behaves
 /// differently from its own docs. Record what we ran against.
-fn check_cli_version() {
-    match std::process::Command::new("claude").arg("--version").output() {
+async fn check_cli_version() {
+    match cli::command().arg("--version").output().await {
         Ok(o) => println!("claude {}", String::from_utf8_lossy(&o.stdout).trim()),
         Err(e) => {
             eprintln!("`claude` not runnable: {e}");

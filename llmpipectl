@@ -1,0 +1,37 @@
+#!/bin/bash
+# Build, register, update or remove llmpipe. Everything else is `llmpipe <cmd>`.
+set -eu
+cd "$(dirname "$0")"
+ROOT="$HOME/.local"   # binary lands in $ROOT/bin, which is what the plist points at
+PLIST="$HOME/Library/LaunchAgents/dev.llmpipe.gateway.plist"
+
+build() { cargo install --path . --root "$ROOT" --quiet; }
+
+case "${1:-}" in
+  install)
+    build
+    if [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
+      echo "Run \`claude setup-token\` in another terminal and paste the token here."
+      read -rsp 'token: ' CLAUDE_CODE_OAUTH_TOKEN; echo
+      export CLAUDE_CODE_OAUTH_TOKEN
+    fi
+    "$ROOT/bin/llmpipe" install   # refuses an empty token
+    ;;
+  update)
+    # A restart reuses the plist, so one written before the token existed
+    # cannot be fixed here.
+    grep -q CLAUDE_CODE_OAUTH_TOKEN "$PLIST" 2>/dev/null \
+      || { echo "no token in the plist; run ./llmpipectl install" >&2; exit 1; }
+    build
+    "$ROOT/bin/llmpipe" restart
+    ;;
+  uninstall)
+    [ -x "$ROOT/bin/llmpipe" ] && "$ROOT/bin/llmpipe" uninstall
+    # A binary that was copied in rather than cargo-installed is unknown to cargo.
+    cargo uninstall --root "$ROOT" llmpipe --quiet 2>/dev/null || rm -f "$ROOT/bin/llmpipe"
+    ;;
+  *)
+    echo "usage: llmpipectl install | update | uninstall" >&2
+    exit 2
+    ;;
+esac

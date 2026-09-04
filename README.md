@@ -13,7 +13,7 @@ reason: spending a Claude Code subscription instead of paying per token again.
 A request whose prefix was served before resumes that session and sends only
 the new messages; anything else replays in full. The session id IS the prefix
 hash, so there is no table to keep in sync — the transcript files under
-`~/.claude/projects` are the index.
+`~/.llmpipe/claude/projects` are the index.
 
 Measured over 4 turns of a 21K-token conversation: **$0.392 -> $0.031**. After
 the first turn each turn writes ~72 tokens and reads back the whole history.
@@ -25,10 +25,28 @@ resuming one session id interleave into a single transcript and get a synthetic
 ## Run
 
 ```bash
-cargo build --release && cp target/release/llmpipe ~/.local/bin/
-llmpipe install     # register with launchd, start now and at login
+claude setup-token    # a long-lived subscription token for the daemon's own use
+./llmpipectl install  # cargo install into ~/.local/bin, prompt for the token, register with launchd
 llmpipe status
 ```
+
+`./llmpipectl update` rebuilds and restarts; `./llmpipectl uninstall` unregisters
+and removes the binary. Without the wrapper that is `cargo install --path . --root
+~/.local` followed by `CLAUDE_CODE_OAUTH_TOKEN=<token> llmpipe install`.
+
+The spawned `claude` runs with its own config dir, `~/.llmpipe/claude`, and
+authenticates with that token. It never reads or refreshes the login in your
+`~/.claude`: Anthropic's refresh tokens are single-use, so a daemon sharing your
+interactive login would log it out (or be logged out by it) every 8 hours.
+The token is subscription-scoped, not an API key — it bills the same plan as
+`/login`, it just doesn't rotate. It is the daemon's only credential, so
+`install` refuses to register without one. The mechanism and the incident
+behind it are in AUTH.md.
+
+Upgrading from a version that shared `~/.claude`: the old transcripts under
+`~/.claude/projects/-…--llmpipe-cwd/` are no longer read or swept; delete that
+directory yourself. The old plist has no token, so the first upgrade is
+`./llmpipectl install`, not `update`.
 
 `install` `uninstall` `start` `stop` `restart` `status` `clean` `serve` — supervision,
 restart-on-crash and logging are launchd's; these subcommands only write the
@@ -40,19 +58,26 @@ curl localhost:42069/v1/chat/completions -H 'content-type: application/json' \
 ```
 
 `install` carries LLMPIPE_TOKEN, LLMPIPE_MAX_CONCURRENT, LLMPIPE_CWD,
-LLMPIPE_MODEL and LLMPIPE_TIMEOUT_SECS from the installing shell into the
-plist, along with its PATH.
+LLMPIPE_MODEL, LLMPIPE_TIMEOUT_SECS and CLAUDE_CODE_OAUTH_TOKEN from the
+installing shell into the plist, along with its PATH. The plist
+(`~/Library/LaunchAgents/dev.llmpipe.gateway.plist`) is what launchd reads to
+start the daemon, and it is the only place the token lives, in plain text;
+keep it out of your shell rc or it will also take over your interactive
+`claude`. `uninstall` deletes the plist, which removes the local copy of the
+token and nothing more: the token stays valid server-side for a year from
+minting. No CLI or API can revoke it; that is claude.ai → Settings → Claude
+Code → revoke, and it is on you after `uninstall`.
 
 One request leaves one transcript, and they are the session index rather than
 logs. Cold ones are swept at startup — past the cache TTL a transcript can no
 longer earn a hit, so nothing resumable is touched. `LLMPIPE_KEEP_SESSIONS_SECS`
 sets the cutoff (default 24h).
 
-`status` also reports how long the CLI's OAuth is good for, read from the login
-keychain — llmpipe never uses those values, the CLI holds and refreshes them
-itself. `llmpipe clean` empties the log and does the same sweep on demand; `status`
-reports the size of both. `uninstall` drops everything, since neither the log
-nor the transcripts outlive the service.
+`status` also reports whether the plist carries the token; it cannot tell a
+revoked one from a live one, only a request can. `llmpipe clean` empties the
+log and does the same sweep on demand; `status` reports the size of both.
+`uninstall` removes the log and the whole `~/.llmpipe/claude` dir, since
+nothing in either outlives the service.
 
 macOS only — `install` writes a LaunchAgent. `serve` runs anywhere.
 

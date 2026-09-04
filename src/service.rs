@@ -218,6 +218,59 @@ pub fn status(port: u16, cwd: &str) {
     println!("log:        {} ({}, {lines} lines)", log_path(), human(bytes));
     let (n, size) = crate::session::disk_use(cwd);
     println!("sessions:   {n} transcripts ({})", human(size));
+    println!("auth:       {}", auth_status().unwrap_or_else(|| "unreadable".into()));
+}
+
+/// The CLI keeps its OAuth in the login keychain. Reading it here is a status
+/// report, not authentication — llmpipe never touches these values otherwise,
+/// and the CLI holds and refreshes them itself.
+///
+/// Two clocks matter and only one is fatal: `expiresAt` lapses hourly and the
+/// CLI silently refreshes past it, while `refreshTokenExpiresAt` is the point
+/// where nothing can recover without a new login.
+fn auth_status() -> Option<String> {
+    let out = std::process::Command::new("security")
+        .args(["find-generic-password", "-s", "Claude Code-credentials", "-w"])
+        .output()
+        .ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let o = v.get("claudeAiOauth")?;
+    // A cleared field reads as 0, which is not a timestamp from 1970 — it is the
+    // CLI having given up on that credential.
+    let ms = |k: &str| o.get(k).and_then(serde_json::Value::as_f64).filter(|v| *v > 0.0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs_f64();
+    let left = |k: &str| ms(k).map(|t| t / 1000.0 - now);
+
+    let plan = o.get("subscriptionType").and_then(serde_json::Value::as_str).unwrap_or("?");
+    let access = match left("expiresAt") {
+        // Lapsing is normal — the CLI refreshes on the next request — but the
+        // refresh can itself fail, and then requests 401 while this clock still
+        // says the login is good for weeks. Report the lapse without claiming
+        // it will recover.
+        Some(s) if s < 0.0 => format!("lapsed {} ago", span(-s)),
+        Some(s) => span(s),
+        None => "cleared — re-login needed".into(),
+    };
+    let refresh = match left("refreshTokenExpiresAt") {
+        Some(s) if s < 0.0 => "EXPIRED — run `claude` and /login".to_string(),
+        Some(s) => span(s),
+        None => "?".into(),
+    };
+    Some(format!("{plan}, token {access}, login valid {refresh}"))
+}
+
+fn span(secs: f64) -> String {
+    let h = secs / 3600.0;
+    if h < 1.0 {
+        format!("{:.0}m", secs / 60.0)
+    } else if h < 48.0 {
+        format!("{h:.1}h")
+    } else {
+        format!("{:.0}d", h / 24.0)
+    }
 }
 
 fn human(b: u64) -> String {
@@ -256,5 +309,17 @@ mod trimming {
         std::fs::remove_file(&p).ok();
         assert!(same, "rewriting replaced the file instead of emptying it");
         assert_eq!(after.len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod spans {
+    use super::*;
+
+    #[test]
+    fn durations_pick_a_readable_unit() {
+        assert_eq!(span(1800.0), "30m");
+        assert_eq!(span(5400.0), "1.5h");
+        assert_eq!(span(90.0 * 3600.0), "4d");
     }
 }

@@ -48,7 +48,9 @@ logs. Cold ones are swept at startup — past the cache TTL a transcript can no
 longer earn a hit, so nothing resumable is touched. `LLMPIPE_KEEP_SESSIONS_SECS`
 sets the cutoff (default 24h).
 
-`llmpipe clean` empties the log and does the same sweep on demand; `status`
+`status` also reports how long the CLI's OAuth is good for, read from the login
+keychain — llmpipe never uses those values, the CLI holds and refreshes them
+itself. `llmpipe clean` empties the log and does the same sweep on demand; `status`
 reports the size of both. `uninstall` drops everything, since neither the log
 nor the transcripts outlive the service.
 

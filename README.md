@@ -84,6 +84,15 @@ macOS only — `install` writes a LaunchAgent. `serve` runs anywhere.
 `LLMPIPE_PORT` (42069) · `LLMPIPE_MAX_CONCURRENT` (4) · `LLMPIPE_TOKEN` (bearer
 auth, off by default) · `LLMPIPE_CWD` (`~/.llmpipe/cwd`)
 
+`LLMPIPE_CWD` is the spawned CLI's working directory, and it stays empty: nothing
+is ever written there. It exists for two properties. Fixed, because the CLI
+buckets transcripts by working directory and session resume only looks in that
+one bucket. Empty, because the CLI reads the working directory as a project —
+CLAUDE.md, `.claude/`, git state, the tree — and all of it would enter the
+model's context. Your home or the config dir would both be scanned; a dedicated
+empty directory scans to nothing. Point it elsewhere if you like, but at
+another empty directory.
+
 ## Design
 
 Wrapped as a model, not an agent: `--tools ""` removes Claude Code's own tools

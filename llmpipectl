@@ -2,8 +2,7 @@
 # Build, register, update or remove llmpipe. Everything else is `llmpipe <cmd>`.
 set -eu
 cd "$(dirname "$0")"
-ROOT="$HOME/.local"   # binary lands in $ROOT/bin, which is what the plist points at
-PLIST="$HOME/Library/LaunchAgents/dev.llmpipe.gateway.plist"
+ROOT="$HOME/.local"   # binary lands in $ROOT/bin, which is what the service unit points at
 
 build() { cargo install --path . --root "$ROOT" --quiet; }
 
@@ -18,12 +17,8 @@ case "${1:-}" in
     "$ROOT/bin/llmpipe" install   # refuses an empty token
     ;;
   update)
-    # A restart reuses the plist, so one written before the token existed
-    # cannot be fixed here.
-    grep -q CLAUDE_CODE_OAUTH_TOKEN "$PLIST" 2>/dev/null \
-      || { echo "no token in the plist; run ./llmpipectl install" >&2; exit 1; }
     build
-    "$ROOT/bin/llmpipe" restart
+    "$ROOT/bin/llmpipe" restart   # refuses a unit written before the token existed
     ;;
   uninstall)
     [ -x "$ROOT/bin/llmpipe" ] && "$ROOT/bin/llmpipe" uninstall

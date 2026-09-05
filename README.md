@@ -59,14 +59,16 @@ curl localhost:42069/v1/chat/completions -H 'content-type: application/json' \
 
 `install` carries LLMPIPE_TOKEN, LLMPIPE_MAX_CONCURRENT, LLMPIPE_CWD,
 LLMPIPE_MODEL, LLMPIPE_TIMEOUT_SECS and CLAUDE_CODE_OAUTH_TOKEN from the
-installing shell into the plist, along with its PATH. The plist
-(`~/Library/LaunchAgents/dev.llmpipe.gateway.plist`) is what launchd reads to
-start the daemon, and it is the only place the token lives, in plain text;
-keep it out of your shell rc or it will also take over your interactive
-`claude`. `uninstall` deletes the plist, which removes the local copy of the
-token and nothing more: the token stays valid server-side for a year from
-minting. No CLI or API can revoke it; that is claude.ai → Settings → Claude
-Code → revoke, and it is on you after `uninstall`.
+installing shell into the service unit, along with its PATH. The unit — a
+LaunchAgent plist at `~/Library/LaunchAgents/dev.llmpipe.gateway.plist` on
+macOS, a systemd user unit at `~/.config/systemd/user/llmpipe.service` on
+Linux — is what the supervisor reads to start the daemon, and it is the only
+place the token lives, in plain text with mode 0600; keep it out of your shell
+rc or it will also take over your interactive `claude`. `uninstall` deletes the
+unit, which removes the local copy of the token and nothing more: the token
+stays valid server-side for a year from minting. No CLI or API can revoke it;
+that is claude.ai → Settings → Claude Code → revoke, and it is on you after
+`uninstall`.
 
 One request leaves one transcript, and they are the session index rather than
 logs. Cold ones are swept at startup — past the cache TTL a transcript can no
@@ -79,7 +81,9 @@ log and does the same sweep on demand; `status` reports the size of both.
 `uninstall` removes the log and the whole `~/.llmpipe/claude` dir, since
 nothing in either outlives the service.
 
-macOS only — `install` writes a LaunchAgent. `serve` runs anywhere.
+macOS and Linux — `install` writes a LaunchAgent or a systemd user unit and
+enables it. On Linux, user units stop at logout unless you run
+`loginctl enable-linger $USER`. `serve` runs anywhere.
 
 `LLMPIPE_PORT` (42069) · `LLMPIPE_MAX_CONCURRENT` (4) · `LLMPIPE_TOKEN` (bearer
 auth, off by default) · `LLMPIPE_CWD` (`~/.llmpipe/cwd`) · `LLMPIPE_MODEL`

@@ -244,6 +244,9 @@ pub fn install(port: u16) -> Result<(), String> {
     if env_var(AUTH_TOKEN).is_none() {
         return Err(format!("{AUTH_TOKEN} not set — run `claude setup-token`, then `{AUTH_TOKEN}=<token> llmpipe install`"));
     }
+    // The unit inherits this shell's PATH, so if `claude` is not findable now
+    // the daemon would start, exit, and be restarted forever.
+    run("claude", &["--version"]).map_err(|e| format!("`claude` not runnable: {e}"))?;
     let unit_path = sys::unit_path();
     if let Some(dir) = std::path::Path::new(&unit_path).parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;

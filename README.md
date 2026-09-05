@@ -82,7 +82,8 @@ nothing in either outlives the service.
 macOS only — `install` writes a LaunchAgent. `serve` runs anywhere.
 
 `LLMPIPE_PORT` (42069) · `LLMPIPE_MAX_CONCURRENT` (4) · `LLMPIPE_TOKEN` (bearer
-auth, off by default) · `LLMPIPE_CWD` (`~/.llmpipe/cwd`)
+auth, off by default) · `LLMPIPE_CWD` (`~/.llmpipe/cwd`) · `LLMPIPE_MODEL`
+(`sonnet`, used when a request names no model)
 
 `LLMPIPE_CWD` is the spawned CLI's working directory, and it stays empty: nothing
 is ever written there. It exists for two properties. Fixed, because the CLI
@@ -111,7 +112,8 @@ reasoning behind each choice are in FINDINGS.md.
 - `/v1/models` is an advertisement, not a gate: a `model` it doesn't list is
   passed to the CLI unchanged (any alias it knows, any full model id), so a new
   model needs no change here. A name the CLI rejects comes back as an error
-  rather than a silent fallback; an empty `model` means `sonnet`.
+  rather than a silent fallback; an empty `model` means `LLMPIPE_MODEL`, or
+  `sonnet` if that is unset.
 - Sentinel-parsed tool calls are less reliable than native function calling, and
   buffer until the closing tag, so a call does not stream incrementally.
 - Text only — image parts are dropped.

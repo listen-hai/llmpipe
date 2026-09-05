@@ -27,9 +27,10 @@ const MODELS: &[(&str, &str)] = &[
     ("claude-haiku-4-5", "haiku"),
 ];
 
+/// A request without a model gets `LLMPIPE_MODEL`, else `sonnet`.
 fn map_model(requested: &str) -> &str {
     if requested.is_empty() {
-        return "sonnet";
+        return default_model();
     }
     MODELS
         .iter()
@@ -61,6 +62,12 @@ pub async fn models(St(state): St<Arc<State>>, headers: HeaderMap) -> Response {
             "supported_parameters": ["tools", "tool_choice", "stream"],
         })).collect::<Vec<_>>()
     })).into_response()
+}
+
+fn default_model() -> &'static str {
+    // Leaked once: the value never changes for the life of the process.
+    static DEFAULT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DEFAULT.get_or_init(|| std::env::var("LLMPIPE_MODEL").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "sonnet".into()))
 }
 
 /// OpenAI clients branch on `type`, not just the HTTP status.
@@ -478,7 +485,7 @@ mod tests {
     /// to accept or reject, so a new model never needs a change here.
     #[test]
     fn unlisted_models_pass_through() {
-        assert_eq!(map_model(""), "sonnet");
+        assert_eq!(map_model(""), default_model());
         assert_eq!(map_model("claude-haiku-4-5"), "haiku");
         assert_eq!(map_model("fable"), "fable");
         assert_eq!(map_model("opus[1m]"), "opus[1m]");

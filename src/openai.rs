@@ -15,18 +15,27 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
+/// What `/v1/models` advertises, mapped to the CLI's tier aliases. Only an
+/// advertisement: the CLI accepts every alias it knows and any full model id,
+/// so anything not listed here is passed through unchanged and a new model
+/// needs no change on this side. The CLI rejects a name it doesn't know, and
+/// that error reaches the client instead of a silent substitution.
 const MODELS: &[(&str, &str)] = &[
+    ("claude-fable-5", "fable"),
     ("claude-opus-5", "opus"),
     ("claude-sonnet-5", "sonnet"),
     ("claude-haiku-4-5", "haiku"),
 ];
 
-fn map_model(requested: &str) -> &'static str {
+fn map_model(requested: &str) -> &str {
+    if requested.is_empty() {
+        return "sonnet";
+    }
     MODELS
         .iter()
-        .find(|(id, alias)| *id == requested || *alias == requested)
+        .find(|(id, _)| *id == requested)
         .map(|(_, a)| *a)
-        .unwrap_or("sonnet")
+        .unwrap_or(requested)
 }
 
 /// Every endpoint that reveals the gateway exists is behind the token, not just
@@ -465,10 +474,15 @@ mod tests {
         assert!(to_tool_call(0, "{\"name\":\"f\"}", &d).is_some());
     }
 
+    /// The table only translates advertised ids; everything else is the CLI's
+    /// to accept or reject, so a new model never needs a change here.
     #[test]
-    fn unknown_model_falls_back() {
-        assert_eq!(map_model("gpt-4o"), "sonnet");
+    fn unlisted_models_pass_through() {
+        assert_eq!(map_model(""), "sonnet");
         assert_eq!(map_model("claude-haiku-4-5"), "haiku");
+        assert_eq!(map_model("fable"), "fable");
+        assert_eq!(map_model("opus[1m]"), "opus[1m]");
+        assert_eq!(map_model("claude-opus-5-1"), "claude-opus-5-1");
     }
 
     #[test]

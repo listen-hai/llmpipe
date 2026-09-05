@@ -108,6 +108,10 @@ reasoning behind each choice are in FINDINGS.md.
 
 - `temperature`, `top_p`, `max_tokens`, `stop`, `seed`, `n`, `logprobs` have no
   CLI equivalent and are ignored; `/v1/models` advertises only what works.
+- `/v1/models` is an advertisement, not a gate: a `model` it doesn't list is
+  passed to the CLI unchanged (any alias it knows, any full model id), so a new
+  model needs no change here. A name the CLI rejects comes back as an error
+  rather than a silent fallback; an empty `model` means `sonnet`.
 - Sentinel-parsed tool calls are less reliable than native function calling, and
   buffer until the closing tag, so a call does not stream incrementally.
 - Text only — image parts are dropped.

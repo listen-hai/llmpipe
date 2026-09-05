@@ -4,11 +4,7 @@ set -eu
 cd "$(dirname "$0")"
 ROOT="$HOME/.local"   # binary lands in $ROOT/bin, which is what the service unit points at
 
-build() {
-  command -v cargo >/dev/null \
-    || { echo "cargo not found: install Rust (https://rustup.rs), then \`source ~/.cargo/env\`" >&2; exit 1; }
-  cargo install --path . --root "$ROOT" --quiet
-}
+build() { cargo install --path . --root "$ROOT" --quiet; }
 
 case "${1:-}" in
   install)

@@ -4,7 +4,7 @@
 //! the delta; anything else replays in full. See `session` for why the id is the
 //! prefix hash and why resumes fork.
 
-use crate::{cli, sentinel, session, transcript, State};
+use crate::{cli, route, sentinel, session, transcript, State};
 use axum::{
     extract::{Json, State as St},
     http::{HeaderMap, StatusCode},
@@ -48,6 +48,33 @@ fn authorized(state: &State, headers: &HeaderMap) -> Option<Response> {
         .then(|| err(StatusCode::UNAUTHORIZED, "bad token", "invalid_api_key"))
 }
 
+/// Binding 127.0.0.1 keeps other machines out but not a web page: DNS rebinding
+/// points an attacker's hostname at 127.0.0.1, and the browser then treats the
+/// gateway as same-origin and lets the page spend the subscription. The page
+/// cannot forge `Host`, so only a loopback name gets in. Runs before the token
+/// check, and on every route, `/healthz` included.
+pub async fn local_only(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let host = req
+        .headers()
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| req.uri().host());
+    if host.is_some_and(is_loopback_host) {
+        next.run(req).await
+    } else {
+        err(StatusCode::FORBIDDEN, "only loopback Host names are served", "forbidden_host")
+    }
+}
+
+/// `localhost`, `127.0.0.1` or `[::1]`, with or without a port.
+fn is_loopback_host(h: &str) -> bool {
+    let name = match h.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => h.rsplit_once(':').map_or(h, |(n, _)| n),
+    };
+    matches!(name.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1")
+}
+
 pub async fn models(St(state): St<Arc<State>>, headers: HeaderMap) -> Response {
     // supported_parameters is deliberately short and honest: temperature, top_p,
     // seed, n and logprobs have no CLI equivalent, so we advertise their absence
@@ -75,7 +102,8 @@ fn err_type(code: &str) -> &'static str {
     match code {
         "rate_limit_exceeded" => "rate_limit_error",
         "invalid_api_key" => "authentication_error",
-        "upstream_error" | "spawn_failed" | "write_failed" | "timeout" => "server_error",
+        "upstream_error" | "spawn_failed" | "write_failed" | "timeout" | "backend_unavailable" => "server_error",
+        "forbidden_host" => "permission_error",
         _ => "invalid_request_error",
     }
 }
@@ -108,7 +136,13 @@ pub async fn chat(
     // a name we fail to recognize here silently turns that tool's calls into
     // plain text — the tool loop then just stops, with no error anywhere.
     let declared: Vec<String> = tools.iter().filter_map(tool_name).collect();
-    let model = map_model(body.get("model").and_then(Value::as_str).unwrap_or(""));
+    let model = match route::route(body.get("model").and_then(Value::as_str).unwrap_or("")) {
+        Ok((route::Backend::Claude, m)) => map_model(m),
+        Ok((route::Backend::Codex, _)) => {
+            return err(StatusCode::NOT_IMPLEMENTED, "the codex backend is not built yet", "backend_unavailable")
+        }
+        Err(m) => return err(StatusCode::BAD_REQUEST, &m, "model_not_found"),
+    };
     let plan = session::plan_free(messages, &tools, model, &state.cwd);
     let prompt = match &plan {
         session::Plan::Fresh { prompt, .. } => prompt.clone(),
@@ -516,6 +550,17 @@ mod tests {
         assert!(to_tool_call(0, body, &declared).is_none());
         assert!(to_tool_call(0, body, &[]).is_none(), "no tools declared means no calls");
         assert!(to_tool_call(0, r#"{"name":"fetch","arguments":{}}"#, &declared).is_some());
+    }
+
+    /// A rebinding page arrives with its own hostname; only loopback names pass.
+    #[test]
+    fn only_loopback_hosts() {
+        for h in ["localhost", "localhost:42069", "127.0.0.1:42069", "[::1]:42069", "LOCALHOST"] {
+            assert!(is_loopback_host(h), "{h}");
+        }
+        for h in ["evil.com", "evil.com:42069", "127.0.0.1.evil.com", "localhost.evil.com:42069", "[::2]:1", ""] {
+            assert!(!is_loopback_host(h), "{h}");
+        }
     }
 
     #[test]

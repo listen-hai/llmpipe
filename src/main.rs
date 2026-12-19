@@ -1,6 +1,7 @@
 mod cli;
 mod service;
 mod openai;
+mod route;
 mod sentinel;
 mod session;
 mod transcript;
@@ -116,6 +117,7 @@ async fn serve() {
         .route("/v1/chat/completions", post(openai::chat))
         .route("/v1/models", get(openai::models))
         .route("/healthz", get(|| async { "ok" }))
+        .layer(axum::middleware::from_fn(openai::local_only))
         .with_state(state);
 
     let addr = format!("127.0.0.1:{port}");

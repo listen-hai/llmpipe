@@ -58,9 +58,9 @@ impl Backend {
 
 /// A running CLI, as its own process-group leader. Every exit path ends in
 /// `Drop` — a finished turn, a timeout, a client that hung up mid-stream, a
-/// refusal — and a CLI still running there is killed with its whole group, so
-/// nothing it launched outlives the request. `kill_on_drop` alone reaches only
-/// the CLI itself.
+/// refusal — and there its whole group is killed, whether or not the CLI itself
+/// has exited, so nothing it launched outlives the request. `kill_on_drop`
+/// alone reaches only the CLI itself.
 pub struct Proc(pub Child);
 
 impl Proc {
@@ -86,12 +86,30 @@ impl Proc {
 
 impl Drop for Proc {
     fn drop(&mut self) {
-        // Only while the leader is unreaped: after that its pid, and so the
-        // pgid, may already belong to an unrelated process.
-        if matches!(self.0.try_wait(), Ok(None)) {
+        // Signal before anything reaps the leader. `try_wait` here would free its
+        // pid, the only safe handle on the group, and a command it backgrounded
+        // before exiting would outlive the request. Nothing in llmpipe waits on
+        // the child, so `id()` stays Some until this drop.
+        let Some(pid) = self.0.id() else { return };
+        if leader_exited(pid) {
+            // A dead leader forks nothing more, so one signal reaches what it left.
+            // SAFETY: as in `kill`; the unreaped zombie keeps the pgid ours.
+            unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+        } else {
             self.kill();
         }
     }
+}
+
+/// Whether `pid` has exited, without reaping it. Unknown counts as running, so
+/// an error takes the full kill.
+fn leader_exited(pid: u32) -> bool {
+    // SAFETY: waitid writes only into `info`; WNOWAIT leaves the child unreaped.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let r = unsafe {
+        libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT)
+    };
+    r == 0 && info.si_pid != 0
 }
 
 /// Write the prompt, then drop stdin to close it. Without the close a CLI

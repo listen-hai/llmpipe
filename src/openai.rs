@@ -348,10 +348,13 @@ fn stream(
                     "choices": [],
                     "usage": u,
                 }).to_string())),
-                Out::Done => ended = true,
+                // A terminal event ends the read: a command the CLI backgrounded
+                // can hold stdout open long after the turn is over.
+                Out::Done => { ended = true; break }
                 Out::Failed(m) => {
                     ended = true;
                     yield Ok(Event::default().data(json!({"error": {"message": m, "code": classify(&m)}}).to_string()));
+                    break;
                 }
                 Out::Refused(kind) => {
                     child.kill();
@@ -398,8 +401,10 @@ async fn collect(
             Step::Out(Out::Text(t)) => text.push_str(&t),
             Step::Out(Out::Usage(u)) => usage = Some(u),
             Step::Out(Out::Quota(q)) => quota = Some(q),
-            Step::Out(Out::Done) => ended = true,
-            Step::Out(Out::Failed(m)) => { ended = true; cli_err = Some(m) }
+            // Terminal: stop here rather than wait for EOF, which a backgrounded
+            // command holding stdout would postpone until the deadline.
+            Step::Out(Out::Done) => { ended = true; break }
+            Step::Out(Out::Failed(m)) => { ended = true; cli_err = Some(m); break }
             Step::Out(Out::Refused(kind)) => {
                 child.kill();
                 return with_quota(err(StatusCode::BAD_GATEWAY, &refusal(&kind), "agent_action_refused"), quota);

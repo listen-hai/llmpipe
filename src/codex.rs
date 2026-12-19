@@ -138,7 +138,10 @@ pub fn parse(v: &Value) -> Vec<Out> {
             eprintln!("[codex] {}", s("/message").unwrap_or(""));
             vec![]
         }
-        _ => vec![],
+        Some("thread.started" | "turn.started") => vec![],
+        // Deny by default here too: an event type this version never sent may
+        // be a new way to act, and the item allowlist would never see it.
+        other => vec![Out::Refused(format!("event {}", other.unwrap_or("<untyped>")))],
     }
 }
 
@@ -194,5 +197,12 @@ mod tests {
             let line = format!(r#"{{"type":"item.completed","item":{{"id":"i","type":"{kind}"}}}}"#);
             assert_eq!(p(&line), vec![Out::Refused(kind.into())], "{kind}");
         }
+    }
+
+    /// An event type 0.153.0 never sent is refused, not skipped.
+    #[test]
+    fn unknown_event_types_are_refused() {
+        assert_eq!(p(r#"{"type":"exec.requested","command":"ls"}"#), vec![Out::Refused("event exec.requested".into())]);
+        assert_eq!(p(r#"{"command":"ls"}"#), vec![Out::Refused("event <untyped>".into())]);
     }
 }

@@ -16,7 +16,7 @@ use futures::stream::Stream;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
-use tokio::process::{Child, ChildStderr, ChildStdout};
+use tokio::process::{ChildStderr, ChildStdout};
 
 /// What `/v1/models` advertises, mapped to the CLI's tier aliases. Only an
 /// advertisement: the CLI accepts every alias it knows and any full model id,
@@ -164,16 +164,16 @@ pub async fn chat(
         Ok(c) => c,
         Err(e) => return err(StatusCode::BAD_GATEWAY, &format!("spawn failed: {e}"), "spawn_failed"),
     };
-    if let Err(e) = backend::feed(&mut child, &prompt).await {
+    if let Err(e) = backend::feed(&mut child.0, &prompt).await {
         return err(StatusCode::BAD_GATEWAY, &format!("write failed: {e}"), "write_failed");
     }
 
     // Take the pipes here, eagerly: the SSE generator body does not run until
     // the first poll, and anything left owned by it can be dropped first.
-    let out = child.stdout.take().expect("piped");
+    let out = child.0.stdout.take().expect("piped");
     let reader = Reader { lines: BufReader::new(out).lines(), backend, queue: Default::default(),
         started: std::time::Instant::now(), deadline: state.timeout };
-    let errs = drain(child.stderr.take(), streaming);
+    let errs = drain(child.0.stderr.take(), streaming);
     if streaming {
         Sse::new(stream(child, reader, errs, permit, declared)).into_response()
     } else {
@@ -296,14 +296,14 @@ fn refusal(kind: &str) -> String {
 }
 
 fn stream(
-    mut child: Child,
+    mut child: backend::Proc,
     mut rd: Reader,
     errs: tokio::task::JoinHandle<String>,
     permit: tokio::sync::OwnedSemaphorePermit,
     declared: Vec<String>,
 ) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
     async_stream::stream! {
-        // `child` is held so kill_on_drop fires when the client disconnects mid-stream.
+        // `child` is held so its group is killed when the client disconnects mid-stream.
         let _permit = permit;
         let mut sent = sentinel::Sentinel::default();
         let mut calls = 0usize;
@@ -354,7 +354,7 @@ fn stream(
                     yield Ok(Event::default().data(json!({"error": {"message": m, "code": classify(&m)}}).to_string()));
                 }
                 Out::Refused(kind) => {
-                    backend::kill_tree(&mut child);
+                    child.kill();
                     refused = Some(kind);
                     break;
                 }
@@ -381,7 +381,7 @@ fn stream(
 }
 
 async fn collect(
-    mut child: Child,
+    mut child: backend::Proc,
     mut rd: Reader,
     errs: tokio::task::JoinHandle<String>,
     permit: tokio::sync::OwnedSemaphorePermit,
@@ -401,7 +401,7 @@ async fn collect(
             Step::Out(Out::Done) => ended = true,
             Step::Out(Out::Failed(m)) => { ended = true; cli_err = Some(m) }
             Step::Out(Out::Refused(kind)) => {
-                backend::kill_tree(&mut child);
+                child.kill();
                 return with_quota(err(StatusCode::BAD_GATEWAY, &refusal(&kind), "agent_action_refused"), quota);
             }
             Step::TimedOut => { timed_out = true; break }

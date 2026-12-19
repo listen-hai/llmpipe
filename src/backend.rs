@@ -34,8 +34,8 @@ impl Backend {
         messages: &[Value],
         tools: &[Value],
         state: &State,
-    ) -> std::io::Result<(Child, String)> {
-        match self {
+    ) -> std::io::Result<(Proc, String)> {
+        let (child, prompt) = match self {
             Backend::Claude => cli::spawn(model, messages, tools, &state.cwd),
             Backend::Codex => {
                 let home = state.codex_home.as_deref().ok_or_else(|| {
@@ -43,7 +43,8 @@ impl Backend {
                 })?;
                 codex::spawn(model, messages, tools, home, &state.cwd)
             }
-        }
+        }?;
+        Ok((Proc(child), prompt))
     }
 
     /// Translate one stdout line. Most lines say nothing the client needs.
@@ -55,16 +56,42 @@ impl Backend {
     }
 }
 
-/// Kill the CLI and everything it started. A refused CLI may already have
-/// launched the command it announced, as a grandchild that `kill_on_drop`
-/// would leave running; codex runs as its own process-group leader, so killing
-/// the group takes that command with it.
-pub fn kill_tree(child: &mut Child) {
-    if let Some(pid) = child.id() {
-        // SAFETY: killpg only sends a signal; a stale or foreign pgid fails with ESRCH/EPERM.
-        unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+/// A running CLI, as its own process-group leader. Every exit path ends in
+/// `Drop` — a finished turn, a timeout, a client that hung up mid-stream, a
+/// refusal — and a CLI still running there is killed with its whole group, so
+/// nothing it launched outlives the request. `kill_on_drop` alone reaches only
+/// the CLI itself.
+pub struct Proc(pub Child);
+
+impl Proc {
+    /// Kill the group now. A refused CLI may already have launched the command
+    /// it announced, as a grandchild.
+    ///
+    /// Signalled in rounds: a process the CLI is forking at the instant of the
+    /// first signal can miss it (measured on macOS: an orphaned grandchild left
+    /// in the group). Until the leader is reaped its pid, and so this pgid,
+    /// cannot be reused, so the later rounds cannot hit anything else. Blocks
+    /// ~10ms; only refusals, timeouts and hang-ups pay it.
+    pub fn kill(&mut self) {
+        if let Some(pid) = self.0.id() {
+            for _ in 0..5 {
+                // SAFETY: killpg only sends a signal; an empty group fails with ESRCH.
+                unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        let _ = self.0.start_kill();
     }
-    let _ = child.start_kill();
+}
+
+impl Drop for Proc {
+    fn drop(&mut self) {
+        // Only while the leader is unreaped: after that its pid, and so the
+        // pgid, may already belong to an unrelated process.
+        if matches!(self.0.try_wait(), Ok(None)) {
+            self.kill();
+        }
+    }
 }
 
 /// Write the prompt, then drop stdin to close it. Without the close a CLI

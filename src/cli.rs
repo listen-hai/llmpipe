@@ -54,6 +54,7 @@ pub fn spawn(
         .args(["--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands"])
         .args(["--output-format", "stream-json", "--verbose", "--include-partial-messages"])
         .current_dir(cwd)
+        .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

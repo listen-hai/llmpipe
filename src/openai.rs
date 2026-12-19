@@ -1,10 +1,12 @@
-//! OpenAI wire shapes over the `claude` CLI.
+//! OpenAI wire shapes over whichever CLI the model prefix names.
 //!
-//! A request whose prefix was served before resumes that session and sends only
-//! the delta; anything else replays in full. See `session` for why the id is the
-//! prefix hash and why resumes fork.
+//! Each backend reduces its CLI's output to `backend::Out`; everything here —
+//! timeout, stderr, tool-call assembly, quota, usage, error mapping — reads only
+//! that, so it is written once for every backend.
 
-use crate::{cli, route, sentinel, session, transcript, State};
+use crate::backend::{self, Out};
+use crate::route::{self, Backend};
+use crate::{sentinel, State};
 use axum::{
     extract::{Json, State as St},
     http::{HeaderMap, StatusCode},
@@ -13,7 +15,8 @@ use axum::{
 use futures::stream::Stream;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader, Lines};
+use tokio::process::{Child, ChildStderr, ChildStdout};
 
 /// What `/v1/models` advertises, mapped to the CLI's tier aliases. Only an
 /// advertisement: the CLI accepts every alias it knows and any full model id,
@@ -26,6 +29,10 @@ const MODELS: &[(&str, &str)] = &[
     ("claude-sonnet-5", "sonnet"),
     ("claude-haiku-4-5", "haiku"),
 ];
+
+/// What `/v1/models` advertises for codex when it is installed. Passed through
+/// as-is, so an unlisted codex model works the same way.
+const CODEX_MODELS: &[&str] = &["codex/gpt-6-astra", "codex/gpt-5.6-luna"];
 
 /// A request without a model gets `LLMPIPE_MODEL`, else `sonnet`.
 fn map_model(requested: &str) -> &str {
@@ -82,9 +89,11 @@ pub async fn models(St(state): St<Arc<State>>, headers: HeaderMap) -> Response {
     if let Some(e) = authorized(&state, &headers) {
         return e;
     }
+    let codex = if state.codex_home.is_some() { CODEX_MODELS } else { &[] };
+    let ids = MODELS.iter().map(|(id, _)| *id).chain(codex.iter().copied());
     Json(json!({
         "object": "list",
-        "data": MODELS.iter().map(|(id, _)| json!({
+        "data": ids.map(|id| json!({
             "id": id, "object": "model", "owned_by": "llmpipe",
             "supported_parameters": ["tools", "tool_choice", "stream"],
         })).collect::<Vec<_>>()
@@ -102,7 +111,8 @@ fn err_type(code: &str) -> &'static str {
     match code {
         "rate_limit_exceeded" => "rate_limit_error",
         "invalid_api_key" => "authentication_error",
-        "upstream_error" | "spawn_failed" | "write_failed" | "timeout" | "backend_unavailable" => "server_error",
+        "upstream_error" | "spawn_failed" | "write_failed" | "timeout" | "backend_unavailable"
+        | "agent_action_refused" => "server_error",
         "forbidden_host" => "permission_error",
         _ => "invalid_request_error",
     }
@@ -136,17 +146,13 @@ pub async fn chat(
     // a name we fail to recognize here silently turns that tool's calls into
     // plain text — the tool loop then just stops, with no error anywhere.
     let declared: Vec<String> = tools.iter().filter_map(tool_name).collect();
-    let model = match route::route(body.get("model").and_then(Value::as_str).unwrap_or("")) {
-        Ok((route::Backend::Claude, m)) => map_model(m),
-        Ok((route::Backend::Codex, _)) => {
-            return err(StatusCode::NOT_IMPLEMENTED, "the codex backend is not built yet", "backend_unavailable")
+    let (backend, model) = match route::route(body.get("model").and_then(Value::as_str).unwrap_or("")) {
+        Ok((Backend::Claude, m)) => (Backend::Claude, map_model(m)),
+        Ok((Backend::Codex, _)) if state.codex_home.is_none() => {
+            return err(StatusCode::NOT_IMPLEMENTED, "codex is not installed", "backend_unavailable")
         }
+        Ok((Backend::Codex, m)) => (Backend::Codex, m),
         Err(m) => return err(StatusCode::BAD_REQUEST, &m, "model_not_found"),
-    };
-    let plan = session::plan_free(messages, &tools, model, &state.cwd);
-    let prompt = match &plan {
-        session::Plan::Fresh { prompt, .. } => prompt.clone(),
-        session::Plan::Fork { delta, .. } => delta.clone(),
     };
     let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
@@ -154,23 +160,24 @@ pub async fn chat(
         return err(StatusCode::SERVICE_UNAVAILABLE, "shutting down", "unavailable");
     };
 
-    let mut child = match cli::spawn(&plan, model, transcript::SYSTEM_PROMPT, &state.cwd) {
+    let (mut child, prompt) = match backend.spawn(model, messages, &tools, &state) {
         Ok(c) => c,
         Err(e) => return err(StatusCode::BAD_GATEWAY, &format!("spawn failed: {e}"), "spawn_failed"),
     };
-    if let Err(e) = cli::feed(&mut child, &prompt).await {
+    if let Err(e) = backend::feed(&mut child, &prompt).await {
         return err(StatusCode::BAD_GATEWAY, &format!("write failed: {e}"), "write_failed");
     }
 
-    let deadline = state.timeout;
+    // Take the pipes here, eagerly: the SSE generator body does not run until
+    // the first poll, and anything left owned by it can be dropped first.
+    let out = child.stdout.take().expect("piped");
+    let reader = Reader { lines: BufReader::new(out).lines(), backend, queue: Default::default(),
+        started: std::time::Instant::now(), deadline: state.timeout };
+    let errs = drain(child.stderr.take(), streaming);
     if streaming {
-        // Take the pipes here, eagerly: the SSE generator body does not run until
-        // the first poll, and anything left owned by it can be dropped first.
-        let out = child.stdout.take().expect("piped");
-        let errp = child.stderr.take();
-        Sse::new(stream(child, out, errp, permit, deadline, declared)).into_response()
+        Sse::new(stream(child, reader, errs, permit, declared)).into_response()
     } else {
-        collect(child, permit, deadline, declared).await
+        collect(child, reader, errs, permit, declared).await
     }
 }
 
@@ -224,59 +231,99 @@ fn response_id() -> String {
     format!("chatcmpl-{}", uuid::Uuid::new_v4().simple())
 }
 
-fn stream(
-    child: tokio::process::Child,
-    stdout: tokio::process::ChildStdout,
-    stderr: Option<tokio::process::ChildStderr>,
-    permit: tokio::sync::OwnedSemaphorePermit,
+/// What the read loop sees next.
+enum Step {
+    Out(Out),
+    TimedOut,
+    /// stdout closed.
+    Eof,
+}
+
+/// A backend's stdout as `Out`s, under one deadline for the whole request.
+struct Reader {
+    lines: Lines<BufReader<ChildStdout>>,
+    backend: Backend,
+    queue: std::collections::VecDeque<Out>,
+    started: std::time::Instant,
     deadline: std::time::Duration,
+}
+
+impl Reader {
+    async fn next(&mut self) -> Step {
+        loop {
+            if let Some(o) = self.queue.pop_front() {
+                return Step::Out(o);
+            }
+            let left = self.deadline.saturating_sub(self.started.elapsed());
+            let Ok(read) = tokio::time::timeout(left, self.lines.next_line()).await else {
+                return Step::TimedOut;
+            };
+            let Ok(Some(line)) = read else { return Step::Eof };
+            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            self.queue.extend(self.backend.parse(&v));
+        }
+    }
+}
+
+/// Kept, not just echoed: if the CLI dies without answering, its last stderr
+/// line is the only explanation the client can be given. Draining also keeps
+/// the child from blocking on a full pipe.
+fn drain(stderr: Option<ChildStderr>, echo: bool) -> tokio::task::JoinHandle<String> {
+    tokio::spawn(async move {
+        let mut buf = String::new();
+        if let Some(e) = stderr {
+            let mut l = BufReader::new(e).lines();
+            while let Ok(Some(x)) = l.next_line().await {
+                if echo {
+                    eprintln!("[cli-stderr] {x}");
+                }
+                buf.push_str(&x);
+                buf.push('\n');
+            }
+        }
+        buf
+    })
+}
+
+/// The last non-empty stderr line of a CLI that ended without a terminal event.
+async fn last_words(errs: tokio::task::JoinHandle<String>) -> String {
+    let e = errs.await.unwrap_or_default();
+    e.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("cli produced no result").to_string()
+}
+
+fn refusal(kind: &str) -> String {
+    format!("the CLI tried to act (`{kind}` item); llmpipe serves it as a model only, so the request was stopped")
+}
+
+fn stream(
+    mut child: Child,
+    mut rd: Reader,
+    errs: tokio::task::JoinHandle<String>,
+    permit: tokio::sync::OwnedSemaphorePermit,
     declared: Vec<String>,
 ) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
     async_stream::stream! {
-        // Held so kill_on_drop fires when the client disconnects mid-stream.
-        let _child = child;
+        // `child` is held so kill_on_drop fires when the client disconnects mid-stream.
         let _permit = permit;
-        // Kept, not just echoed: if the CLI dies without answering, its last
-        // stderr line is the only explanation the client can be given.
-        let errs = tokio::spawn(async move {
-            let mut buf = String::new();
-            if let Some(e) = stderr {
-                let mut l = BufReader::new(e).lines();
-                while let Ok(Some(x)) = l.next_line().await {
-                    eprintln!("[cli-stderr] {x}");
-                    buf.push_str(&x);
-                    buf.push('\n');
-                }
-            }
-            buf
-        });
-        let mut lines = BufReader::new(stdout).lines();
         let mut sent = sentinel::Sentinel::default();
         let mut calls = 0usize;
-        let mut saw_result = false;
+        let mut ended = false;
+        let mut refused = None;
+        let mut timed_out = false;
         let id = response_id();
         // OpenAI's first chunk announces the role; clients that build the
         // message incrementally expect it before any content.
         yield Ok(Event::default().data(chunk(&id, json!({"role": "assistant", "content": ""}), None)));
 
-        let started = std::time::Instant::now();
-        let mut timed_out = false;
         loop {
-            let left = deadline.saturating_sub(started.elapsed());
-            let Ok(read) = tokio::time::timeout(left, lines.next_line()).await else {
-                timed_out = true;
-                break;
+            let o = match rd.next().await {
+                Step::Out(o) => o,
+                Step::TimedOut => { timed_out = true; break }
+                Step::Eof => break,
             };
-            let Ok(Some(line)) = read else { break };
-            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-            match v.get("type").and_then(Value::as_str) {
-                Some("stream_event") => {
-                    let d = v.pointer("/event/delta");
-                    if d.and_then(|d| d.get("type")).and_then(Value::as_str) != Some("text_delta") {
-                        continue; // skip thinking blocks
-                    }
-                    let Some(text) = d.and_then(|d| d.get("text")).and_then(Value::as_str) else { continue };
-                    for ev in sent.push(text) {
+            match o {
+                Out::Text(text) => {
+                    for ev in sent.push(&text) {
                         match ev {
                             sentinel::Event::Text(t) => yield Ok(Event::default().data(chunk(&id, json!({"content": t}), None))),
                             sentinel::Event::Call(body) => {
@@ -291,45 +338,40 @@ fn stream(
                         }
                     }
                 }
-                Some("rate_limit_event") => {
-                    // Subscription quota is a utilization ratio over 5h/7d windows,
-                    // not a token count. Surface it so clients can back off.
-                    if let Some(u) = v.pointer("/rate_limit_info/unifiedWindows") {
-                        yield Ok(Event::default().event("llmpipe.quota").data(u.to_string()));
-                    }
+                // Surfaced so clients can back off.
+                Out::Quota(q) => yield Ok(Event::default().event("llmpipe.quota").data(q)),
+                // Clients need prompt_tokens to see the context growing and
+                // decide when to compact; without it they never do.
+                Out::Usage(u) => yield Ok(Event::default().data(json!({
+                    "id": id,
+                    "object": "chat.completion.chunk",
+                    "choices": [],
+                    "usage": u,
+                }).to_string())),
+                Out::Done => ended = true,
+                Out::Failed(m) => {
+                    ended = true;
+                    yield Ok(Event::default().data(json!({"error": {"message": m, "code": classify(&m)}}).to_string()));
                 }
-                Some("result") => {
-                    meter("stream", &v);
-                    saw_result = true;
-                    // Clients need prompt_tokens to see the context growing and
-                    // decide when to compact; without it they never do.
-                    if let Some(u) = v.get("usage") {
-                        yield Ok(Event::default().data(json!({
-                            "id": id,
-                            "object": "chat.completion.chunk",
-                            "choices": [],
-                            "usage": openai_usage(u),
-                        }).to_string()));
-                    }
-                    if v.get("is_error").and_then(Value::as_bool) == Some(true) {
-                        let m = v.get("result").and_then(Value::as_str).unwrap_or("cli error");
-                        yield Ok(Event::default().data(json!({"error": {"message": m, "code": classify(m)}}).to_string()));
-                    }
+                Out::Refused(kind) => {
+                    backend::kill_tree(&mut child);
+                    refused = Some(kind);
+                    break;
                 }
-                _ => {}
             }
         }
         if let Some(sentinel::Event::Text(t)) = sent.finish() {
             yield Ok(Event::default().data(chunk(&id, json!({"content": t}), None)));
         }
-        // A stream that ended without a result line is a dead CLI, not an empty
-        // answer; say so rather than closing with a clean finish_reason.
-        if timed_out {
-            let m = format!("timed out after {}s", deadline.as_secs());
+        // A stream that ended without a terminal event is a dead CLI, not an
+        // empty answer; say so rather than closing with a clean finish_reason.
+        if let Some(kind) = refused {
+            yield Ok(Event::default().data(json!({"error": {"message": refusal(&kind), "code": "agent_action_refused"}}).to_string()));
+        } else if timed_out {
+            let m = format!("timed out after {}s", rd.deadline.as_secs());
             yield Ok(Event::default().data(json!({"error": {"message": m, "code": "timeout"}}).to_string()));
-        } else if !saw_result {
-            let e = errs.await.unwrap_or_default();
-            let m = e.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("cli produced no result").to_string();
+        } else if !ended {
+            let m = last_words(errs).await;
             yield Ok(Event::default().data(json!({"error": {"message": m, "code": classify(&m)}}).to_string()));
         }
         let finish = if calls > 0 { "tool_calls" } else { "stop" };
@@ -339,57 +381,31 @@ fn stream(
 }
 
 async fn collect(
-    mut child: tokio::process::Child,
+    mut child: Child,
+    mut rd: Reader,
+    errs: tokio::task::JoinHandle<String>,
     permit: tokio::sync::OwnedSemaphorePermit,
-    deadline: std::time::Duration,
     declared: Vec<String>,
 ) -> Response {
     let _permit = permit;
-    let stdout = child.stdout.take().expect("piped");
-    // Drain stderr concurrently: it is where the CLI reports a refused
-    // --session-id or a resume miss, and leaving it unread can also block the
-    // child on a full pipe.
-    let errp = child.stderr.take();
-    let errs = tokio::spawn(async move {
-        let mut buf = String::new();
-        if let Some(e) = errp {
-            let mut l = BufReader::new(e).lines();
-            while let Ok(Some(line)) = l.next_line().await {
-                buf.push_str(&line);
-                buf.push('\n');
-            }
-        }
-        buf
-    });
-    let mut lines = BufReader::new(stdout).lines();
-    let mut saw_result = false;
+    let mut ended = false;
     let mut quota: Option<String> = None;
-    let (mut text, mut usage) = (String::new(), json!({}));
+    let (mut text, mut usage) = (String::new(), None);
     let mut cli_err = None;
-
-    let started = std::time::Instant::now();
     let mut timed_out = false;
     loop {
-        let left = deadline.saturating_sub(started.elapsed());
-        let Ok(read) = tokio::time::timeout(left, lines.next_line()).await else {
-            timed_out = true;
-            break;
-        };
-        let Ok(Some(line)) = read else { break };
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-        // The quota event arrives before the result and is also present on runs
-        // that then fail, so capture it regardless of how this request ends.
-        if let Some(u) = v.pointer("/rate_limit_info/unifiedWindows") {
-            quota = Some(u.to_string());
-        }
-        if v.get("type").and_then(Value::as_str) == Some("result") {
-            saw_result = true;
-            if v.get("is_error").and_then(Value::as_bool) == Some(true) {
-                cli_err = Some(v.get("result").and_then(Value::as_str).unwrap_or("cli error").to_string());
+        match rd.next().await {
+            Step::Out(Out::Text(t)) => text.push_str(&t),
+            Step::Out(Out::Usage(u)) => usage = Some(u),
+            Step::Out(Out::Quota(q)) => quota = Some(q),
+            Step::Out(Out::Done) => ended = true,
+            Step::Out(Out::Failed(m)) => { ended = true; cli_err = Some(m) }
+            Step::Out(Out::Refused(kind)) => {
+                backend::kill_tree(&mut child);
+                return with_quota(err(StatusCode::BAD_GATEWAY, &refusal(&kind), "agent_action_refused"), quota);
             }
-            meter("json", &v);
-            text = v.get("result").and_then(Value::as_str).unwrap_or("").to_string();
-            usage = v.get("usage").cloned().unwrap_or(json!({}));
+            Step::TimedOut => { timed_out = true; break }
+            Step::Eof => break,
         }
     }
     if let Some(m) = cli_err {
@@ -397,20 +413,19 @@ async fn collect(
         let status = if code == "rate_limit_exceeded" { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::BAD_GATEWAY };
         return with_quota(err(status, &m, code), quota);
     }
-    // No result line means the CLI died before answering. It exits 0 in at least
-    // one such case, so the exit status cannot be trusted either — the absence
-    // of the result is the signal. Returning 200 here would hand the client an
-    // empty assistant message and look like a normal reply.
     if timed_out {
         // Say who gave up. Blaming the CLI for a deadline we set sends the
         // client looking in the wrong place.
-        let m = format!("timed out after {}s", deadline.as_secs());
+        let m = format!("timed out after {}s", rd.deadline.as_secs());
         return with_quota(err(StatusCode::GATEWAY_TIMEOUT, &m, "timeout"), quota);
     }
-    if !saw_result {
-        let e = errs.await.unwrap_or_default();
-        let m = e.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("cli produced no result");
-        return with_quota(err(StatusCode::BAD_GATEWAY, m, classify(m)), quota);
+    // No terminal event means the CLI died before answering. Both CLIs exit 0
+    // in such cases, so the exit status cannot be trusted either. Returning 200
+    // here would hand the client an empty assistant message and look like a
+    // normal reply.
+    if !ended {
+        let m = last_words(errs).await;
+        return with_quota(err(StatusCode::BAD_GATEWAY, &m, classify(&m)), quota);
     }
 
     let mut sent = sentinel::Sentinel::default();
@@ -432,12 +447,13 @@ async fn collect(
         msg["tool_calls"] = json!(tool_calls);
         "tool_calls"
     };
+    let usage = usage.unwrap_or_else(|| json!({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}));
     with_quota(Json(json!({
         "id": response_id(),
         "object": "chat.completion",
         "created": now(),
         "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
-        "usage": openai_usage(&usage),
+        "usage": usage,
     })).into_response(), quota)
 }
 
@@ -452,29 +468,6 @@ fn with_quota(mut r: Response, quota: Option<String>) -> Response {
         }
     }
     r
-}
-
-/// OpenAI's prompt_tokens must include cached reads and writes, or clients never
-/// see the context growing and never compact until the CLI refuses the prompt.
-fn openai_usage(u: &Value) -> Value {
-    let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
-    let prompt = n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
-    let completion = n("output_tokens");
-    json!({"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion})
-}
-
-/// One line per request. Subscription quota is a utilization ratio with ~1%
-/// granularity, useless per-request, so meter with the CLI's own cost figure.
-fn meter(kind: &str, v: &Value) {
-    let u = v.get("usage").cloned().unwrap_or(json!({}));
-    let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
-    println!(
-        "[meter] {kind} cost=${:.5} in={} cache_r={} cache_w={} out={} ms={}",
-        v.get("total_cost_usd").and_then(Value::as_f64).unwrap_or(0.0),
-        n("input_tokens"), n("cache_read_input_tokens"),
-        n("cache_creation_input_tokens"), n("output_tokens"),
-        v.get("duration_ms").and_then(Value::as_u64).unwrap_or(0),
-    );
 }
 
 /// Order matters: a context overflow says "limit" too, and misreading it as a
@@ -500,12 +493,6 @@ fn classify(msg: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn usage_includes_cache() {
-        let u = json!({"input_tokens": 9, "cache_read_input_tokens": 6848, "cache_creation_input_tokens": 105, "output_tokens": 50});
-        assert_eq!(openai_usage(&u)["prompt_tokens"], 6962);
-    }
 
     #[test]
     fn malformed_call_is_not_fabricated() {
@@ -568,6 +555,7 @@ mod tests {
         assert_eq!(err_type("rate_limit_exceeded"), "rate_limit_error");
         assert_eq!(err_type("invalid_api_key"), "authentication_error");
         assert_eq!(err_type("missing_messages"), "invalid_request_error");
+        assert_eq!(err_type("agent_action_refused"), "server_error");
     }
 }
 

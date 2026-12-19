@@ -58,7 +58,7 @@ curl localhost:42069/v1/chat/completions -H 'content-type: application/json' \
 ```
 
 `install` carries LLMPIPE_TOKEN, LLMPIPE_MAX_CONCURRENT, LLMPIPE_CWD,
-LLMPIPE_MODEL, LLMPIPE_TIMEOUT_SECS and CLAUDE_CODE_OAUTH_TOKEN from the
+LLMPIPE_MODEL, LLMPIPE_TIMEOUT_SECS, LLMPIPE_CODEX_HOME and CLAUDE_CODE_OAUTH_TOKEN from the
 installing shell into the service unit, along with its PATH. The unit — a
 LaunchAgent plist at `~/Library/LaunchAgents/dev.llmpipe.gateway.plist` on
 macOS, a systemd user unit at `~/.config/systemd/user/llmpipe.service` on
@@ -105,6 +105,16 @@ and a framing system prompt tells it it cannot execute anything. Either alone
 fails — with tools removed but no framing, it hallucinates tool calls and
 fabricates their output.
 
+`codex/<model>` runs `codex exec --json` the same way: `-c
+model_instructions_file` replaces its persona with the same framing, its tool
+and agent features are `--disable`d, and the sandbox is read-only. The hard
+guarantee is the parser, not the flags: any stream item other than
+`agent_message`, `reasoning` or `error` (a `command_execution`, `file_change`,
+`web_search`, ...) kills codex's whole process group, so a command it already
+launched dies with it, and fails the request with
+`agent_action_refused`. Each CLI's output is reduced to one event type
+(`backend::Out`), so streaming, tool-call parsing, usage and errors are shared.
+
 Tool calls come back as `<tool_call>{...}</tool_call>` sentinels and are parsed
 into OpenAI `tool_calls` for the client to execute. Measurements and the
 reasoning behind each choice are in FINDINGS.md.
@@ -121,6 +131,14 @@ reasoning behind each choice are in FINDINGS.md.
 - Sentinel-parsed tool calls are less reliable than native function calling, and
   buffer until the closing tag, so a call does not stream incrementally.
 - Text only — image parts are dropped.
+- codex has no session reuse yet: every request replays the full history
+  (~6K tokens of fixed overhead on 0.153.0). It runs under `CODEX_HOME` =
+  `LLMPIPE_CODEX_HOME` (default `~/.llmpipe/codex`), which needs its own
+  `codex login`; whether that login's refresh token tolerates a daemon is
+  untested. codex is optional: if `codex --version` fails at startup, `codex/`
+  models answer 501. It reports no quota, so its responses carry no
+  `x-llmpipe-quota`. Verified against codex-cli 0.153.0; all codex contact is
+  in `src/codex.rs`.
 - ~1.3s process floor per request; each `claude` is 200-400MB of node.
 - The CLI is an unversioned contract (`--restricted` already diverges from its
   own docs). Verified against 2.1.259; all CLI contact is in `src/cli.rs`.
@@ -129,5 +147,6 @@ reasoning behind each choice are in FINDINGS.md.
 
 ## Layout
 
-`cli.rs` the only module touching the binary · `transcript.rs` messages -> prompt
+`backend.rs` the `Out` event type both CLIs reduce to · `cli.rs` / `codex.rs`
+the only modules touching each binary · `transcript.rs` messages -> prompt
 · `sentinel.rs` incremental tool_call parser · `openai.rs` protocol surface

@@ -1,9 +1,19 @@
 //! The only module that touches the `claude` binary. Everything version- and
 //! flag-specific lives here so a CLI change is one file to fix.
 
+use crate::backend::Out;
+use serde_json::{json, Value};
 use std::process::Stdio;
-use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
+
+/// Every `claude` this process runs. Its own config dir keeps the CLI's state
+/// and credentials out of ~/.claude; auth is `CLAUDE_CODE_OAUTH_TOKEN`,
+/// inherited from the environment (the plist, for the daemon).
+pub fn command() -> Command {
+    let mut cmd = Command::new("claude");
+    cmd.env("CLAUDE_CONFIG_DIR", crate::session::config_dir());
+    cmd
+}
 
 /// Flags verified against the CLI:
 ///
@@ -14,39 +24,33 @@ use tokio::process::{Child, Command};
 ///   start).
 /// - `--strict-mcp-config` means no MCP servers, so no grandchild processes.
 ///
-/// `plan` decides whether this is a fresh session or a fork of a warm one.
+/// `plan_free` decides whether this is a fresh session or a fork of a warm one.
 /// Forking (rather than a bare `--resume`) is what makes concurrency safe: two
 /// processes resuming one id interleave into a single transcript and get a
 /// synthetic "Continue from where you left off." turn injected, silently.
-/// Every `claude` this process runs. Its own config dir keeps the CLI's state
-/// and credentials out of ~/.claude; auth is `CLAUDE_CODE_OAUTH_TOKEN`,
-/// inherited from the environment (the plist, for the daemon).
-pub fn command() -> Command {
-    let mut cmd = Command::new("claude");
-    cmd.env("CLAUDE_CONFIG_DIR", crate::session::config_dir());
-    cmd
-}
-
 pub fn spawn(
-    plan: &crate::session::Plan,
     model: &str,
-    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Value],
     cwd: &str,
-) -> std::io::Result<Child> {
+) -> std::io::Result<(Child, String)> {
     use crate::session::Plan;
+    let plan = crate::session::plan_free(messages, tools, model, cwd);
     let mut cmd = command();
-    match plan {
-        Plan::Fresh { sid, .. } => {
+    let prompt = match &plan {
+        Plan::Fresh { sid, prompt } => {
             cmd.args(["--session-id", sid]);
+            prompt
         }
-        Plan::Fork { parent, sid, .. } => {
+        Plan::Fork { parent, sid, delta } => {
             // --session-id is honored alongside --fork-session, which is what
             // lets the id be the prefix hash instead of a mutable mapping.
             cmd.args(["--resume", parent, "--fork-session", "--session-id", sid]);
+            delta
         }
-    }
+    };
     cmd.args(["-p", "--tools", "", "--model", model])
-        .args(["--system-prompt", system_prompt])
+        .args(["--system-prompt", crate::transcript::SYSTEM_PROMPT])
         .args(["--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands"])
         .args(["--output-format", "stream-json", "--verbose", "--include-partial-messages"])
         .current_dir(cwd)
@@ -54,15 +58,109 @@ pub fn spawn(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    cmd.spawn()
+    Ok((cmd.spawn()?, prompt.clone()))
 }
 
-/// Write the prompt, then drop stdin to close it. Without the close the CLI
-/// waits for interactive input when auth has expired and the request hangs
-/// forever. (`shutdown()` is a no-op on a unix pipe; dropping the handle is what
-/// actually closes it.)
-pub async fn feed(child: &mut Child, prompt: &str) -> std::io::Result<()> {
-    let mut stdin = child.stdin.take().expect("stdin piped");
-    stdin.write_all(prompt.as_bytes()).await?;
-    stdin.shutdown().await
+/// One stream-json line. Text comes from the partial deltas, which
+/// `--include-partial-messages` always turns on; concatenated they equal the
+/// `result` text, so stream and collect read the same events.
+pub fn parse(v: &Value) -> Vec<Out> {
+    let mut out = Vec::new();
+    // Subscription quota is a utilization ratio over 5h/7d windows, not a token
+    // count. It arrives before the result and also on runs that then fail.
+    if let Some(u) = v.pointer("/rate_limit_info/unifiedWindows") {
+        out.push(Out::Quota(u.to_string()));
+    }
+    match v.get("type").and_then(Value::as_str) {
+        Some("stream_event") => {
+            let d = v.pointer("/event/delta");
+            // Anything but text_delta is a thinking block or framing.
+            if d.and_then(|d| d.get("type")).and_then(Value::as_str) == Some("text_delta") {
+                if let Some(t) = d.and_then(|d| d.get("text")).and_then(Value::as_str) {
+                    out.push(Out::Text(t.to_string()));
+                }
+            }
+        }
+        Some("result") => {
+            meter(v);
+            if let Some(u) = v.get("usage") {
+                out.push(Out::Usage(openai_usage(u)));
+            }
+            if v.get("is_error").and_then(Value::as_bool) == Some(true) {
+                out.push(Out::Failed(v.get("result").and_then(Value::as_str).unwrap_or("cli error").to_string()));
+            } else {
+                out.push(Out::Done);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// OpenAI's prompt_tokens must include cached reads and writes, or clients never
+/// see the context growing and never compact until the CLI refuses the prompt.
+fn openai_usage(u: &Value) -> Value {
+    let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let prompt = n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
+    let completion = n("output_tokens");
+    json!({"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion})
+}
+
+/// One line per request. Subscription quota is a utilization ratio with ~1%
+/// granularity, useless per-request, so meter with the CLI's own cost figure.
+fn meter(v: &Value) {
+    let u = v.get("usage").cloned().unwrap_or(json!({}));
+    let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+    println!(
+        "[meter] claude cost=${:.5} in={} cache_r={} cache_w={} out={} ms={}",
+        v.get("total_cost_usd").and_then(Value::as_f64).unwrap_or(0.0),
+        n("input_tokens"), n("cache_read_input_tokens"),
+        n("cache_creation_input_tokens"), n("output_tokens"),
+        v.get("duration_ms").and_then(Value::as_u64).unwrap_or(0),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(line: &str) -> Vec<Out> {
+        parse(&serde_json::from_str(line).unwrap())
+    }
+
+    #[test]
+    fn usage_includes_cache() {
+        let u = json!({"input_tokens": 9, "cache_read_input_tokens": 6848, "cache_creation_input_tokens": 105, "output_tokens": 50});
+        assert_eq!(openai_usage(&u)["prompt_tokens"], 6962);
+    }
+
+    #[test]
+    fn text_comes_from_text_deltas_only() {
+        assert_eq!(
+            p(r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"PO"}}}"#),
+            vec![Out::Text("PO".into())]
+        );
+        assert_eq!(p(r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hm"}}}"#), vec![]);
+        // The whole message repeats the deltas; reading it too would double the text.
+        assert_eq!(p(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"PONG"}]}}"#), vec![]);
+        assert_eq!(p(r#"{"type":"system","subtype":"init","session_id":"x"}"#), vec![]);
+    }
+
+    #[test]
+    fn quota_is_surfaced() {
+        let out = p(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"5h":{"utilization":0.12}}}}"#);
+        assert_eq!(out, vec![Out::Quota(r#"{"5h":{"utilization":0.12}}"#.into())]);
+    }
+
+    #[test]
+    fn result_ends_the_turn() {
+        assert_eq!(
+            p(r#"{"type":"result","subtype":"success","is_error":false,"result":"PONG","total_cost_usd":0.01,"usage":{"input_tokens":3,"cache_read_input_tokens":10,"cache_creation_input_tokens":0,"output_tokens":2}}"#),
+            vec![Out::Usage(json!({"prompt_tokens": 13, "completion_tokens": 2, "total_tokens": 15})), Out::Done]
+        );
+        assert_eq!(
+            p(r#"{"type":"result","subtype":"success","is_error":true,"result":"You've hit your limit · resets 5pm"}"#),
+            vec![Out::Failed("You've hit your limit · resets 5pm".into())]
+        );
+    }
 }

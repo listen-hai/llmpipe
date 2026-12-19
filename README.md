@@ -58,7 +58,7 @@ curl localhost:42069/v1/chat/completions -H 'content-type: application/json' \
 ```
 
 `install` carries LLMPIPE_TOKEN, LLMPIPE_MAX_CONCURRENT, LLMPIPE_CWD,
-LLMPIPE_MODEL, LLMPIPE_TIMEOUT_SECS, LLMPIPE_CODEX_HOME and CLAUDE_CODE_OAUTH_TOKEN from the
+LLMPIPE_MODEL, LLMPIPE_TIMEOUT_SECS and CLAUDE_CODE_OAUTH_TOKEN from the
 installing shell into the service unit, along with its PATH. The unit — a
 LaunchAgent plist at `~/Library/LaunchAgents/dev.llmpipe.gateway.plist` on
 macOS, a systemd user unit at `~/.config/systemd/user/llmpipe.service` on
@@ -131,12 +131,13 @@ reasoning behind each choice are in FINDINGS.md.
 - Sentinel-parsed tool calls are less reliable than native function calling, and
   buffer until the closing tag, so a call does not stream incrementally.
 - Text only — image parts are dropped.
-- codex has no session reuse yet: every request replays the full history
-  (~6K tokens of fixed overhead on 0.153.0). It runs under `CODEX_HOME` =
-  `LLMPIPE_CODEX_HOME` (default `~/.llmpipe/codex`), which needs its own
-  `codex login`; whether that login's refresh token tolerates a daemon is
-  untested. codex is optional: if `codex --version` fails at startup, `codex/`
-  models answer 501. It reports no quota, so its responses carry no
+- codex has no session reuse yet: every request replays the full history,
+  on top of ~4.7K tokens of fixed overhead (0.153.0, after trimming; most of
+  it is cached). It uses codex's own login in `~/.codex`, shared with your
+  interactive `codex`; whether two processes refreshing that token at once
+  can log one out is untested, and `codex login` recovers it. codex is
+  optional: if `codex --version` fails at startup, `codex/` models answer
+  501. It reports no quota, so its responses carry no
   `x-llmpipe-quota`. Verified against codex-cli 0.153.0; all codex contact is
   in `src/codex.rs`.
 - ~1.3s process floor per request; each `claude` is 200-400MB of node.

@@ -21,8 +21,8 @@ pub struct State {
     /// A hung CLI would otherwise hold its slot forever; four of them wedge the
     /// gateway until every client gives up.
     pub timeout: std::time::Duration,
-    /// The codex home when `codex` runs; `None` turns `codex/` models into 501s.
-    pub codex_home: Option<String>,
+    /// The framing file for `codex/` models; `None` (codex not runnable) makes them 501s.
+    pub codex_framing: Option<String>,
 }
 
 fn main() {
@@ -64,8 +64,7 @@ env: LLMPIPE_PORT LLMPIPE_MAX_CONCURRENT LLMPIPE_TOKEN LLMPIPE_CWD
      LLMPIPE_TIMEOUT_SECS LLMPIPE_MODEL LLMPIPE_KEEP_SESSIONS_SECS
      CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`; the spawned CLI
      runs with its own config dir, ~/.llmpipe/claude, and no other login)
-     LLMPIPE_CODEX_HOME (CODEX_HOME for `codex/` models, default
-     ~/.llmpipe/codex; log in there with `CODEX_HOME=... codex login`)"
+     `codex/` models use codex's own login (~/.codex)"
     );
 }
 
@@ -95,7 +94,7 @@ async fn serve() {
 
     check_cli_version().await;
     // Optional: without codex the gateway still serves claude.
-    let codex_home = codex::probe().await;
+    let codex_framing = codex::probe().await;
     println!("claude config dir: {}", session::config_dir());
     println!("auth: {}", service::auth_status(false));
 
@@ -119,7 +118,7 @@ async fn serve() {
         timeout: std::time::Duration::from_secs(
             std::env::var("LLMPIPE_TIMEOUT_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(600),
         ),
-        codex_home,
+        codex_framing,
     });
 
     let app = Router::new()

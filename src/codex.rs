@@ -29,32 +29,38 @@ const DISABLED: &[&str] = &[
 /// file_change, mcp_tool_call, web_search, todo_list, ...) is the agent acting.
 const ALLOWED_ITEMS: &[&str] = &["agent_message", "reasoning", "error"];
 
-const FRAMING: &str = "llmpipe-framing.md";
+/// Config overrides that strip what codex adds to every prompt beyond our
+/// framing. Measured on 0.153.0 with "Say OK.": 6,191 -> 4,722 input tokens.
+/// The two hint texts are the only way found to drop the `<multi_agent_role>`
+/// block; `--disable multi_agent` leaves it in place.
+const TRIM: &[&str] = &[
+    "skills.include_instructions=false",
+    "include_permissions_instructions=false",
+    "include_collaboration_mode_instructions=false",
+    "include_environment_context=false",
+    "include_apps_instructions=false",
+    "features.multi_agent_v2.root_agent_usage_hint_text=\"\"",
+    "features.multi_agent_v2.multi_agent_mode_hint_text=\"\"",
+];
 
-/// `LLMPIPE_CODEX_HOME`, else `~/.llmpipe/codex`. Its own home keeps codex
-/// state, sessions and credentials out of the operator's `~/.codex`.
-pub fn home() -> String {
-    std::env::var("LLMPIPE_CODEX_HOME")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| format!("{}/.llmpipe/codex", std::env::var("HOME").unwrap_or_default()))
-}
-
-/// Create the home, write the framing file, and check the binary runs.
-/// `Some(home)` when codex is usable. Overwriting the framing every start keeps
-/// it in step with `transcript::SYSTEM_PROMPT`.
+/// Write the framing file and check the binary runs. `Some(path)` of the
+/// framing when codex is usable. codex runs with its own login and home
+/// (`~/.codex`, or `CODEX_HOME`); `--ignore-user-config` and `TRIM` keep that
+/// home's config and skills out of the prompt, and nothing is written there.
+/// Rewritten every start to stay in step with `transcript::SYSTEM_PROMPT`.
 pub async fn probe() -> Option<String> {
-    let home = home();
-    let ready = std::fs::create_dir_all(&home)
-        .and_then(|_| std::fs::write(format!("{home}/{FRAMING}"), crate::transcript::SYSTEM_PROMPT));
+    let dir = format!("{}/.llmpipe", std::env::var("HOME").unwrap_or_default());
+    let framing = format!("{dir}/codex-framing.md");
+    let ready = std::fs::create_dir_all(&dir)
+        .and_then(|_| std::fs::write(&framing, crate::transcript::SYSTEM_PROMPT));
     if let Err(e) = ready {
-        eprintln!("codex home {home} not writable: {e}; codex/ models disabled");
+        eprintln!("cannot write {framing}: {e}; codex/ models disabled");
         return None;
     }
-    match command(&home).arg("--version").output().await {
+    match Command::new("codex").arg("--version").output().await {
         Ok(o) if o.status.success() => {
-            println!("{} (home {home})", String::from_utf8_lossy(&o.stdout).trim());
-            Some(home)
+            println!("{}", String::from_utf8_lossy(&o.stdout).trim());
+            Some(framing)
         }
         Ok(o) => {
             eprintln!("`codex --version` failed: {}; codex/ models disabled", String::from_utf8_lossy(&o.stderr).trim());
@@ -67,26 +73,22 @@ pub async fn probe() -> Option<String> {
     }
 }
 
-fn command(home: &str) -> Command {
-    let mut cmd = Command::new("codex");
-    cmd.env("CODEX_HOME", home);
-    cmd
-}
-
 /// Always a fresh full replay: no session reuse yet.
 pub fn spawn(
     model: &str,
     messages: &[Value],
     tools: &[Value],
-    home: &str,
+    framing: &str,
     cwd: &str,
 ) -> std::io::Result<(Child, String)> {
-    let mut cmd = command(home);
+    let mut cmd = Command::new("codex");
     cmd.args(["exec", "--json", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check"])
         .args(["--sandbox", "read-only"])
         .arg("-c")
-        .arg(format!("model_instructions_file={home}/{FRAMING}"))
-        .args(["-c", "skills.include_instructions=false"]);
+        .arg(format!("model_instructions_file={framing}"));
+    for kv in TRIM {
+        cmd.args(["-c", kv]);
+    }
     for f in DISABLED {
         cmd.args(["--disable", f]);
     }

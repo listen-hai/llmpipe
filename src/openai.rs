@@ -89,7 +89,7 @@ pub async fn models(St(state): St<Arc<State>>, headers: HeaderMap) -> Response {
     if let Some(e) = authorized(&state, &headers) {
         return e;
     }
-    let codex = if state.codex_home.is_some() { CODEX_MODELS } else { &[] };
+    let codex = if state.codex_framing.is_some() { CODEX_MODELS } else { &[] };
     let ids = MODELS.iter().map(|(id, _)| *id).chain(codex.iter().copied());
     Json(json!({
         "object": "list",
@@ -148,7 +148,7 @@ pub async fn chat(
     let declared: Vec<String> = tools.iter().filter_map(tool_name).collect();
     let (backend, model) = match route::route(body.get("model").and_then(Value::as_str).unwrap_or("")) {
         Ok((Backend::Claude, m)) => (Backend::Claude, map_model(m)),
-        Ok((Backend::Codex, _)) if state.codex_home.is_none() => {
+        Ok((Backend::Codex, _)) if state.codex_framing.is_none() => {
             return err(StatusCode::NOT_IMPLEMENTED, "codex is not installed", "backend_unavailable")
         }
         Ok((Backend::Codex, m)) => (Backend::Codex, m),

@@ -30,7 +30,7 @@ pub enum Plan {
     /// No usable parent: replay everything into a new session under `sid`.
     Fresh { sid: String, prompt: String },
     /// Fork `parent` into `sid` and send only the messages it hasn't seen.
-    Fork { parent: String, sid: String, delta: String },
+    Fork { parent: String, sid: String, delta: String, from: usize },
 }
 
 impl Plan {
@@ -38,6 +38,14 @@ impl Plan {
     fn sid(&self) -> &str {
         match self {
             Plan::Fresh { sid, .. } | Plan::Fork { sid, .. } => sid,
+        }
+    }
+
+    /// First message index included in this run's prompt/delta.
+    pub fn start_idx(&self) -> usize {
+        match self {
+            Plan::Fresh { .. } => 0,
+            Plan::Fork { from, .. } => *from,
         }
     }
 }
@@ -248,30 +256,42 @@ fn exists(cwd: &str, sid: &str) -> bool {
     transcript(cwd, sid).exists()
 }
 
+#[cfg(test)]
 pub fn plan(messages: &[Value], tools: &[Value], model: &str, cwd: &str) -> Plan {
-    let sid = fingerprint(messages, tools, model);
+    plan_rendered(messages, messages, tools, model, cwd)
+}
+
+pub fn plan_rendered(
+    raw_messages: &[Value],
+    rendered_messages: &[Value],
+    tools: &[Value],
+    model: &str,
+    cwd: &str,
+) -> Plan {
+    debug_assert_eq!(raw_messages.len(), rendered_messages.len());
+    let sid = fingerprint(raw_messages, tools, model);
 
     // Walk back from the newest message looking for a prefix we have already
     // served. Longest match first: it sends the least and reads the most cache.
     // The lower bound is 1: forking off the empty-prefix session would put every
     // single-message request downstream of whatever the first such request said.
-    let lo = messages.len().saturating_sub(MAX_LOOKBACK).max(1);
-    for k in (lo..messages.len()).rev() {
-        let parent = fingerprint(&messages[..k], tools, model);
+    let lo = raw_messages.len().saturating_sub(MAX_LOOKBACK).max(1);
+    for k in (lo..raw_messages.len()).rev() {
+        let parent = fingerprint(&raw_messages[..k], tools, model);
         if !exists(cwd, &parent) {
             continue;
         }
-        let delta = crate::transcript::render(&messages[k..]);
+        let delta = crate::transcript::render(&rendered_messages[k..]);
         // A match that produces no delta would resume and send nothing — the
         // model answers with the user's actual input missing, and it looks like
         // a normal 200. Treat it as a miss instead.
         if delta.trim().is_empty() {
             continue;
         }
-        return Plan::Fork { parent, sid, delta };
+        return Plan::Fork { parent, sid, delta, from: k };
     }
 
-    Plan::Fresh { sid, prompt: crate::transcript::build(messages, tools) }
+    Plan::Fresh { sid, prompt: crate::transcript::build(rendered_messages, tools) }
 }
 
 /// The CLI refuses `--session-id` when that transcript already exists — and it
@@ -280,8 +300,19 @@ pub fn plan(messages: &[Value], tools: &[Value], model: &str, cwd: &str) -> Plan
 /// callers with the same opening) hits this, so the writing id gets a suffix
 /// until it is free. The parent being resumed is unaffected, so the cache still
 /// hits; only the new transcript's name changes.
+#[cfg(test)]
 pub fn plan_free(messages: &[Value], tools: &[Value], model: &str, cwd: &str) -> Plan {
-    let mut p = plan(messages, tools, model, cwd);
+    plan_free_rendered(messages, messages, tools, model, cwd)
+}
+
+pub fn plan_free_rendered(
+    raw_messages: &[Value],
+    rendered_messages: &[Value],
+    tools: &[Value],
+    model: &str,
+    cwd: &str,
+) -> Plan {
+    let mut p = plan_rendered(raw_messages, rendered_messages, tools, model, cwd);
     if !exists(cwd, p.sid()) {
         return p;
     }
@@ -327,6 +358,13 @@ pub struct Lease {
     committed: bool,
 }
 
+pub struct Checkout {
+    pub resume_id: Option<String>,
+    pub prompt: String,
+    pub start_idx: usize,
+    pub lease: Lease,
+}
+
 impl ThreadCache {
     pub fn new() -> Self {
         Self::default()
@@ -335,24 +373,40 @@ impl ThreadCache {
     /// Look up the longest idle cached prefix for `messages`. Returns the thread
     /// id to resume (or `None` for a fresh run), the prompt/delta to send, and
     /// a lease that must be committed on clean completion.
+    #[cfg(test)]
     pub fn checkout(
         self: &Arc<Self>,
         messages: &[Value],
         tools: &[Value],
         model_key: &str,
     ) -> (Option<String>, String, Lease) {
-        let target_fp = fingerprint(messages, tools, model_key);
-        let lo = messages.len().saturating_sub(MAX_LOOKBACK).max(1);
+        let c = self.checkout_rendered(messages, messages, tools, model_key);
+        (c.resume_id, c.prompt, c.lease)
+    }
+
+    /// Like `checkout`, but hashes `raw_messages` (preserving distinct media
+    /// attachments) while rendering `rendered_messages` into the prompt/delta
+    /// and returning `start_idx` so callers only attach media from `>= start_idx`.
+    pub fn checkout_rendered(
+        self: &Arc<Self>,
+        raw_messages: &[Value],
+        rendered_messages: &[Value],
+        tools: &[Value],
+        model_key: &str,
+    ) -> Checkout {
+        debug_assert_eq!(raw_messages.len(), rendered_messages.len());
+        let target_fp = fingerprint(raw_messages, tools, model_key);
+        let lo = raw_messages.len().saturating_sub(MAX_LOOKBACK).max(1);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        for k in (lo..messages.len()).rev() {
-            let parent_fp = fingerprint(&messages[..k], tools, model_key);
+        for k in (lo..raw_messages.len()).rev() {
+            let parent_fp = fingerprint(&raw_messages[..k], tools, model_key);
             let Some(tid) = inner.by_prefix.get(&parent_fp).cloned() else {
                 continue;
             };
             if inner.in_flight.contains(&tid) {
                 continue;
             }
-            let delta = crate::transcript::render(&messages[k..]);
+            let delta = crate::transcript::render(&rendered_messages[k..]);
             if delta.trim().is_empty() {
                 continue;
             }
@@ -365,7 +419,12 @@ impl ThreadCache {
                 observed_tid: None,
                 committed: false,
             };
-            return (Some(tid), delta, lease);
+            return Checkout {
+                resume_id: Some(tid),
+                prompt: delta,
+                start_idx: k,
+                lease,
+            };
         }
         drop(inner);
         let lease = Lease {
@@ -376,7 +435,12 @@ impl ThreadCache {
             observed_tid: None,
             committed: false,
         };
-        (None, crate::transcript::build(messages, tools), lease)
+        Checkout {
+            resume_id: None,
+            prompt: crate::transcript::build(rendered_messages, tools),
+            start_idx: 0,
+            lease,
+        }
     }
 }
 
@@ -899,5 +963,46 @@ mod thread_cache {
         }
         let inner = cache.inner.lock().unwrap();
         assert_eq!(inner.by_prefix.len(), MAX_CACHED_THREADS);
+    }
+
+    #[test]
+    fn checkout_rendered_hashes_raw_and_reports_start_idx() {
+        let cache = Arc::new(ThreadCache::new());
+        let raw1 = vec![json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]})];
+        let ren1 = vec![json!({"role": "user", "content": [{"type": "text", "text": "[attached image]"}]})];
+        let mut c1 = cache.checkout_rendered(&raw1, &ren1, &[], "codex/m#");
+        assert!(c1.resume_id.is_none());
+        assert_eq!(c1.start_idx, 0);
+        c1.lease.observe("T1");
+        c1.lease.commit();
+        drop(c1);
+
+        // Different raw image with identical placeholder must NOT resume T1.
+        let raw_other = vec![
+            json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,BBBB"}}]}),
+            json!({"role": "user", "content": "follow up"}),
+        ];
+        let ren_other = vec![
+            json!({"role": "user", "content": [{"type": "text", "text": "[attached image]"}]}),
+            json!({"role": "user", "content": "follow up"}),
+        ];
+        let c_other = cache.checkout_rendered(&raw_other, &ren_other, &[], "codex/m#");
+        assert!(c_other.resume_id.is_none(), "distinct image collided on placeholder");
+        assert_eq!(c_other.start_idx, 0);
+
+        // Same raw image prefix DOES resume T1 with start_idx = 1.
+        let raw2 = vec![
+            raw1[0].clone(),
+            json!({"role": "user", "content": "follow up"}),
+        ];
+        let ren2 = vec![
+            ren1[0].clone(),
+            json!({"role": "user", "content": "follow up"}),
+        ];
+        let c2 = cache.checkout_rendered(&raw2, &ren2, &[], "codex/m#");
+        assert_eq!(c2.resume_id.as_deref(), Some("T1"));
+        assert_eq!(c2.start_idx, 1);
+        assert!(c2.prompt.contains("follow up"));
+        assert!(!c2.prompt.contains("[attached image]"));
     }
 }

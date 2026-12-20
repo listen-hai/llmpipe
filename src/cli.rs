@@ -30,30 +30,52 @@ pub fn command() -> Command {
 /// synthetic "Continue from where you left off." turn injected, silently.
 pub fn spawn(
     model: &str,
-    messages: &[Value],
+    raw_messages: &[Value],
+    prepared: &crate::multimodal::Prepared,
     tools: &[Value],
     effort: Option<&str>,
     cwd: &str,
 ) -> std::io::Result<(Child, String)> {
     use crate::session::Plan;
-    let plan = crate::session::plan_free(messages, tools, model, cwd);
+    let plan = crate::session::plan_free_rendered(raw_messages, &prepared.messages, tools, model, cwd);
+    let start_idx = plan.start_idx();
     let mut cmd = command();
-    let prompt = match &plan {
+    let prompt_text = match &plan {
         Plan::Fresh { sid, prompt } => {
             cmd.args(["--session-id", sid]);
             prompt
         }
-        Plan::Fork { parent, sid, delta } => {
+        Plan::Fork { parent, sid, delta, .. } => {
             // --session-id is honored alongside --fork-session, which is what
             // lets the id be the prefix hash instead of a mutable mapping.
             cmd.args(["--resume", parent, "--fork-session", "--session-id", sid]);
             delta
         }
     };
+    let images: Vec<_> = prepared
+        .images
+        .iter()
+        .filter(|(idx, _)| *idx >= start_idx)
+        .map(|(_, img)| img)
+        .collect();
+    let pdfs: Vec<_> = prepared
+        .pdfs
+        .iter()
+        .filter(|(idx, _)| *idx >= start_idx)
+        .map(|(_, pdf)| pdf)
+        .collect();
+
     cmd.args(["-p", "--tools", "", "--model", model])
         .args(["--system-prompt", crate::transcript::SYSTEM_PROMPT])
         .args(["--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands"])
         .args(["--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
+
+    let stdin_payload = if images.is_empty() && pdfs.is_empty() {
+        prompt_text.clone()
+    } else {
+        cmd.args(["--input-format", "stream-json"]);
+        build_stream_json_input(prompt_text, &images, &pdfs)
+    };
     if let Some(e) = effort {
         cmd.args(["--effort", e]);
     }
@@ -63,7 +85,46 @@ pub fn spawn(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    Ok((cmd.spawn()?, prompt.clone()))
+    Ok((cmd.spawn()?, stdin_payload))
+}
+
+fn build_stream_json_input(
+    prompt: &str,
+    images: &[&crate::multimodal::ImagePart],
+    pdfs: &[&crate::multimodal::PdfPart],
+) -> String {
+    let mut content = Vec::with_capacity(1 + images.len() + pdfs.len());
+    content.push(json!({"type": "text", "text": prompt}));
+    for img in images {
+        content.push(json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": img.mime,
+                "data": img.base64,
+            }
+        }));
+    }
+    for pdf in pdfs {
+        content.push(json!({
+            "type": "document",
+            "source": {
+                "type": "base64",
+                "media_type": "application/pdf",
+                "data": pdf.base64,
+            }
+        }));
+    }
+    let mut line = json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": content,
+        }
+    })
+    .to_string();
+    line.push('\n');
+    line
 }
 
 /// One stream-json line. Text comes from the partial deltas, which
@@ -166,6 +227,38 @@ mod tests {
         assert_eq!(
             p(r#"{"type":"result","subtype":"success","is_error":true,"result":"You've hit your limit · resets 5pm"}"#),
             vec![Out::Failed("You've hit your limit · resets 5pm".into())]
+        );
+    }
+
+    #[test]
+    fn stream_json_input_encodes_text_image_and_pdf() {
+        let img = crate::multimodal::ImagePart {
+            mime: "image/png".into(),
+            ext: "png".into(),
+            base64: "AAAA".into(),
+            bytes: vec![0, 0, 0],
+        };
+        let pdf = crate::multimodal::PdfPart {
+            filename: "doc.pdf".into(),
+            base64: "BBBB".into(),
+            bytes: vec![4, 16, 65],
+        };
+        let ndjson = build_stream_json_input("hello", &[&img], &[&pdf]);
+        assert!(ndjson.ends_with('\n'));
+        assert_eq!(ndjson.lines().count(), 1);
+        let parsed: Value = serde_json::from_str(ndjson.trim_end()).unwrap();
+        assert_eq!(parsed["type"], "user");
+        assert_eq!(parsed["message"]["role"], "user");
+        let content = parsed["message"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 3);
+        assert_eq!(content[0], json!({"type": "text", "text": "hello"}));
+        assert_eq!(
+            content[1],
+            json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}})
+        );
+        assert_eq!(
+            content[2],
+            json!({"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "BBBB"}})
         );
     }
 }

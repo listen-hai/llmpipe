@@ -31,27 +31,28 @@ impl Backend {
     pub fn spawn(
         self,
         model: &str,
-        messages: &[Value],
+        raw_messages: &[Value],
+        prepared: &crate::multimodal::Prepared,
         tools: &[Value],
         effort: Option<&str>,
         state: &State,
     ) -> std::io::Result<(Proc, String)> {
         match self {
             Backend::Claude => {
-                let (child, prompt) = cli::spawn(model, messages, tools, effort, &state.cwd)?;
+                let (child, prompt) = cli::spawn(model, raw_messages, prepared, tools, effort, &state.cwd)?;
                 Ok((Proc::new(child, None), prompt))
             }
             Backend::Codex => {
                 let env = state.codex.as_ref().ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::NotFound, "codex is not installed")
                 })?;
-                codex::spawn(model, messages, tools, effort, env, &state.cwd)
+                codex::spawn(model, raw_messages, prepared, tools, effort, env, &state.cwd)
             }
             Backend::Agy => {
                 let env = state.agy.as_ref().ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::NotFound, "agy is not installed")
                 })?;
-                agy::spawn(model, messages, tools, effort, env, &state.cwd)
+                agy::spawn(model, raw_messages, prepared, tools, effort, env, &state.cwd)
             }
         }
     }
@@ -74,11 +75,19 @@ impl Backend {
 pub struct Proc {
     pub child: Child,
     lease: Option<crate::session::Lease>,
+    _temp_dir: Option<crate::multimodal::TempDir>,
 }
 
 impl Proc {
     pub fn new(child: Child, lease: Option<crate::session::Lease>) -> Self {
-        Self { child, lease }
+        Self { child, lease, _temp_dir: None }
+    }
+
+    /// Attach a per-request temp directory that is deleted on drop (after
+    /// `Proc::drop` has killed the child's process group).
+    pub fn with_temp_dir(mut self, dir: crate::multimodal::TempDir) -> Self {
+        self._temp_dir = Some(dir);
+        self
     }
 
     /// Extract backend session metadata (e.g. codex thread id, agy conversation id) for the active lease.

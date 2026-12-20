@@ -186,18 +186,21 @@ pub async fn probe() -> Option<CodexEnv> {
 /// starting a fresh persisted thread otherwise.
 pub fn spawn(
     model: &str,
-    messages: &[Value],
+    raw_messages: &[Value],
+    prepared: &crate::multimodal::Prepared,
     tools: &[Value],
     effort: Option<&str>,
     env: &CodexEnv,
     cwd: &str,
 ) -> std::io::Result<(Proc, String)> {
     let model_key = format!("codex/{model}#{}", effort.unwrap_or(""));
-    let (resume_tid, prompt, lease) = env.sessions.checkout(messages, tools, &model_key);
+    let checkout = env
+        .sessions
+        .checkout_rendered(raw_messages, &prepared.messages, tools, &model_key);
 
     let mut cmd = Command::new("codex");
     cmd.env("CODEX_HOME", &env.home);
-    if resume_tid.is_some() {
+    if checkout.resume_id.is_some() {
         cmd.args(["exec", "resume", "--json", "--skip-git-repo-check"])
             .args(["-c", "sandbox_mode=read-only"]);
     } else {
@@ -222,7 +225,23 @@ pub fn spawn(
     if !model.is_empty() {
         cmd.args(["-m", model]);
     }
-    if let Some(tid) = resume_tid {
+    let images: Vec<_> = prepared
+        .images
+        .iter()
+        .filter(|(idx, _)| *idx >= checkout.start_idx)
+        .map(|(_, img)| img)
+        .collect();
+    let temp_dir = if images.is_empty() {
+        None
+    } else {
+        let dir = crate::multimodal::TempDir::new()?;
+        for (i, img) in images.iter().enumerate() {
+            let path = dir.write_file(&format!("img_{i}.{}", img.ext), &img.bytes)?;
+            cmd.arg("-i").arg(path);
+        }
+        Some(dir)
+    };
+    if let Some(tid) = checkout.resume_id {
         cmd.args([tid.as_str(), "-"]);
     }
     cmd.current_dir(cwd)
@@ -231,7 +250,11 @@ pub fn spawn(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    Ok((Proc::new(cmd.spawn()?, Some(lease)), prompt))
+    let mut proc = Proc::new(cmd.spawn()?, Some(checkout.lease));
+    if let Some(dir) = temp_dir {
+        proc = proc.with_temp_dir(dir);
+    }
+    Ok((proc, checkout.prompt))
 }
 
 /// codex exits 0 even when the turn failed; the terminal event is the only

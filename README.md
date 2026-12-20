@@ -157,7 +157,16 @@ reasoning behind each choice are in FINDINGS.md.
   `sonnet` if that is unset.
 - Sentinel-parsed tool calls are less reliable than native function calling, and
   buffer until the closing tag, so a call does not stream incrementally.
-- Text only — image parts are dropped.
+- Multimodal `messages[].content[]` inputs accept base64 `data:` URLs (20 MiB
+  decoded cap): `image_url` (`image/png`, `image/jpeg`, `image/webp`,
+  `image/gif`) is forwarded natively to `claude` (`--input-format stream-json`)
+  and `codex` (per-request temp files via `-i`, cleaned up on drop), and
+  rejected with 400 (`unsupported_modality`) on `agy`; `file` inlines UTF-8
+  text files into `<file name="...">...</file>` on all backends, sends PDFs
+  natively to `claude`, and extracts PDF text via `pdftotext` on `codex` and
+  `agy`. Remote `http(s)://` media URLs, `input_audio`, `video_url`,
+  `input_video`, and unknown part types return 400 (`unsupported_modality`)
+  instead of being silently dropped.
 - `codex/` runs with an isolated `CODEX_HOME` (`LLMPIPE_CODEX_HOME`, default
   `~/.llmpipe/codex`), separate from your interactive `~/.codex`; authenticate
   it with `CODEX_HOME="$HOME/.llmpipe/codex" codex login` (or your custom

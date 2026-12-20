@@ -118,14 +118,17 @@ pub async fn probe() -> Option<AgyEnv> {
 /// starting a fresh conversation otherwise.
 pub fn spawn(
     model: &str,
-    messages: &[Value],
+    raw_messages: &[Value],
+    prepared: &crate::multimodal::Prepared,
     tools: &[Value],
     effort: Option<&str>,
     env: &AgyEnv,
     cwd: &str,
 ) -> std::io::Result<(Proc, String)> {
     let model_key = format!("agy/{model}#{}", effort.unwrap_or(""));
-    let (resume_cid, prompt, lease) = env.sessions.checkout(messages, tools, &model_key);
+    let checkout = env
+        .sessions
+        .checkout_rendered(raw_messages, &prepared.messages, tools, &model_key);
 
     let mut cmd = Command::new("agy");
     cmd.args(["--output-format", "stream-json", "--disable-slash-commands"])
@@ -136,11 +139,11 @@ pub fn spawn(
     if let Some(e) = effort {
         cmd.args(["--effort", e]);
     }
-    if let Some(cid) = resume_cid {
+    if let Some(cid) = checkout.resume_id {
         cmd.args(["--conversation", cid.as_str()]);
     }
     // Go-style flag attachment keeps prompts starting with `-` from being parsed as flags.
-    cmd.arg(format!("-p={prompt}"))
+    cmd.arg(format!("-p={}", checkout.prompt))
         .current_dir(cwd)
         .process_group(0)
         .stdin(Stdio::piped())
@@ -150,7 +153,7 @@ pub fn spawn(
 
     // Prompt is already passed via `-p=`; returning an empty stdin payload lets
     // `backend::feed` close stdin cleanly.
-    Ok((Proc::new(cmd.spawn()?, Some(lease)), String::new()))
+    Ok((Proc::new(cmd.spawn()?, Some(checkout.lease)), String::new()))
 }
 
 fn openai_usage(u: &Value) -> Value {

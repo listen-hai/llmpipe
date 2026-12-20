@@ -180,13 +180,16 @@ pub async fn chat(
         Ok(e) => e,
         Err(m) => return err(StatusCode::BAD_REQUEST, &m, "invalid_reasoning_effort"),
     };
-    let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
-
     let Ok(permit) = state.slots.for_backend(backend).acquire_owned().await else {
         return err(StatusCode::SERVICE_UNAVAILABLE, "shutting down", "unavailable");
     };
+    let prepared = match crate::multimodal::prepare(messages, backend).await {
+        Ok(p) => p,
+        Err((m, code)) => return err(StatusCode::BAD_REQUEST, &m, code),
+    };
+    let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
-    let (mut child, prompt) = match backend.spawn(model, messages, &tools, effort, &state) {
+    let (mut child, prompt) = match backend.spawn(model, messages, &prepared, &tools, effort, &state) {
         Ok(c) => c,
         Err(e) => return err(StatusCode::BAD_GATEWAY, &format!("spawn failed: {e}"), "spawn_failed"),
     };
@@ -621,6 +624,8 @@ mod tests {
         assert_eq!(err_type("invalid_api_key"), "authentication_error");
         assert_eq!(err_type("missing_messages"), "invalid_request_error");
         assert_eq!(err_type("invalid_reasoning_effort"), "invalid_request_error");
+        assert_eq!(err_type("unsupported_modality"), "invalid_request_error");
+        assert_eq!(err_type("invalid_attachment"), "invalid_request_error");
         assert_eq!(err_type("agent_action_refused"), "server_error");
     }
 

@@ -2,6 +2,7 @@ mod agy;
 mod backend;
 mod cli;
 mod codex;
+mod multimodal;
 mod service;
 mod openai;
 mod route;

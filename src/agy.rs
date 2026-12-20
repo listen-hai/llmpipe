@@ -1,0 +1,295 @@
+//! The only module that touches the `agy` (Antigravity) binary.
+//!
+//! Like claude and codex, agy is wrapped as a plain model: a dedicated agent
+//! definition (`~/.gemini/config/agents/llmpipe.md`) disables tools and
+//! command execution and installs the shared framing prompt. The hard
+//! guarantee is `parse`: any step outside `ALLOWED_STEP_TYPES` or any
+//! unexpected top-level event returns `Out::Refused` so the process group is
+//! killed immediately.
+
+use crate::backend::{Out, Proc};
+use crate::session::ThreadCache;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::process::{Output, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+
+/// Resolved environment for spawning `agy`.
+pub struct AgyEnv {
+    pub agent: String,
+    pub sessions: Arc<ThreadCache>,
+}
+
+const AGENT_NAME: &str = "llmpipe";
+
+/// Step types a model-only turn produces. Anything else (tool execution, file
+/// edits, shell commands, ...) is the agent acting and is refused.
+const ALLOWED_STEP_TYPES: &[&str] = &["user_input", "system_message", "agent_response", "thinking"];
+
+fn agent_doc() -> String {
+    format!(
+        "---\n\
+         name: {AGENT_NAME}\n\
+         description: Plain text model with no tools, for gateway use\n\
+         tools: []\n\
+         mainAgent: true\n\
+         subagent: false\n\
+         commandExecutionPolicy: off\n\
+         ---\n\
+         \n\
+         {}\n",
+        crate::transcript::SYSTEM_PROMPT
+    )
+}
+
+/// Run a bounded startup probe command in its own process group so a hung
+/// `agy` (and anything it spawned) is killed on timeout.
+async fn run_probe_cmd(args: &[&str]) -> std::io::Result<Output> {
+    let mut proc = Proc::new(
+        Command::new("agy")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()?,
+        None,
+    );
+    let mut out = proc.child.stdout.take().expect("stdout piped");
+    let mut err = proc.child.stderr.take().expect("stderr piped");
+    let fut = async {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let out_fut = out.read_to_end(&mut stdout);
+        let err_fut = err.read_to_end(&mut stderr);
+        tokio::try_join!(out_fut, err_fut)?;
+        let status = proc.child.wait().await?;
+        Ok(Output { status, stdout, stderr })
+    };
+    tokio::time::timeout(Duration::from_secs(10), fut)
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out after 10s"))?
+}
+
+/// Write the no-tool agent definition and verify `agy --version` succeeds.
+pub async fn probe() -> Option<AgyEnv> {
+    let home = std::env::var("HOME").ok().filter(|h| !h.is_empty());
+    let Some(home) = home else {
+        eprintln!("HOME not set; agy/ models disabled");
+        return None;
+    };
+    let agent_path = PathBuf::from(&home).join(".gemini/config/agents/llmpipe.md");
+    let ready = agent_path
+        .parent()
+        .map(std::fs::create_dir_all)
+        .transpose()
+        .and_then(|_| std::fs::write(&agent_path, agent_doc()));
+    if let Err(e) = ready {
+        eprintln!("cannot write {}: {e}; agy/ models disabled", agent_path.display());
+        return None;
+    }
+    match run_probe_cmd(&["--version"]).await {
+        Ok(o) if o.status.success() => {
+            println!("agy {}", String::from_utf8_lossy(&o.stdout).trim());
+            Some(AgyEnv {
+                agent: AGENT_NAME.into(),
+                sessions: Arc::new(ThreadCache::new()),
+            })
+        }
+        Ok(o) => {
+            eprintln!(
+                "`agy --version` failed: {}; agy/ models disabled",
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+            None
+        }
+        Err(e) => {
+            println!("agy not runnable ({e}); agy/ models disabled");
+            None
+        }
+    }
+}
+
+/// Spawn `agy`, resuming an idle cached conversation when a prefix matches or
+/// starting a fresh conversation otherwise.
+pub fn spawn(
+    model: &str,
+    messages: &[Value],
+    tools: &[Value],
+    effort: Option<&str>,
+    env: &AgyEnv,
+    cwd: &str,
+) -> std::io::Result<(Proc, String)> {
+    let model_key = format!("agy/{model}#{}", effort.unwrap_or(""));
+    let (resume_cid, prompt, lease) = env.sessions.checkout(messages, tools, &model_key);
+
+    let mut cmd = Command::new("agy");
+    cmd.args(["--output-format", "stream-json", "--disable-slash-commands"])
+        .arg(format!("--agent={}", env.agent));
+    if !model.is_empty() {
+        cmd.args(["--model", model]);
+    }
+    if let Some(e) = effort {
+        cmd.args(["--effort", e]);
+    }
+    if let Some(cid) = resume_cid {
+        cmd.args(["--conversation", cid.as_str()]);
+    }
+    // Go-style flag attachment keeps prompts starting with `-` from being parsed as flags.
+    cmd.arg(format!("-p={prompt}"))
+        .current_dir(cwd)
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    // Prompt is already passed via `-p=`; returning an empty stdin payload lets
+    // `backend::feed` close stdin cleanly.
+    Ok((Proc::new(cmd.spawn()?, Some(lease)), String::new()))
+}
+
+fn openai_usage(u: &Value) -> Value {
+    let input = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let output = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let total = u.get("total_tokens").and_then(Value::as_u64).unwrap_or(input + output);
+    json!({
+        "prompt_tokens": input,
+        "completion_tokens": output,
+        "total_tokens": total,
+    })
+}
+
+/// Fail-closed translation of one `agy --output-format stream-json` line.
+pub fn parse(v: &Value) -> Vec<Out> {
+    match v.get("event").and_then(Value::as_str) {
+        Some("init") => vec![],
+        Some("step_update") => {
+            let st = v.pointer("/step_update/step_type").and_then(Value::as_str);
+            if !st.is_some_and(|s| ALLOWED_STEP_TYPES.contains(&s)) {
+                return vec![Out::Refused(format!("agy attempted step: {}", st.unwrap_or("unknown")))];
+            }
+            if st == Some("agent_response") {
+                if let Some(delta) = v
+                    .pointer("/step_update/text_delta")
+                    .and_then(Value::as_str)
+                    .filter(|d| !d.is_empty())
+                {
+                    return vec![Out::Text(delta.to_string())];
+                }
+            }
+            vec![]
+        }
+        Some("result") => {
+            let mut out = Vec::new();
+            if let Some(u) = v.pointer("/result/usage") {
+                out.push(Out::Usage(openai_usage(u)));
+            }
+            if v.pointer("/result/status").and_then(Value::as_str) == Some("SUCCESS") {
+                out.push(Out::Done);
+            } else {
+                let msg = v
+                    .pointer("/result/error")
+                    .or_else(|| v.pointer("/result/status"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("agy error")
+                    .to_string();
+                out.push(Out::Failed(msg));
+            }
+            out
+        }
+        other => vec![Out::Refused(format!("unexpected agy event: {}", other.unwrap_or("missing")))],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(line: &str) -> Vec<Out> {
+        parse(&serde_json::from_str(line).unwrap())
+    }
+
+    #[test]
+    fn init_and_allowed_steps() {
+        assert_eq!(p(r#"{"event":"init","conversation_id":"conv-123"}"#), vec![]);
+        assert_eq!(
+            p(r#"{"event":"step_update","step_update":{"step_type":"user_input"}}"#),
+            vec![]
+        );
+        assert_eq!(
+            p(r#"{"event":"step_update","step_update":{"step_type":"system_message"}}"#),
+            vec![]
+        );
+        assert_eq!(
+            p(r#"{"event":"step_update","step_update":{"step_type":"thinking"}}"#),
+            vec![]
+        );
+        assert_eq!(
+            p(r#"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":""}}"#),
+            vec![]
+        );
+        assert_eq!(
+            p(r#"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"hello"}}"#),
+            vec![Out::Text("hello".into())]
+        );
+    }
+
+    #[test]
+    fn disallowed_step_is_refused() {
+        assert_eq!(
+            p(r#"{"event":"step_update","step_update":{"step_type":"run_command"}}"#),
+            vec![Out::Refused("agy attempted step: run_command".into())]
+        );
+        assert_eq!(
+            p(r#"{"event":"step_update","step_update":{}}"#),
+            vec![Out::Refused("agy attempted step: unknown".into())]
+        );
+    }
+
+    #[test]
+    fn result_success_and_failure() {
+        assert_eq!(
+            p(r#"{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":100,"output_tokens":25,"total_tokens":125}}}"#),
+            vec![
+                Out::Usage(json!({"prompt_tokens": 100, "completion_tokens": 25, "total_tokens": 125})),
+                Out::Done,
+            ]
+        );
+        assert_eq!(
+            p(r#"{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":40,"output_tokens":10}}}"#),
+            vec![
+                Out::Usage(json!({"prompt_tokens": 40, "completion_tokens": 10, "total_tokens": 50})),
+                Out::Done,
+            ]
+        );
+        assert_eq!(
+            p(r#"{"event":"result","result":{"status":"FAILED","error":"quota exceeded"}}"#),
+            vec![Out::Failed("quota exceeded".into())]
+        );
+        assert_eq!(
+            p(r#"{"event":"result","result":{"status":"CANCELLED"}}"#),
+            vec![Out::Failed("CANCELLED".into())]
+        );
+        assert_eq!(
+            p(r#"{"event":"result","result":{}}"#),
+            vec![Out::Failed("agy error".into())]
+        );
+    }
+
+    #[test]
+    fn unknown_event_is_refused() {
+        assert_eq!(
+            p(r#"{"event":"tool_request","name":"bash"}"#),
+            vec![Out::Refused("unexpected agy event: tool_request".into())]
+        );
+        assert_eq!(
+            p(r#"{"step_type":"agent_response"}"#),
+            vec![Out::Refused("unexpected agy event: missing".into())]
+        );
+    }
+}

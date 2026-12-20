@@ -34,8 +34,18 @@ const MODELS: &[(&str, &str)] = &[
 /// as-is, so an unlisted codex model works the same way.
 const CODEX_MODELS: &[&str] = &["codex/gpt-6.2-sol", "codex/gpt-6-astra", "codex/gpt-5.6-luna"];
 
+/// What `/v1/models` advertises for agy when it is installed. Passed through
+/// as-is, so an unlisted agy model works the same way.
+const AGY_MODELS: &[&str] = &[
+    "agy/gemini-4-carbon-low",
+    "agy/gemini-4-carbon-medium",
+    "agy/gemini-4-neon-medium",
+    "agy/gemini-4-hydrogen-low",
+];
+
 const CLAUDE_REASONING_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 const CODEX_REASONING_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const AGY_REASONING_EFFORTS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
 
 /// A request without a model gets `LLMPIPE_MODEL`, else `sonnet`.
 fn map_model(requested: &str) -> &str {
@@ -93,7 +103,12 @@ pub async fn models(St(state): St<Arc<State>>, headers: HeaderMap) -> Response {
         return e;
     }
     let codex = if state.codex.is_some() { CODEX_MODELS } else { &[] };
-    let ids = MODELS.iter().map(|(id, _)| *id).chain(codex.iter().copied());
+    let agy = if state.agy.is_some() { AGY_MODELS } else { &[] };
+    let ids = MODELS
+        .iter()
+        .map(|(id, _)| *id)
+        .chain(codex.iter().copied())
+        .chain(agy.iter().copied());
     Json(json!({
         "object": "list",
         "data": ids.map(|id| json!({
@@ -155,6 +170,10 @@ pub async fn chat(
             return err(StatusCode::NOT_IMPLEMENTED, "codex is not installed", "backend_unavailable")
         }
         Ok((Backend::Codex, m)) => (Backend::Codex, m),
+        Ok((Backend::Agy, _)) if state.agy.is_none() => {
+            return err(StatusCode::NOT_IMPLEMENTED, "agy is not installed", "backend_unavailable")
+        }
+        Ok((Backend::Agy, m)) => (Backend::Agy, m),
         Err(m) => return err(StatusCode::BAD_REQUEST, &m, "model_not_found"),
     };
     let effort = match parse_reasoning_effort(&body, backend) {
@@ -163,7 +182,7 @@ pub async fn chat(
     };
     let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
-    let Ok(permit) = state.slots.clone().acquire_owned().await else {
+    let Ok(permit) = state.slots.for_backend(backend).acquire_owned().await else {
         return err(StatusCode::SERVICE_UNAVAILABLE, "shutting down", "unavailable");
     };
 
@@ -171,16 +190,16 @@ pub async fn chat(
         Ok(c) => c,
         Err(e) => return err(StatusCode::BAD_GATEWAY, &format!("spawn failed: {e}"), "spawn_failed"),
     };
-    if let Err(e) = backend::feed(&mut child.0, &prompt).await {
+    if let Err(e) = backend::feed(&mut child.child, &prompt).await {
         return err(StatusCode::BAD_GATEWAY, &format!("write failed: {e}"), "write_failed");
     }
 
     // Take the pipes here, eagerly: the SSE generator body does not run until
     // the first poll, and anything left owned by it can be dropped first.
-    let out = child.0.stdout.take().expect("piped");
+    let out = child.child.stdout.take().expect("piped");
     let reader = Reader { lines: BufReader::new(out).lines(), backend, queue: Default::default(),
         started: std::time::Instant::now(), deadline: state.timeout };
-    let errs = drain(child.0.stderr.take(), streaming);
+    let errs = drain(child.child.stderr.take(), streaming);
     if streaming {
         Sse::new(stream(child, reader, errs, permit, declared)).into_response()
     } else {
@@ -204,6 +223,7 @@ fn parse_reasoning_effort(body: &Value, backend: Backend) -> Result<Option<&str>
     let allowed = match backend {
         Backend::Claude => CLAUDE_REASONING_EFFORTS,
         Backend::Codex => CODEX_REASONING_EFFORTS,
+        Backend::Agy => AGY_REASONING_EFFORTS,
     };
     if allowed.contains(&s) {
         Ok(Some(s))
@@ -280,7 +300,7 @@ struct Reader {
 }
 
 impl Reader {
-    async fn next(&mut self) -> Step {
+    async fn next(&mut self, child: &mut backend::Proc) -> Step {
         loop {
             if let Some(o) = self.queue.pop_front() {
                 return Step::Out(o);
@@ -291,6 +311,7 @@ impl Reader {
             };
             let Ok(Some(line)) = read else { return Step::Eof };
             let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            child.observe(self.backend, &v);
             self.queue.extend(self.backend.parse(&v));
         }
     }
@@ -347,7 +368,7 @@ fn stream(
         yield Ok(Event::default().data(chunk(&id, json!({"role": "assistant", "content": ""}), None)));
 
         loop {
-            let o = match rd.next().await {
+            let o = match rd.next(&mut child).await {
                 Step::Out(o) => o,
                 Step::TimedOut => { timed_out = true; break }
                 Step::Eof => break,
@@ -381,7 +402,11 @@ fn stream(
                 }).to_string())),
                 // A terminal event ends the read: a command the CLI backgrounded
                 // can hold stdout open long after the turn is over.
-                Out::Done => { ended = true; break }
+                Out::Done => {
+                    child.commit_session();
+                    ended = true;
+                    break;
+                }
                 Out::Failed(m) => {
                     ended = true;
                     yield Ok(Event::default().data(json!({"error": {"message": m, "code": classify(&m)}}).to_string()));
@@ -428,13 +453,17 @@ async fn collect(
     let mut cli_err = None;
     let mut timed_out = false;
     loop {
-        match rd.next().await {
+        match rd.next(&mut child).await {
             Step::Out(Out::Text(t)) => text.push_str(&t),
             Step::Out(Out::Usage(u)) => usage = Some(u),
             Step::Out(Out::Quota(q)) => quota = Some(q),
             // Terminal: stop here rather than wait for EOF, which a backgrounded
             // command holding stdout would postpone until the deadline.
-            Step::Out(Out::Done) => { ended = true; break }
+            Step::Out(Out::Done) => {
+                child.commit_session();
+                ended = true;
+                break;
+            }
             Step::Out(Out::Failed(m)) => { ended = true; cli_err = Some(m); break }
             Step::Out(Out::Refused(kind)) => {
                 child.kill();
@@ -605,6 +634,12 @@ mod tests {
             assert_eq!(parse_reasoning_effort(&json!({"reasoning_effort": e}), Backend::Codex).unwrap(), Some(e));
             assert_eq!(parse_reasoning_effort(&json!({"reasoning": {"effort": e}}), Backend::Codex).unwrap(), Some(e));
         }
+        for e in ["none", "low", "medium", "high", "xhigh", "max"] {
+            assert_eq!(parse_reasoning_effort(&json!({"reasoning_effort": e}), Backend::Agy).unwrap(), Some(e));
+            assert_eq!(parse_reasoning_effort(&json!({"reasoning": {"effort": e}}), Backend::Agy).unwrap(), Some(e));
+        }
+        assert!(parse_reasoning_effort(&json!({"reasoning_effort": "minimal"}), Backend::Agy).is_err());
+        assert!(parse_reasoning_effort(&json!({"reasoning": {"effort": "minimal"}}), Backend::Agy).is_err());
         for e in ["none", "minimal"] {
             assert!(parse_reasoning_effort(&json!({"reasoning_effort": e}), Backend::Claude).is_err(), "{e}");
             assert!(parse_reasoning_effort(&json!({"reasoning": {"effort": e}}), Backend::Claude).is_err(), "{e}");
@@ -621,7 +656,7 @@ mod tests {
 
     #[test]
     fn reasoning_effort_absent_or_null_is_none() {
-        for backend in [Backend::Claude, Backend::Codex] {
+        for backend in [Backend::Claude, Backend::Codex, Backend::Agy] {
             assert_eq!(parse_reasoning_effort(&json!({}), backend).unwrap(), None);
             assert_eq!(parse_reasoning_effort(&json!({"reasoning_effort": null}), backend).unwrap(), None);
             assert_eq!(parse_reasoning_effort(&json!({"reasoning": {"effort": null}}), backend).unwrap(), None);
@@ -631,7 +666,7 @@ mod tests {
 
     #[test]
     fn reasoning_effort_rejects_invalid_and_non_string() {
-        for backend in [Backend::Claude, Backend::Codex] {
+        for backend in [Backend::Claude, Backend::Codex, Backend::Agy] {
             for bad in [
                 json!({"reasoning_effort": "HIGH"}),
                 json!({"reasoning_effort": "ultra"}),

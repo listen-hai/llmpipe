@@ -1,3 +1,4 @@
+mod agy;
 mod backend;
 mod cli;
 mod codex;
@@ -12,10 +13,35 @@ use axum::{routing::{get, post}, Router};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
+/// Per-backend concurrency caps so a busy or wedged backend cannot starve the others.
+pub struct BackendSlots {
+    pub claude: Arc<Semaphore>,
+    pub codex: Arc<Semaphore>,
+    pub agy: Arc<Semaphore>,
+}
+
+impl BackendSlots {
+    pub fn new(max: usize) -> Self {
+        Self {
+            claude: Arc::new(Semaphore::new(max)),
+            codex: Arc::new(Semaphore::new(max)),
+            agy: Arc::new(Semaphore::new(max)),
+        }
+    }
+
+    pub fn for_backend(&self, b: route::Backend) -> Arc<Semaphore> {
+        match b {
+            route::Backend::Claude => self.claude.clone(),
+            route::Backend::Codex => self.codex.clone(),
+            route::Backend::Agy => self.agy.clone(),
+        }
+    }
+}
+
 pub struct State {
     /// One `claude` process is ~200-400MB of node. Cap them or a parallel agent
     /// framework will OOM the machine.
-    pub slots: Arc<Semaphore>,
+    pub slots: BackendSlots,
     pub cwd: String,
     pub token: Option<String>,
     /// A hung CLI would otherwise hold its slot forever; four of them wedge the
@@ -23,6 +49,8 @@ pub struct State {
     pub timeout: std::time::Duration,
     /// Isolated codex environment for `codex/` models; `None` (codex not runnable) makes them 501s.
     pub codex: Option<codex::CodexEnv>,
+    /// Environment for `agy/` models; `None` (agy not runnable) makes them 501s.
+    pub agy: Option<agy::AgyEnv>,
 }
 
 fn main() {
@@ -49,7 +77,7 @@ fn main() {
 
 fn usage() {
     println!(
-        "llmpipe — OpenAI-compatible gateway over the claude and codex CLIs
+        "llmpipe — OpenAI-compatible gateway over the claude, codex and agy CLIs
 
   serve       run in the foreground (default)
   install     register as a launchd agent and start it
@@ -95,11 +123,12 @@ async fn serve() {
     let cwd = work_dir();
 
     check_cli_version().await;
-    // Optional: without codex the gateway still serves claude.
+    // Optional: without codex or agy the gateway still serves claude.
     let codex = codex::probe().await;
     if let Some(ref c) = codex {
         println!("codex home: {}", c.home);
     }
+    let agy = agy::probe().await;
     println!("claude config dir: {}", session::config_dir());
     println!("auth: {}", service::auth_status(false));
 
@@ -114,16 +143,23 @@ async fn serve() {
     if swept > 0 {
         println!("swept {swept} cold transcripts");
     }
+    if let Some(ref c) = codex {
+        let codex_swept = session::sweep_dir(std::path::Path::new(&c.home).join("sessions").as_path(), keep);
+        if codex_swept > 0 {
+            println!("swept {codex_swept} cold codex sessions");
+        }
+    }
 
     let max: usize = std::env::var("LLMPIPE_MAX_CONCURRENT").ok().and_then(|s| s.parse().ok()).filter(|n| *n > 0).unwrap_or(4);
     let state = Arc::new(State {
-        slots: Arc::new(Semaphore::new(max)),
+        slots: BackendSlots::new(max),
         cwd,
         token: std::env::var("LLMPIPE_TOKEN").ok(),
         timeout: std::time::Duration::from_secs(
             std::env::var("LLMPIPE_TIMEOUT_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(600),
         ),
         codex,
+        agy,
     });
 
     let app = Router::new()

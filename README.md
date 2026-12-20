@@ -86,7 +86,8 @@ macOS and Linux — `install` writes a LaunchAgent or a systemd user unit and
 enables it. On Linux, user units stop at logout unless you run
 `loginctl enable-linger $USER`. `serve` runs anywhere.
 
-`LLMPIPE_PORT` (42069) · `LLMPIPE_MAX_CONCURRENT` (4) · `LLMPIPE_TOKEN` (bearer
+`LLMPIPE_PORT` (42069) · `LLMPIPE_MAX_CONCURRENT` (4, enforced per backend so a
+busy or wedged backend cannot starve the others) · `LLMPIPE_TOKEN` (bearer
 auth, off by default) · `LLMPIPE_CWD` (`~/.llmpipe/cwd`) · `LLMPIPE_MODEL`
 (`sonnet`, used when a request names no model) · `LLMPIPE_CODEX_HOME`
 (`~/.llmpipe/codex`, isolated `CODEX_HOME` for `codex/` models)
@@ -120,6 +121,21 @@ launched dies with it, and fails the request with
 `agent_action_refused`. Each CLI's output is reduced to one event type
 (`backend::Out`), so streaming, tool-call parsing, usage and errors are shared.
 
+`agy/<model>` runs `agy --output-format stream-json --disable-slash-commands`
+with a dedicated no-tool agent definition written at startup
+(`~/.gemini/config/agents/llmpipe.md`, `tools: []`,
+`commandExecutionPolicy: off`) carrying the same framing prompt. As with codex,
+the parser is fail-closed: any `step_update` outside `user_input`,
+`system_message`, `agent_response` or `thinking` — or any unexpected top-level
+event — kills the process group and fails the request with
+`agent_action_refused`.
+
+Both `codex/` and `agy/` reuse sessions in place via an in-memory prefix cache
+(`ThreadCache`) with a concurrency conflict guard: if a matching thread or
+conversation is already in flight, concurrent requests fall back to a fresh run
+instead of interleaving into one session. Cold codex rollouts under
+`$CODEX_HOME/sessions` are swept at startup using `LLMPIPE_KEEP_SESSIONS_SECS`.
+
 Tool calls come back as `<tool_call>{...}</tool_call>` sentinels and are parsed
 into OpenAI `tool_calls` for the client to execute. Measurements and the
 reasoning behind each choice are in FINDINGS.md.
@@ -129,10 +145,11 @@ reasoning behind each choice are in FINDINGS.md.
 - `temperature`, `top_p`, `max_tokens`, `stop`, `seed`, `n`, `logprobs` have no
   CLI equivalent and are ignored; `/v1/models` advertises only what works.
 - `reasoning_effort` (or OpenRouter-style `reasoning.effort`) accepts `low`,
-  `medium`, `high`, `xhigh`, `max` on `claude` (forwarded to `--effort`) and
+  `medium`, `high`, `xhigh`, `max` on `claude` (forwarded to `--effort`),
   `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` on `codex`
-  (forwarded to `-c model_reasoning_effort=...`); any other value for the routed
-  backend returns 400 (`invalid_reasoning_effort`).
+  (forwarded to `-c model_reasoning_effort=...`), and `none`, `low`, `medium`,
+  `high`, `xhigh`, `max` on `agy` (forwarded to `--effort`); any other value
+  for the routed backend returns 400 (`invalid_reasoning_effort`).
 - `/v1/models` is an advertisement, not a gate: a `model` it doesn't list is
   passed to the CLI unchanged (any alias it knows, any full model id), so a new
   model needs no change here. A name the CLI rejects comes back as an error
@@ -141,17 +158,17 @@ reasoning behind each choice are in FINDINGS.md.
 - Sentinel-parsed tool calls are less reliable than native function calling, and
   buffer until the closing tag, so a call does not stream incrementally.
 - Text only — image parts are dropped.
-- codex has no session reuse yet: every request replays the full history,
-  on top of ~1.7K tokens of fixed overhead on `gpt-6.2-sol` (codex-cli 0.179.0,
-  after `TRIM` and the trimmed model catalog; most of it is cached). It runs
-  with an isolated `CODEX_HOME` (`LLMPIPE_CODEX_HOME`, default
+- `codex/` runs with an isolated `CODEX_HOME` (`LLMPIPE_CODEX_HOME`, default
   `~/.llmpipe/codex`), separate from your interactive `~/.codex`; authenticate
   it with `CODEX_HOME="$HOME/.llmpipe/codex" codex login` (or your custom
-  `LLMPIPE_CODEX_HOME` path). codex is
-  optional: if `codex --version` fails at startup, `codex/` models answer
-  501. It reports no quota, so its responses carry no
-  `x-llmpipe-quota`. Verified against codex-cli 0.179.0; all codex contact is
-  in `src/codex.rs`.
+  `LLMPIPE_CODEX_HOME` path). Session reuse is in-memory (`ThreadCache`) with
+  cold rollouts swept at startup, on top of ~1.7K tokens of fixed overhead on
+  `gpt-6.2-sol` (codex-cli 0.179.0, after `TRIM` and the trimmed model
+  catalog). Both `codex` and `agy` are optional: if their startup `--version`
+  probe fails, `codex/` or `agy/` models answer 501. Neither reports quota, so
+  their responses carry no `x-llmpipe-quota`. Verified against codex-cli
+  0.179.0; all codex contact is in `src/codex.rs` and all agy contact is in
+  `src/agy.rs`.
 - ~1.3s process floor per request; each `claude` is 200-400MB of node.
 - The CLI is an unversioned contract (`--restricted` already diverges from its
   own docs). Verified against 2.1.259; all CLI contact is in `src/cli.rs`.
@@ -160,6 +177,6 @@ reasoning behind each choice are in FINDINGS.md.
 
 ## Layout
 
-`backend.rs` the `Out` event type both CLIs reduce to · `cli.rs` / `codex.rs`
+`backend.rs` the `Out` event type every CLI reduces to · `cli.rs` / `codex.rs` / `agy.rs`
 the only modules touching each binary · `transcript.rs` messages -> prompt
 · `sentinel.rs` incremental tool_call parser · `openai.rs` protocol surface

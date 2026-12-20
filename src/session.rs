@@ -15,11 +15,16 @@
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 /// How far back to look for a resumable prefix. A client that edits history
 /// deeper than this replays in full, which is slower but always correct.
 const MAX_LOOKBACK: usize = 8;
+
+/// Upper bound on in-memory prefix-to-thread mappings per backend.
+const MAX_CACHED_THREADS: usize = 1024;
 
 pub enum Plan {
     /// No usable parent: replay everything into a new session under `sid`.
@@ -204,6 +209,31 @@ pub fn sweep(cwd: &str, older_than: std::time::Duration) -> usize {
     removed
 }
 
+/// Recursively remove `.jsonl` files under `root` older than `older_than`.
+pub fn sweep_dir(root: &Path, older_than: std::time::Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(root) else { return 0 };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0;
+    for e in entries.flatten() {
+        let Ok(ft) = e.file_type() else { continue };
+        let path = e.path();
+        if ft.is_dir() {
+            removed += sweep_dir(&path, older_than);
+        } else if ft.is_file() && path.extension().is_some_and(|x| x == "jsonl") {
+            let cold = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| now.duration_since(t).ok())
+                .is_some_and(|age| age > older_than);
+            if cold && std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
 /// Count and total size of this cwd's transcripts, for `status`.
 pub fn disk_use(cwd: &str) -> (usize, u64) {
     let Ok(entries) = std::fs::read_dir(project_dir(cwd)) else { return (0, 0) };
@@ -267,6 +297,146 @@ pub fn plan_free(messages: &[Value], tools: &[Value], model: &str, cwd: &str) ->
         }
     }
     p
+}
+
+/// In-memory prefix-to-thread cache for CLIs that resume in place (no fork).
+/// Tracks in-flight thread ids so concurrent requests with the same prefix
+/// fall back to a fresh run instead of interleaving into one thread.
+#[derive(Default)]
+pub struct ThreadCache {
+    inner: Mutex<ThreadCacheInner>,
+}
+
+#[derive(Default)]
+struct ThreadCacheInner {
+    by_prefix: HashMap<String, String>,
+    in_flight: HashSet<String>,
+}
+
+/// RAII lease for one request against `ThreadCache`. Publication and release
+/// happen in `Drop` so `Proc::drop` always kills the CLI process group before
+/// another request can resume the same thread id. Dropping without `commit`
+/// releases `in_flight` and conditionally evicts `parent_fp` so a dirty thread
+/// is not reused.
+pub struct Lease {
+    cache: Arc<ThreadCache>,
+    parent_fp: Option<String>,
+    target_fp: String,
+    leased_tid: Option<String>,
+    observed_tid: Option<String>,
+    committed: bool,
+}
+
+impl ThreadCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Look up the longest idle cached prefix for `messages`. Returns the thread
+    /// id to resume (or `None` for a fresh run), the prompt/delta to send, and
+    /// a lease that must be committed on clean completion.
+    pub fn checkout(
+        self: &Arc<Self>,
+        messages: &[Value],
+        tools: &[Value],
+        model_key: &str,
+    ) -> (Option<String>, String, Lease) {
+        let target_fp = fingerprint(messages, tools, model_key);
+        let lo = messages.len().saturating_sub(MAX_LOOKBACK).max(1);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for k in (lo..messages.len()).rev() {
+            let parent_fp = fingerprint(&messages[..k], tools, model_key);
+            let Some(tid) = inner.by_prefix.get(&parent_fp).cloned() else {
+                continue;
+            };
+            if inner.in_flight.contains(&tid) {
+                continue;
+            }
+            let delta = crate::transcript::render(&messages[k..]);
+            if delta.trim().is_empty() {
+                continue;
+            }
+            inner.in_flight.insert(tid.clone());
+            let lease = Lease {
+                cache: self.clone(),
+                parent_fp: Some(parent_fp),
+                target_fp,
+                leased_tid: Some(tid.clone()),
+                observed_tid: None,
+                committed: false,
+            };
+            return (Some(tid), delta, lease);
+        }
+        drop(inner);
+        let lease = Lease {
+            cache: self.clone(),
+            parent_fp: None,
+            target_fp,
+            leased_tid: None,
+            observed_tid: None,
+            committed: false,
+        };
+        (None, crate::transcript::build(messages, tools), lease)
+    }
+}
+
+impl Lease {
+    /// Record the thread id reported by the CLI for this run.
+    pub fn observe(&mut self, tid: &str) {
+        if !tid.is_empty() {
+            self.observed_tid = Some(tid.to_string());
+        }
+    }
+
+    /// Mark this run cleanly completed. Actual cache publication and `in_flight`
+    /// release happen in `Drop` after `Proc::drop` has killed the process group.
+    pub fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let mut inner = self.cache.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if self.committed {
+            if let Some(parent) = &self.parent_fp {
+                if inner.by_prefix.get(parent) == self.leased_tid.as_ref() {
+                    inner.by_prefix.remove(parent);
+                }
+            }
+            if let Some(tid) = self.observed_tid.as_ref().or(self.leased_tid.as_ref()) {
+                inner.by_prefix.retain(|_, v| v != tid);
+                let can_insert = if inner.by_prefix.contains_key(&self.target_fp)
+                    || inner.by_prefix.len() < MAX_CACHED_THREADS
+                {
+                    true
+                } else if let Some(evict_key) = inner
+                    .by_prefix
+                    .iter()
+                    .find(|(_, v)| !inner.in_flight.contains(v.as_str()))
+                    .map(|(k, _)| k.clone())
+                {
+                    inner.by_prefix.remove(&evict_key);
+                    true
+                } else {
+                    false
+                };
+                if can_insert {
+                    inner.by_prefix.insert(self.target_fp.clone(), tid.clone());
+                }
+            }
+            if let Some(tid) = &self.leased_tid {
+                inner.in_flight.remove(tid);
+            }
+        } else if let Some(tid) = &self.leased_tid {
+            inner.in_flight.remove(tid);
+            if let Some(parent) = &self.parent_fp {
+                if inner.by_prefix.get(parent) == Some(tid) {
+                    inner.by_prefix.remove(parent);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -503,5 +673,231 @@ mod sweeping {
         assert!(w, "removed a warm transcript");
         assert!(!c, "kept a cold transcript");
         assert!(o, "removed a non-transcript file");
+    }
+
+    #[test]
+    fn sweep_dir_recurses_and_removes_only_cold_jsonl() {
+        let root = std::env::temp_dir().join(format!("llmpipe-sweep-dir-{}", std::process::id()));
+        let nested = root.join("2026").join("12").join("20");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let warm = nested.join("warm.jsonl");
+        let cold = nested.join("cold.jsonl");
+        let other = nested.join("notes.txt");
+        for f in [&warm, &cold, &other] {
+            std::fs::write(f, "{}").unwrap();
+        }
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        filetime::set_file_mtime(&cold, filetime::FileTime::from_system_time(old)).unwrap();
+        filetime::set_file_mtime(&other, filetime::FileTime::from_system_time(old)).unwrap();
+
+        let n = sweep_dir(&root, std::time::Duration::from_secs(600));
+        let (w, c, o) = (warm.exists(), cold.exists(), other.exists());
+        std::fs::remove_dir_all(&root).ok();
+
+        assert_eq!(n, 1);
+        assert!(w, "removed warm jsonl");
+        assert!(!c, "kept cold jsonl");
+        assert!(o, "removed non-jsonl");
+    }
+}
+
+#[cfg(test)]
+mod thread_cache {
+    use super::*;
+    use serde_json::json;
+
+    fn turn_msgs(n: usize) -> Vec<Value> {
+        (0..n).map(|i| json!({"role": "user", "content": format!("turn-{i}")})).collect()
+    }
+
+    #[test]
+    fn fresh_observe_commit_then_resume_matches_prefix() {
+        let cache = Arc::new(ThreadCache::new());
+        let m1 = turn_msgs(1);
+        let (tid, prompt, mut lease) = cache.checkout(&m1, &[], "codex/gpt-6.2-sol#");
+        assert!(tid.is_none());
+        assert!(prompt.contains("turn-0"));
+        lease.observe("T1");
+        lease.commit();
+        drop(lease);
+
+        let m2 = turn_msgs(2);
+        let (tid2, delta, _lease2) = cache.checkout(&m2, &[], "codex/gpt-6.2-sol#");
+        assert_eq!(tid2.as_deref(), Some("T1"));
+        assert!(delta.contains("turn-1"));
+        assert!(!delta.contains("turn-0"));
+    }
+
+    #[test]
+    fn concurrent_conflict_falls_back_to_fresh() {
+        let cache = Arc::new(ThreadCache::new());
+        let m1 = turn_msgs(1);
+        let (_, _, mut l1) = cache.checkout(&m1, &[], "codex/m#");
+        l1.observe("T1");
+        l1.commit();
+        drop(l1);
+
+        // Turn 2a holds lease on T1.
+        let m2a = vec![
+            json!({"role": "user", "content": "turn-0"}),
+            json!({"role": "user", "content": "branch-a"}),
+        ];
+        let (tid_a, _, _lease_a) = cache.checkout(&m2a, &[], "codex/m#");
+        assert_eq!(tid_a.as_deref(), Some("T1"));
+
+        // Concurrent Turn 2b with same prefix must not receive T1.
+        let m2b = vec![
+            json!({"role": "user", "content": "turn-0"}),
+            json!({"role": "user", "content": "branch-b"}),
+        ];
+        let (tid_b, prompt_b, _lease_b) = cache.checkout(&m2b, &[], "codex/m#");
+        assert!(tid_b.is_none(), "concurrent request received an in-flight thread");
+        assert!(prompt_b.contains("turn-0") && prompt_b.contains("branch-b"));
+    }
+
+    #[test]
+    fn drop_without_commit_releases_in_flight_and_evicts_parent() {
+        let cache = Arc::new(ThreadCache::new());
+        let m1 = turn_msgs(1);
+        let (_, _, mut l1) = cache.checkout(&m1, &[], "codex/m#");
+        l1.observe("T1");
+        l1.commit();
+        drop(l1);
+
+        let m2 = turn_msgs(2);
+        {
+            let (tid2, _, _lease2) = cache.checkout(&m2, &[], "codex/m#");
+            assert_eq!(tid2.as_deref(), Some("T1"));
+            // Dropped without commit (aborted/failed/timed out).
+        }
+
+        // in_flight must be cleared and parent_fp evicted so dirty T1 is never reused.
+        {
+            let inner = cache.inner.lock().unwrap();
+            assert!(!inner.in_flight.contains("T1"));
+            assert!(inner.by_prefix.is_empty());
+        }
+        let (tid_retry, prompt_retry, _) = cache.checkout(&m2, &[], "codex/m#");
+        assert!(tid_retry.is_none(), "dirty thread was reused after aborted resume");
+        assert!(prompt_retry.contains("turn-0") && prompt_retry.contains("turn-1"));
+    }
+
+    #[test]
+    fn commit_advances_mapping_from_parent_to_target() {
+        let cache = Arc::new(ThreadCache::new());
+        let m1 = turn_msgs(1);
+        let (_, _, mut l1) = cache.checkout(&m1, &[], "codex/m#");
+        l1.observe("T1");
+        l1.commit();
+        drop(l1);
+
+        let m2 = turn_msgs(2);
+        let (tid2, _, mut l2) = cache.checkout(&m2, &[], "codex/m#");
+        assert_eq!(tid2.as_deref(), Some("T1"));
+        l2.commit();
+        drop(l2);
+
+        // Old parent prefix (m1) is no longer mapped; m2 -> T1 is now mapped for Turn 3.
+        let m2_other = vec![
+            json!({"role": "user", "content": "turn-0"}),
+            json!({"role": "user", "content": "other"}),
+        ];
+        let (tid_other, _, _) = cache.checkout(&m2_other, &[], "codex/m#");
+        assert!(tid_other.is_none(), "stale parent prefix still matched after commit");
+
+        let m3 = turn_msgs(3);
+        let (tid3, delta3, _l3) = cache.checkout(&m3, &[], "codex/m#");
+        assert_eq!(tid3.as_deref(), Some("T1"));
+        assert!(delta3.contains("turn-2"));
+        assert!(!delta3.contains("turn-1"));
+    }
+
+    #[test]
+    fn commit_holds_in_flight_until_lease_is_dropped() {
+        let cache = Arc::new(ThreadCache::new());
+        let m1 = turn_msgs(1);
+        let (_, _, mut l1) = cache.checkout(&m1, &[], "codex/m#");
+        l1.observe("T1");
+        l1.commit();
+        drop(l1);
+
+        let m2 = turn_msgs(2);
+        let (tid2, _, mut l2) = cache.checkout(&m2, &[], "codex/m#");
+        assert_eq!(tid2.as_deref(), Some("T1"));
+        l2.commit();
+
+        // While l2 is still alive (before Proc::drop finishes), T1 stays in_flight
+        // and m2 is not yet published.
+        {
+            let inner = cache.inner.lock().unwrap();
+            assert!(inner.in_flight.contains("T1"));
+        }
+        let m3 = turn_msgs(3);
+        let (tid3_before_drop, _, _l3_early) = cache.checkout(&m3, &[], "codex/m#");
+        assert!(tid3_before_drop.is_none(), "thread became reusable before lease dropped");
+
+        drop(l2);
+
+        let (tid3_after_drop, _, _l3) = cache.checkout(&m3, &[], "codex/m#");
+        assert_eq!(tid3_after_drop.as_deref(), Some("T1"));
+    }
+
+    #[test]
+    fn conditional_eviction_preserves_concurrent_replacement_mapping() {
+        let cache = Arc::new(ThreadCache::new());
+        let m1 = turn_msgs(1);
+        let (_, _, mut l1) = cache.checkout(&m1, &[], "codex/m#");
+        l1.observe("T1");
+        l1.commit();
+        drop(l1);
+
+        // Request A resumes T1 from parent prefix m1.
+        let m2 = turn_msgs(2);
+        let (tid_a, _, mut lease_a) = cache.checkout(&m2, &[], "codex/m#");
+        assert_eq!(tid_a.as_deref(), Some("T1"));
+
+        // Concurrent fresh request B runs for m1 and publishes m1 -> T2.
+        let (_, _, mut lease_b) = cache.checkout(&m1, &[], "codex/m#");
+        lease_b.observe("T2");
+        lease_b.commit();
+        drop(lease_b);
+
+        // When request A commits and drops, it must not evict m1 -> T2.
+        lease_a.commit();
+        drop(lease_a);
+
+        let m2_other = vec![
+            json!({"role": "user", "content": "turn-0"}),
+            json!({"role": "user", "content": "other"}),
+        ];
+        let (tid_other, _, lease_c) = cache.checkout(&m2_other, &[], "codex/m#");
+        assert_eq!(tid_other.as_deref(), Some("T2"), "committed drop evicted replacement mapping");
+
+        // Concurrent fresh request D replaces m1 -> T3 while lease_c holds T2.
+        let (_, _, mut lease_d) = cache.checkout(&m1, &[], "codex/m#");
+        lease_d.observe("T3");
+        lease_d.commit();
+        drop(lease_d);
+
+        // Uncommitted drop of lease_c must also preserve m1 -> T3.
+        drop(lease_c);
+
+        let (tid_after_abort, _, _lease_e) = cache.checkout(&m2_other, &[], "codex/m#");
+        assert_eq!(tid_after_abort.as_deref(), Some("T3"), "uncommitted drop evicted replacement mapping");
+    }
+
+    #[test]
+    fn cache_enforces_max_cached_threads_cap() {
+        let cache = Arc::new(ThreadCache::new());
+        for i in 0..(MAX_CACHED_THREADS + 5) {
+            let m = vec![json!({"role": "user", "content": format!("uniq-{i}")})];
+            let (_, _, mut lease) = cache.checkout(&m, &[], "codex/m#");
+            lease.observe(&format!("T{i}"));
+            lease.commit();
+            drop(lease);
+        }
+        let inner = cache.inner.lock().unwrap();
+        assert_eq!(inner.by_prefix.len(), MAX_CACHED_THREADS);
     }
 }

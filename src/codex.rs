@@ -9,18 +9,21 @@
 //! adds or re-enables fails closed instead of acting.
 
 use crate::backend::{Out, Proc};
+use crate::session::ThreadCache;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::process::{Output, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 
 /// Resolved isolated environment for spawning `codex`.
 pub struct CodexEnv {
     pub home: String,
     pub framing: String,
     pub catalog: Option<String>,
+    pub sessions: Arc<ThreadCache>,
 }
 
 /// Isolated `CODEX_HOME`: `LLMPIPE_CODEX_HOME` if non-empty, else `~/.llmpipe/codex`.
@@ -92,7 +95,7 @@ pub fn trim_catalog(raw: &str) -> Option<String> {
 /// Run a bounded startup probe command in its own process group so a hung
 /// `codex` (and anything it spawned) is killed on timeout.
 async fn run_probe_cmd(home: &str, args: &[&str]) -> std::io::Result<Output> {
-    let mut proc = Proc(
+    let mut proc = Proc::new(
         Command::new("codex")
             .env("CODEX_HOME", home)
             .args(args)
@@ -102,20 +105,18 @@ async fn run_probe_cmd(home: &str, args: &[&str]) -> std::io::Result<Output> {
             .process_group(0)
             .kill_on_drop(true)
             .spawn()?,
+        None,
     );
-    let mut out = proc.0.stdout.take().expect("stdout piped");
-    let mut err = proc.0.stderr.take().expect("stderr piped");
+    let mut out = proc.child.stdout.take().expect("stdout piped");
+    let mut err = proc.child.stderr.take().expect("stderr piped");
     let fut = async {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        let (o, e, status) = tokio::join!(
-            out.read_to_end(&mut stdout),
-            err.read_to_end(&mut stderr),
-            proc.0.wait(),
-        );
-        o?;
-        e?;
-        Ok(Output { status: status?, stdout, stderr })
+        let out_fut = out.read_to_end(&mut stdout);
+        let err_fut = err.read_to_end(&mut stderr);
+        tokio::try_join!(out_fut, err_fut)?;
+        let status = proc.child.wait().await?;
+        Ok(Output { status, stdout, stderr })
     };
     tokio::time::timeout(Duration::from_secs(10), fut)
         .await
@@ -178,10 +179,11 @@ pub async fn probe() -> Option<CodexEnv> {
             None
         }
     };
-    Some(CodexEnv { home, framing, catalog })
+    Some(CodexEnv { home, framing, catalog, sessions: Arc::new(ThreadCache::new()) })
 }
 
-/// Always a fresh full replay: no session reuse yet.
+/// Spawn `codex`, resuming an idle cached thread when a prefix matches or
+/// starting a fresh persisted thread otherwise.
 pub fn spawn(
     model: &str,
     messages: &[Value],
@@ -189,12 +191,20 @@ pub fn spawn(
     effort: Option<&str>,
     env: &CodexEnv,
     cwd: &str,
-) -> std::io::Result<(Child, String)> {
+) -> std::io::Result<(Proc, String)> {
+    let model_key = format!("codex/{model}#{}", effort.unwrap_or(""));
+    let (resume_tid, prompt, lease) = env.sessions.checkout(messages, tools, &model_key);
+
     let mut cmd = Command::new("codex");
-    cmd.env("CODEX_HOME", &env.home)
-        .args(["exec", "--json", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check"])
-        .args(["--sandbox", "read-only"])
-        .args(["-c", "approval_policy=\"never\""])
+    cmd.env("CODEX_HOME", &env.home);
+    if resume_tid.is_some() {
+        cmd.args(["exec", "resume", "--json", "--skip-git-repo-check"])
+            .args(["-c", "sandbox_mode=read-only"]);
+    } else {
+        cmd.args(["exec", "--json", "--ignore-user-config", "--skip-git-repo-check"])
+            .args(["--sandbox", "read-only"]);
+    }
+    cmd.args(["-c", "approval_policy=\"never\""])
         .arg("-c")
         .arg(format!("model_instructions_file={}", env.framing));
     if let Some(cat) = &env.catalog {
@@ -212,13 +222,16 @@ pub fn spawn(
     if !model.is_empty() {
         cmd.args(["-m", model]);
     }
+    if let Some(tid) = resume_tid {
+        cmd.args([tid.as_str(), "-"]);
+    }
     cmd.current_dir(cwd)
         .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    Ok((cmd.spawn()?, crate::transcript::build(messages, tools)))
+    Ok((Proc::new(cmd.spawn()?, Some(lease)), prompt))
 }
 
 /// codex exits 0 even when the turn failed; the terminal event is the only

@@ -3,7 +3,7 @@
 //! reads only `Out`, so its stream and collect loops never learn which CLI is
 //! behind them.
 
-use crate::{cli, codex, route::Backend, State};
+use crate::{agy, cli, codex, route::Backend, State};
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Child;
@@ -36,16 +36,24 @@ impl Backend {
         effort: Option<&str>,
         state: &State,
     ) -> std::io::Result<(Proc, String)> {
-        let (child, prompt) = match self {
-            Backend::Claude => cli::spawn(model, messages, tools, effort, &state.cwd),
+        match self {
+            Backend::Claude => {
+                let (child, prompt) = cli::spawn(model, messages, tools, effort, &state.cwd)?;
+                Ok((Proc::new(child, None), prompt))
+            }
             Backend::Codex => {
                 let env = state.codex.as_ref().ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::NotFound, "codex is not installed")
                 })?;
                 codex::spawn(model, messages, tools, effort, env, &state.cwd)
             }
-        }?;
-        Ok((Proc(child), prompt))
+            Backend::Agy => {
+                let env = state.agy.as_ref().ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::NotFound, "agy is not installed")
+                })?;
+                agy::spawn(model, messages, tools, effort, env, &state.cwd)
+            }
+        }
     }
 
     /// Translate one stdout line. Most lines say nothing the client needs.
@@ -53,6 +61,7 @@ impl Backend {
         match self {
             Backend::Claude => cli::parse(line),
             Backend::Codex => codex::parse(line),
+            Backend::Agy => agy::parse(line),
         }
     }
 }
@@ -62,9 +71,47 @@ impl Backend {
 /// refusal — and there its whole group is killed, whether or not the CLI itself
 /// has exited, so nothing it launched outlives the request. `kill_on_drop`
 /// alone reaches only the CLI itself.
-pub struct Proc(pub Child);
+pub struct Proc {
+    pub child: Child,
+    lease: Option<crate::session::Lease>,
+}
 
 impl Proc {
+    pub fn new(child: Child, lease: Option<crate::session::Lease>) -> Self {
+        Self { child, lease }
+    }
+
+    /// Extract backend session metadata (e.g. codex thread id, agy conversation id) for the active lease.
+    pub fn observe(&mut self, backend: Backend, v: &Value) {
+        let Some(lease) = self.lease.as_mut() else {
+            return;
+        };
+        match backend {
+            Backend::Codex => {
+                if v.get("type").and_then(Value::as_str) == Some("thread.started") {
+                    if let Some(tid) = v.get("thread_id").and_then(Value::as_str) {
+                        lease.observe(tid);
+                    }
+                }
+            }
+            Backend::Agy => {
+                if v.get("event").and_then(Value::as_str) == Some("init") {
+                    if let Some(cid) = v.get("conversation_id").and_then(Value::as_str) {
+                        lease.observe(cid);
+                    }
+                }
+            }
+            Backend::Claude => {}
+        }
+    }
+
+    /// Commit the session lease after a clean terminal completion.
+    pub fn commit_session(&mut self) {
+        if let Some(lease) = self.lease.as_mut() {
+            lease.commit();
+        }
+    }
+
     /// Kill the group now. A refused CLI may already have launched the command
     /// it announced, as a grandchild.
     ///
@@ -74,24 +121,24 @@ impl Proc {
     /// cannot be reused, so the later rounds cannot hit anything else. Blocks
     /// ~10ms; only refusals, timeouts and hang-ups pay it.
     pub fn kill(&mut self) {
-        if let Some(pid) = self.0.id() {
+        if let Some(pid) = self.child.id() {
             for _ in 0..5 {
                 // SAFETY: killpg only sends a signal; an empty group fails with ESRCH.
                 unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
         }
-        let _ = self.0.start_kill();
+        let _ = self.child.start_kill();
     }
 }
 
 impl Drop for Proc {
     fn drop(&mut self) {
-        // Signal before anything reaps the leader. `try_wait` here would free its
-        // pid, the only safe handle on the group, and a command it backgrounded
-        // before exiting would outlive the request. Nothing in llmpipe waits on
-        // the child, so `id()` stays Some until this drop.
-        let Some(pid) = self.0.id() else { return };
+        // Signal before anything reaps the leader (and before `lease` drops).
+        // `try_wait` here would free its pid, the only safe handle on the group,
+        // and a command it backgrounded before exiting would outlive the request.
+        // Nothing in llmpipe waits on the child, so `id()` stays Some until this drop.
+        let Some(pid) = self.child.id() else { return };
         if leader_exited(pid) {
             // A dead leader forks nothing more, so one signal reaches what it left.
             // SAFETY: as in `kill`; the unreaped zombie keeps the pgid ours.

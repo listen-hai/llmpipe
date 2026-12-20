@@ -276,6 +276,41 @@ pub fn install(port: u16) -> Result<(), String> {
     Ok(())
 }
 
+fn normalize_path(path: &std::path::Path) -> std::path::PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut out = std::path::PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(std::path::Component::Normal(_))) {
+                    out.pop();
+                } else if !matches!(out.components().next_back(), Some(std::path::Component::RootDir)) {
+                    out.push(comp.as_os_str());
+                }
+            }
+            _ => out.push(comp.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Guard against deleting the user's personal `~/.codex` if `LLMPIPE_CODEX_HOME`
+/// was pointed at it.
+fn is_personal_codex_home(codex_home: &str, user_home: &str) -> bool {
+    let expanded = if let Some(rest) = codex_home.strip_prefix("~/") {
+        std::path::Path::new(user_home).join(rest)
+    } else if codex_home == "~" {
+        std::path::PathBuf::from(user_home)
+    } else {
+        std::path::PathBuf::from(codex_home)
+    };
+    let personal = std::path::Path::new(user_home).join(".codex");
+    normalize_path(&expanded) == normalize_path(&personal)
+}
+
 pub fn uninstall() -> Result<(), String> {
     sys::unregister();
     match std::fs::remove_file(sys::unit_path()) {
@@ -283,18 +318,41 @@ pub fn uninstall() -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!("not registered"),
         Err(e) => return Err(e.to_string()),
     }
-    // Nothing here outlives the service: the CLI's config dir holds only the
+    // Nothing here outlives the service: the CLI config dirs hold only the
     // daemon's transcripts and state, the log only helps diagnose a running
     // daemon. The log is removed rather than emptied — safe here, unlike in
     // `clean`, because the daemon holding the descriptor is already gone. Say
     // what went, so it is not a silent deletion, and only what actually went.
+    let h = home();
     let dir = crate::session::config_dir();
     if std::fs::remove_dir_all(&dir).is_ok() {
         println!("removed {dir}");
     }
+    let codex_home = crate::codex::home();
+    if is_personal_codex_home(&codex_home, &h) {
+        println!("skipped {codex_home} (personal codex home)");
+    } else if std::fs::remove_dir_all(&codex_home).is_ok() {
+        println!("removed {codex_home}");
+    }
+    let framing = format!("{h}/.llmpipe/codex-framing.md");
+    if std::fs::remove_file(&framing).is_ok() {
+        println!("removed {framing}");
+    }
+    let cwd = format!("{h}/.llmpipe/cwd");
+    if std::fs::remove_dir_all(&cwd).is_ok() {
+        println!("removed {cwd}");
+    }
+    let agy_agent = format!("{h}/.gemini/config/agents/llmpipe.md");
+    if std::fs::remove_file(&agy_agent).is_ok() {
+        println!("removed {agy_agent}");
+    }
     let (bytes, _) = log_size();
     if std::fs::remove_file(log_path()).is_ok() {
         println!("removed the log ({})", human(bytes));
+    }
+    let root = format!("{h}/.llmpipe");
+    if std::fs::remove_dir(&root).is_ok() {
+        println!("removed {root}");
     }
     Ok(())
 }
@@ -442,5 +500,18 @@ mod units {
         assert_eq!(line, "    <key>K</key><string>a\"b&lt;c&gt;&amp;\\d</string>\n");
         #[cfg(target_os = "linux")]
         assert_eq!(line, "Environment=\"K=a\\\"b<c>&\\\\d\"\n");
+    }
+
+    #[test]
+    fn personal_codex_home_guard() {
+        let user_home = "/Users/example";
+        assert!(is_personal_codex_home("/Users/example/.codex", user_home));
+        assert!(is_personal_codex_home("/Users/example/.codex/", user_home));
+        assert!(is_personal_codex_home("/Users/example/./.codex", user_home));
+        assert!(is_personal_codex_home("/Users/example/sub/../.codex", user_home));
+        assert!(is_personal_codex_home("~/.codex", user_home));
+        assert!(is_personal_codex_home("~/.codex/", user_home));
+        assert!(!is_personal_codex_home("/Users/example/.llmpipe/codex", user_home));
+        assert!(!is_personal_codex_home("/Users/example/.codex-llmpipe", user_home));
     }
 }

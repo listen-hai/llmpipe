@@ -30,8 +30,10 @@ claude setup-token    # a long-lived subscription token for the daemon's own use
 llmpipe status
 ```
 
-`./llmpipectl update` rebuilds and restarts; `./llmpipectl uninstall` unregisters
-and removes the binary. Without the wrapper that is `cargo install --path . --root
+`./llmpipectl update` rebuilds and restarts; `./llmpipectl uninstall` is a
+one-command full removal (unregisters the service, deletes all llmpipe-owned
+state under `~/.llmpipe/` and `~/.gemini/config/agents/llmpipe.md`, and removes
+the binary). Without the wrapper that is `cargo install --path . --root
 ~/.local` followed by `CLAUDE_CODE_OAUTH_TOKEN=<token> llmpipe install`.
 
 The spawned `claude` runs with its own config dir, `~/.llmpipe/claude`, and
@@ -79,8 +81,9 @@ sets the cutoff (default 24h).
 `status` also reports whether the plist carries the token; it cannot tell a
 revoked one from a live one, only a request can. `llmpipe clean` empties the
 log and does the same sweep on demand; `status` reports the size of both.
-`uninstall` removes the log and the whole `~/.llmpipe/claude` dir, since
-nothing in either outlives the service.
+`uninstall` removes the log, `~/.llmpipe/claude`, the isolated codex home (never
+`~/.codex`), `~/.llmpipe/cwd`, `~/.gemini/config/agents/llmpipe.md`, and
+`~/.llmpipe` if empty, since nothing in them outlives the service.
 
 macOS and Linux — `install` writes a LaunchAgent or a systemd user unit and
 enables it. On Linux, user units stop at logout unless you run

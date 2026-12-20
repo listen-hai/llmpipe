@@ -26,8 +26,13 @@ case "${1:-}" in
     ;;
   uninstall)
     [ -x "$ROOT/bin/llmpipe" ] && "$ROOT/bin/llmpipe" uninstall
+    # Clean up artifacts an older installed binary would not know about.
+    rm -rf "$HOME/.llmpipe/codex" "$HOME/.llmpipe/cwd"
+    rm -f "$HOME/.llmpipe/codex-framing.md" "$HOME/.gemini/config/agents/llmpipe.md"
+    rmdir "$HOME/.llmpipe" 2>/dev/null || true
     # A binary that was copied in rather than cargo-installed is unknown to cargo.
     cargo uninstall --root "$ROOT" llmpipe --quiet 2>/dev/null || rm -f "$ROOT/bin/llmpipe"
+    echo "llmpipe uninstalled."
     ;;
   *)
     echo "usage: llmpipectl install | update | uninstall" >&2

@@ -32,6 +32,7 @@ pub fn spawn(
     model: &str,
     messages: &[Value],
     tools: &[Value],
+    effort: Option<&str>,
     cwd: &str,
 ) -> std::io::Result<(Child, String)> {
     use crate::session::Plan;
@@ -52,8 +53,11 @@ pub fn spawn(
     cmd.args(["-p", "--tools", "", "--model", model])
         .args(["--system-prompt", crate::transcript::SYSTEM_PROMPT])
         .args(["--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands"])
-        .args(["--output-format", "stream-json", "--verbose", "--include-partial-messages"])
-        .current_dir(cwd)
+        .args(["--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
+    if let Some(e) = effort {
+        cmd.args(["--effort", e]);
+    }
+    cmd.current_dir(cwd)
         .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

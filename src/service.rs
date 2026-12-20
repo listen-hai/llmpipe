@@ -60,6 +60,7 @@ fn env_block(port: u16) -> String {
         "LLMPIPE_CWD",
         "LLMPIPE_MODEL",
         "LLMPIPE_TIMEOUT_SECS",
+        "LLMPIPE_CODEX_HOME",
         AUTH_TOKEN,
     ] {
         if let Some(v) = env_var(k) {

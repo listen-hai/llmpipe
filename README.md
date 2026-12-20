@@ -58,8 +58,9 @@ curl localhost:42069/v1/chat/completions -H 'content-type: application/json' \
 ```
 
 `install` carries LLMPIPE_TOKEN, LLMPIPE_MAX_CONCURRENT, LLMPIPE_CWD,
-LLMPIPE_MODEL, LLMPIPE_TIMEOUT_SECS and CLAUDE_CODE_OAUTH_TOKEN from the
-installing shell into the service unit, along with its PATH. The unit — a
+LLMPIPE_MODEL, LLMPIPE_TIMEOUT_SECS, LLMPIPE_CODEX_HOME and
+CLAUDE_CODE_OAUTH_TOKEN from the installing shell into the service unit, along
+with its PATH. The unit — a
 LaunchAgent plist at `~/Library/LaunchAgents/dev.llmpipe.gateway.plist` on
 macOS, a systemd user unit at `~/.config/systemd/user/llmpipe.service` on
 Linux — is what the supervisor reads to start the daemon, and it is the only
@@ -87,7 +88,8 @@ enables it. On Linux, user units stop at logout unless you run
 
 `LLMPIPE_PORT` (42069) · `LLMPIPE_MAX_CONCURRENT` (4) · `LLMPIPE_TOKEN` (bearer
 auth, off by default) · `LLMPIPE_CWD` (`~/.llmpipe/cwd`) · `LLMPIPE_MODEL`
-(`sonnet`, used when a request names no model)
+(`sonnet`, used when a request names no model) · `LLMPIPE_CODEX_HOME`
+(`~/.llmpipe/codex`, isolated `CODEX_HOME` for `codex/` models)
 
 `LLMPIPE_CWD` is the spawned CLI's working directory, and it stays empty: nothing
 is ever written there. It exists for two properties. Fixed, because the CLI
@@ -106,8 +108,11 @@ fails — with tools removed but no framing, it hallucinates tool calls and
 fabricates their output.
 
 `codex/<model>` runs `codex exec --json` the same way: `-c
-model_instructions_file` replaces its persona with the same framing, its tool
-and agent features are `--disable`d, and the sandbox is read-only. The hard
+model_instructions_file` replaces its persona with the same framing, `-c
+model_catalog_json` loads a trimmed catalog generated from `codex debug models`
+with built-in tool metadata stripped, `-c approval_policy="never"` silences
+non-interactive approval warnings, its tool and agent features are `--disable`d,
+and the sandbox is read-only. The hard
 guarantee is the parser, not the flags: any stream item other than
 `agent_message`, `reasoning` or `error` (a `command_execution`, `file_change`,
 `web_search`, ...) kills codex's whole process group, so a command it already
@@ -123,6 +128,11 @@ reasoning behind each choice are in FINDINGS.md.
 
 - `temperature`, `top_p`, `max_tokens`, `stop`, `seed`, `n`, `logprobs` have no
   CLI equivalent and are ignored; `/v1/models` advertises only what works.
+- `reasoning_effort` (or OpenRouter-style `reasoning.effort`) accepts `low`,
+  `medium`, `high`, `xhigh`, `max` on `claude` (forwarded to `--effort`) and
+  `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` on `codex`
+  (forwarded to `-c model_reasoning_effort=...`); any other value for the routed
+  backend returns 400 (`invalid_reasoning_effort`).
 - `/v1/models` is an advertisement, not a gate: a `model` it doesn't list is
   passed to the CLI unchanged (any alias it knows, any full model id), so a new
   model needs no change here. A name the CLI rejects comes back as an error
@@ -132,13 +142,15 @@ reasoning behind each choice are in FINDINGS.md.
   buffer until the closing tag, so a call does not stream incrementally.
 - Text only — image parts are dropped.
 - codex has no session reuse yet: every request replays the full history,
-  on top of ~4.7K tokens of fixed overhead (0.153.0, after trimming; most of
-  it is cached). It uses codex's own login in `~/.codex`, shared with your
-  interactive `codex`; whether two processes refreshing that token at once
-  can log one out is untested, and `codex login` recovers it. codex is
+  on top of ~1.7K tokens of fixed overhead on `gpt-6.2-sol` (codex-cli 0.179.0,
+  after `TRIM` and the trimmed model catalog; most of it is cached). It runs
+  with an isolated `CODEX_HOME` (`LLMPIPE_CODEX_HOME`, default
+  `~/.llmpipe/codex`), separate from your interactive `~/.codex`; authenticate
+  it with `CODEX_HOME="$HOME/.llmpipe/codex" codex login` (or your custom
+  `LLMPIPE_CODEX_HOME` path). codex is
   optional: if `codex --version` fails at startup, `codex/` models answer
   501. It reports no quota, so its responses carry no
-  `x-llmpipe-quota`. Verified against codex-cli 0.153.0; all codex contact is
+  `x-llmpipe-quota`. Verified against codex-cli 0.179.0; all codex contact is
   in `src/codex.rs`.
 - ~1.3s process floor per request; each `claude` is 200-400MB of node.
 - The CLI is an unversioned contract (`--restricted` already diverges from its

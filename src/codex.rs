@@ -1,16 +1,45 @@
 //! The only module that touches the `codex` binary. Measured on codex-cli
-//! 0.153.0.
+//! 0.179.0.
 //!
 //! codex is wrapped as a model, like claude: a framing file replaces its agent
-//! persona, its tool and agent features are disabled, and the sandbox is
-//! read-only. None of that is the guarantee. The guarantee is `parse`: any item
-//! that is not text or reasoning is refused and the process killed, so a
-//! feature a future version adds or re-enables fails closed instead of acting.
+//! persona, its tool and agent features are disabled, a trimmed model catalog
+//! strips built-in tool metadata, and the sandbox is read-only. None of that is
+//! the guarantee. The guarantee is `parse`: any item that is not text or
+//! reasoning is refused and the process killed, so a feature a future version
+//! adds or re-enables fails closed instead of acting.
 
-use crate::backend::Out;
+use crate::backend::{Out, Proc};
 use serde_json::{json, Value};
-use std::process::Stdio;
+use std::path::Path;
+use std::process::{Output, Stdio};
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
+
+/// Resolved isolated environment for spawning `codex`.
+pub struct CodexEnv {
+    pub home: String,
+    pub framing: String,
+    pub catalog: Option<String>,
+}
+
+/// Isolated `CODEX_HOME`: `LLMPIPE_CODEX_HOME` if non-empty, else `~/.llmpipe/codex`.
+/// Resolved to an absolute path so framing, catalog, and `CODEX_HOME` stay valid
+/// after `spawn()` changes the child's working directory.
+pub fn home() -> String {
+    let raw = std::env::var("LLMPIPE_CODEX_HOME")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| format!("{}/.llmpipe/codex", std::env::var("HOME").unwrap_or_default()));
+    let path = Path::new(&raw);
+    if path.is_absolute() {
+        raw
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path).to_string_lossy().into_owned()
+    } else {
+        raw
+    }
+}
 
 /// Features turned off with `--disable`. Each is a tool or agent behavior on by
 /// default. `code_mode_host` is deliberately absent: disabling it emits a
@@ -30,9 +59,8 @@ const DISABLED: &[&str] = &[
 const ALLOWED_ITEMS: &[&str] = &["agent_message", "reasoning", "error"];
 
 /// Config overrides that strip what codex adds to every prompt beyond our
-/// framing. Measured on 0.153.0 with "Say OK.": 6,191 -> 4,722 input tokens.
-/// The two hint texts are the only way found to drop the `<multi_agent_role>`
-/// block; `--disable multi_agent` leaves it in place.
+/// framing. Together with the trimmed model catalog, cuts fixed overhead to
+/// ~1.7K input tokens on codex-cli 0.179.0 (`gpt-6.2-sol`).
 const TRIM: &[&str] = &[
     "skills.include_instructions=false",
     "include_permissions_instructions=false",
@@ -43,34 +71,114 @@ const TRIM: &[&str] = &[
     "features.multi_agent_v2.multi_agent_mode_hint_text=\"\"",
 ];
 
-/// Write the framing file and check the binary runs. `Some(path)` of the
-/// framing when codex is usable. codex runs with its own login and home
-/// (`~/.codex`, or `CODEX_HOME`); `--ignore-user-config` and `TRIM` keep that
-/// home's config and skills out of the prompt, and nothing is written there.
-/// Rewritten every start to stay in step with `transcript::SYSTEM_PROMPT`.
-pub async fn probe() -> Option<String> {
-    let dir = format!("{}/.llmpipe", std::env::var("HOME").unwrap_or_default());
-    let framing = format!("{dir}/codex-framing.md");
-    let ready = std::fs::create_dir_all(&dir)
+/// Strip built-in tool metadata from `codex debug models` JSON so codex does
+/// not inject agent tool definitions into every prompt.
+pub fn trim_catalog(raw: &str) -> Option<String> {
+    let mut v: Value = serde_json::from_str(raw).ok()?;
+    let models = v.get_mut("models")?.as_array_mut()?;
+    for m in models {
+        let obj = m.as_object_mut()?;
+        obj.insert("tool_mode".into(), json!("direct"));
+        obj.insert("shell_type".into(), json!("disabled"));
+        obj.insert("supports_search_tool".into(), json!(false));
+        obj.insert("experimental_supported_tools".into(), json!([]));
+        obj.remove("multi_agent_version");
+        obj.remove("apply_patch_tool_type");
+        obj.remove("web_search_tool_type");
+    }
+    serde_json::to_string(&v).ok()
+}
+
+/// Run a bounded startup probe command in its own process group so a hung
+/// `codex` (and anything it spawned) is killed on timeout.
+async fn run_probe_cmd(home: &str, args: &[&str]) -> std::io::Result<Output> {
+    let mut proc = Proc(
+        Command::new("codex")
+            .env("CODEX_HOME", home)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()?,
+    );
+    let mut out = proc.0.stdout.take().expect("stdout piped");
+    let mut err = proc.0.stderr.take().expect("stderr piped");
+    let fut = async {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let (o, e, status) = tokio::join!(
+            out.read_to_end(&mut stdout),
+            err.read_to_end(&mut stderr),
+            proc.0.wait(),
+        );
+        o?;
+        e?;
+        Ok(Output { status: status?, stdout, stderr })
+    };
+    tokio::time::timeout(Duration::from_secs(10), fut)
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out after 10s"))?
+}
+
+/// Prepare the isolated `CODEX_HOME`, write the framing file, check that the
+/// binary runs, and build a trimmed model catalog when possible.
+pub async fn probe() -> Option<CodexEnv> {
+    let home = home();
+    let framing = format!("{home}/llmpipe-framing.md");
+    let ready = std::fs::create_dir_all(&home)
         .and_then(|_| std::fs::write(&framing, crate::transcript::SYSTEM_PROMPT));
     if let Err(e) = ready {
         eprintln!("cannot write {framing}: {e}; codex/ models disabled");
         return None;
     }
-    match Command::new("codex").arg("--version").output().await {
+    match run_probe_cmd(&home, &["--version"]).await {
         Ok(o) if o.status.success() => {
             println!("{}", String::from_utf8_lossy(&o.stdout).trim());
-            Some(framing)
         }
         Ok(o) => {
             eprintln!("`codex --version` failed: {}; codex/ models disabled", String::from_utf8_lossy(&o.stderr).trim());
-            None
+            return None;
         }
         Err(e) => {
             println!("codex not runnable ({e}); codex/ models disabled");
-            None
+            return None;
         }
     }
+    let catalog = match run_probe_cmd(&home, &["debug", "models"]).await {
+        Ok(o) if o.status.success() => {
+            let raw = String::from_utf8_lossy(&o.stdout);
+            match trim_catalog(&raw) {
+                Some(trimmed) => {
+                    let path = format!("{home}/llmpipe-catalog.json");
+                    match std::fs::write(&path, trimmed) {
+                        Ok(()) => Some(path),
+                        Err(e) => {
+                            eprintln!("warning: cannot write {path}: {e}; continuing without trimmed catalog");
+                            None
+                        }
+                    }
+                }
+                None => {
+                    eprintln!("warning: cannot parse `codex debug models` output; continuing without trimmed catalog");
+                    None
+                }
+            }
+        }
+        Ok(o) => {
+            eprintln!(
+                "warning: `codex debug models` failed: {}; continuing without trimmed catalog",
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+            None
+        }
+        Err(e) => {
+            eprintln!("warning: `codex debug models` failed ({e}); continuing without trimmed catalog");
+            None
+        }
+    };
+    Some(CodexEnv { home, framing, catalog })
 }
 
 /// Always a fresh full replay: no session reuse yet.
@@ -78,14 +186,23 @@ pub fn spawn(
     model: &str,
     messages: &[Value],
     tools: &[Value],
-    framing: &str,
+    effort: Option<&str>,
+    env: &CodexEnv,
     cwd: &str,
 ) -> std::io::Result<(Child, String)> {
     let mut cmd = Command::new("codex");
-    cmd.args(["exec", "--json", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check"])
+    cmd.env("CODEX_HOME", &env.home)
+        .args(["exec", "--json", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check"])
         .args(["--sandbox", "read-only"])
+        .args(["-c", "approval_policy=\"never\""])
         .arg("-c")
-        .arg(format!("model_instructions_file={framing}"));
+        .arg(format!("model_instructions_file={}", env.framing));
+    if let Some(cat) = &env.catalog {
+        cmd.arg("-c").arg(format!("model_catalog_json={cat}"));
+    }
+    if let Some(e) = effort {
+        cmd.arg("-c").arg(format!("model_reasoning_effort={e}"));
+    }
     for kv in TRIM {
         cmd.args(["-c", kv]);
     }
@@ -206,5 +323,49 @@ mod tests {
     fn unknown_event_types_are_refused() {
         assert_eq!(p(r#"{"type":"exec.requested","command":"ls"}"#), vec![Out::Refused("event exec.requested".into())]);
         assert_eq!(p(r#"{"command":"ls"}"#), vec![Out::Refused("event <untyped>".into())]);
+    }
+
+    #[test]
+    fn trim_catalog_strips_tool_metadata_and_keeps_other_fields() {
+        let raw = r#"{
+            "models": [
+                {
+                    "slug": "gpt-6.2-sol",
+                    "tool_mode": "agent",
+                    "shell_type": "shell_command",
+                    "supports_search_tool": true,
+                    "experimental_supported_tools": ["grep", "edit"],
+                    "multi_agent_version": "v2",
+                    "apply_patch_tool_type": "freeform",
+                    "web_search_tool_type": "live"
+                },
+                {
+                    "slug": "gpt-5.6-luna"
+                }
+            ]
+        }"#;
+        let out = trim_catalog(raw).expect("valid catalog");
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        let models = parsed["models"].as_array().unwrap();
+        assert_eq!(models.len(), 2);
+        for m in models {
+            assert_eq!(m["tool_mode"], "direct");
+            assert_eq!(m["shell_type"], "disabled");
+            assert_eq!(m["supports_search_tool"], false);
+            assert_eq!(m["experimental_supported_tools"], json!([]));
+            assert!(m.get("multi_agent_version").is_none());
+            assert!(m.get("apply_patch_tool_type").is_none());
+            assert!(m.get("web_search_tool_type").is_none());
+        }
+        assert_eq!(models[0]["slug"], "gpt-6.2-sol");
+        assert_eq!(models[1]["slug"], "gpt-5.6-luna");
+    }
+
+    #[test]
+    fn trim_catalog_rejects_invalid_or_malformed_json() {
+        assert!(trim_catalog("not json").is_none());
+        assert!(trim_catalog("{}").is_none());
+        assert!(trim_catalog(r#"{"models": "not-an-array"}"#).is_none());
+        assert!(trim_catalog(r#"{"models": [null]}"#).is_none());
     }
 }

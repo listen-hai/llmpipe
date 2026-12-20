@@ -33,15 +33,16 @@ impl Backend {
         model: &str,
         messages: &[Value],
         tools: &[Value],
+        effort: Option<&str>,
         state: &State,
     ) -> std::io::Result<(Proc, String)> {
         let (child, prompt) = match self {
-            Backend::Claude => cli::spawn(model, messages, tools, &state.cwd),
+            Backend::Claude => cli::spawn(model, messages, tools, effort, &state.cwd),
             Backend::Codex => {
-                let framing = state.codex_framing.as_deref().ok_or_else(|| {
+                let env = state.codex.as_ref().ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::NotFound, "codex is not installed")
                 })?;
-                codex::spawn(model, messages, tools, framing, &state.cwd)
+                codex::spawn(model, messages, tools, effort, env, &state.cwd)
             }
         }?;
         Ok((Proc(child), prompt))

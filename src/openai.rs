@@ -32,7 +32,10 @@ const MODELS: &[(&str, &str)] = &[
 
 /// What `/v1/models` advertises for codex when it is installed. Passed through
 /// as-is, so an unlisted codex model works the same way.
-const CODEX_MODELS: &[&str] = &["codex/gpt-6-astra", "codex/gpt-5.6-luna"];
+const CODEX_MODELS: &[&str] = &["codex/gpt-6.2-sol", "codex/gpt-6-astra", "codex/gpt-5.6-luna"];
+
+const CLAUDE_REASONING_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+const CODEX_REASONING_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /// A request without a model gets `LLMPIPE_MODEL`, else `sonnet`.
 fn map_model(requested: &str) -> &str {
@@ -89,13 +92,13 @@ pub async fn models(St(state): St<Arc<State>>, headers: HeaderMap) -> Response {
     if let Some(e) = authorized(&state, &headers) {
         return e;
     }
-    let codex = if state.codex_framing.is_some() { CODEX_MODELS } else { &[] };
+    let codex = if state.codex.is_some() { CODEX_MODELS } else { &[] };
     let ids = MODELS.iter().map(|(id, _)| *id).chain(codex.iter().copied());
     Json(json!({
         "object": "list",
         "data": ids.map(|id| json!({
             "id": id, "object": "model", "owned_by": "llmpipe",
-            "supported_parameters": ["tools", "tool_choice", "stream"],
+            "supported_parameters": ["tools", "tool_choice", "stream", "reasoning_effort"],
         })).collect::<Vec<_>>()
     })).into_response()
 }
@@ -148,11 +151,15 @@ pub async fn chat(
     let declared: Vec<String> = tools.iter().filter_map(tool_name).collect();
     let (backend, model) = match route::route(body.get("model").and_then(Value::as_str).unwrap_or("")) {
         Ok((Backend::Claude, m)) => (Backend::Claude, map_model(m)),
-        Ok((Backend::Codex, _)) if state.codex_framing.is_none() => {
+        Ok((Backend::Codex, _)) if state.codex.is_none() => {
             return err(StatusCode::NOT_IMPLEMENTED, "codex is not installed", "backend_unavailable")
         }
         Ok((Backend::Codex, m)) => (Backend::Codex, m),
         Err(m) => return err(StatusCode::BAD_REQUEST, &m, "model_not_found"),
+    };
+    let effort = match parse_reasoning_effort(&body, backend) {
+        Ok(e) => e,
+        Err(m) => return err(StatusCode::BAD_REQUEST, &m, "invalid_reasoning_effort"),
     };
     let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
@@ -160,7 +167,7 @@ pub async fn chat(
         return err(StatusCode::SERVICE_UNAVAILABLE, "shutting down", "unavailable");
     };
 
-    let (mut child, prompt) = match backend.spawn(model, messages, &tools, &state) {
+    let (mut child, prompt) = match backend.spawn(model, messages, &tools, effort, &state) {
         Ok(c) => c,
         Err(e) => return err(StatusCode::BAD_GATEWAY, &format!("spawn failed: {e}"), "spawn_failed"),
     };
@@ -178,6 +185,30 @@ pub async fn chat(
         Sse::new(stream(child, reader, errs, permit, declared)).into_response()
     } else {
         collect(child, reader, errs, permit, declared).await
+    }
+}
+
+/// Parse OpenAI top-level `reasoning_effort` or OpenRouter nested `reasoning.effort`
+/// and validate it against what the target backend accepts.
+fn parse_reasoning_effort(body: &Value, backend: Backend) -> Result<Option<&str>, String> {
+    let raw = body
+        .get("reasoning_effort")
+        .filter(|v| !v.is_null())
+        .or_else(|| body.pointer("/reasoning/effort").filter(|v| !v.is_null()));
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let Some(s) = val.as_str() else {
+        return Err("reasoning_effort must be a string".into());
+    };
+    let allowed = match backend {
+        Backend::Claude => CLAUDE_REASONING_EFFORTS,
+        Backend::Codex => CODEX_REASONING_EFFORTS,
+    };
+    if allowed.contains(&s) {
+        Ok(Some(s))
+    } else {
+        Err(format!("invalid reasoning_effort `{s}`; expected one of {}", allowed.join(", ")))
     }
 }
 
@@ -560,7 +591,59 @@ mod tests {
         assert_eq!(err_type("rate_limit_exceeded"), "rate_limit_error");
         assert_eq!(err_type("invalid_api_key"), "authentication_error");
         assert_eq!(err_type("missing_messages"), "invalid_request_error");
+        assert_eq!(err_type("invalid_reasoning_effort"), "invalid_request_error");
         assert_eq!(err_type("agent_action_refused"), "server_error");
+    }
+
+    #[test]
+    fn reasoning_effort_parses_top_level_and_nested() {
+        for e in ["low", "medium", "high", "xhigh", "max"] {
+            assert_eq!(parse_reasoning_effort(&json!({"reasoning_effort": e}), Backend::Claude).unwrap(), Some(e));
+            assert_eq!(parse_reasoning_effort(&json!({"reasoning": {"effort": e}}), Backend::Claude).unwrap(), Some(e));
+        }
+        for e in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
+            assert_eq!(parse_reasoning_effort(&json!({"reasoning_effort": e}), Backend::Codex).unwrap(), Some(e));
+            assert_eq!(parse_reasoning_effort(&json!({"reasoning": {"effort": e}}), Backend::Codex).unwrap(), Some(e));
+        }
+        for e in ["none", "minimal"] {
+            assert!(parse_reasoning_effort(&json!({"reasoning_effort": e}), Backend::Claude).is_err(), "{e}");
+            assert!(parse_reasoning_effort(&json!({"reasoning": {"effort": e}}), Backend::Claude).is_err(), "{e}");
+        }
+        assert_eq!(
+            parse_reasoning_effort(&json!({"reasoning_effort": "low", "reasoning": {"effort": "high"}}), Backend::Claude).unwrap(),
+            Some("low")
+        );
+        assert_eq!(
+            parse_reasoning_effort(&json!({"reasoning_effort": null, "reasoning": {"effort": "medium"}}), Backend::Codex).unwrap(),
+            Some("medium")
+        );
+    }
+
+    #[test]
+    fn reasoning_effort_absent_or_null_is_none() {
+        for backend in [Backend::Claude, Backend::Codex] {
+            assert_eq!(parse_reasoning_effort(&json!({}), backend).unwrap(), None);
+            assert_eq!(parse_reasoning_effort(&json!({"reasoning_effort": null}), backend).unwrap(), None);
+            assert_eq!(parse_reasoning_effort(&json!({"reasoning": {"effort": null}}), backend).unwrap(), None);
+            assert_eq!(parse_reasoning_effort(&json!({"reasoning": {}}), backend).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn reasoning_effort_rejects_invalid_and_non_string() {
+        for backend in [Backend::Claude, Backend::Codex] {
+            for bad in [
+                json!({"reasoning_effort": "HIGH"}),
+                json!({"reasoning_effort": "ultra"}),
+                json!({"reasoning_effort": ""}),
+                json!({"reasoning_effort": 3}),
+                json!({"reasoning_effort": true}),
+                json!({"reasoning": {"effort": "bogus"}}),
+                json!({"reasoning": {"effort": 42}}),
+            ] {
+                assert!(parse_reasoning_effort(&bad, backend).is_err(), "{backend:?} {bad}");
+            }
+        }
     }
 }
 

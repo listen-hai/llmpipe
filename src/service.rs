@@ -60,6 +60,7 @@ fn env_block(port: u16) -> String {
         "LLMPIPE_CWD",
         "LLMPIPE_MODEL",
         "LLMPIPE_TIMEOUT_SECS",
+        "LLMPIPE_KEEP_SESSIONS_SECS",
         "LLMPIPE_CODEX_HOME",
         "LLMPIPE_AGY_PROJECT",
         AUTH_TOKEN,
@@ -295,21 +296,50 @@ fn normalize_path(path: &std::path::Path) -> std::path::PathBuf {
             _ => out.push(comp.as_os_str()),
         }
     }
+    // Canonicalize the longest existing ancestor so symlinked prefixes (e.g. /var -> /private/var)
+    // match even when the leaf directory has not been created yet.
+    let mut tail = Vec::new();
+    let mut cur = out.as_path();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else { break };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else { break };
+        cur = parent;
+    }
+    if let Ok(mut base) = std::fs::canonicalize(cur) {
+        for name in tail.into_iter().rev() {
+            base.push(name);
+        }
+        return base;
+    }
     out
 }
 
-/// Guard against deleting the user's personal `~/.codex` if `LLMPIPE_CODEX_HOME`
-/// was pointed at it.
-fn is_personal_codex_home(codex_home: &str, user_home: &str) -> bool {
-    let expanded = if let Some(rest) = codex_home.strip_prefix("~/") {
+fn expand_home(path: &str, user_home: &str) -> std::path::PathBuf {
+    if let Some(rest) = path.strip_prefix("~/") {
         std::path::Path::new(user_home).join(rest)
-    } else if codex_home == "~" {
+    } else if path == "~" {
         std::path::PathBuf::from(user_home)
     } else {
-        std::path::PathBuf::from(codex_home)
-    };
+        std::path::PathBuf::from(path)
+    }
+}
+
+/// Guard against touching the user's personal `~/.codex` if `LLMPIPE_CODEX_HOME`
+/// was pointed at it.
+fn is_personal_codex_home(codex_home: &str, user_home: &str) -> bool {
+    let expanded = expand_home(codex_home, user_home);
     let personal = std::path::Path::new(user_home).join(".codex");
     normalize_path(&expanded) == normalize_path(&personal)
+}
+
+/// True only when `path` resolves strictly inside `{user_home}/.llmpipe/`.
+/// Prevents `uninstall` and `reset` from recursively deleting arbitrary custom
+/// directories such as `$HOME`, `/tmp`, or `~/.codex`.
+fn is_managed_llmpipe_dir(path: &str, user_home: &str) -> bool {
+    let resolved = normalize_path(&expand_home(path, user_home));
+    let root = normalize_path(&std::path::Path::new(user_home).join(".llmpipe"));
+    resolved.starts_with(&root) && resolved != root
 }
 
 pub fn uninstall() -> Result<(), String> {
@@ -330,10 +360,20 @@ pub fn uninstall() -> Result<(), String> {
         println!("removed {dir}");
     }
     let codex_home = crate::codex::home();
-    if is_personal_codex_home(&codex_home, &h) {
+    if is_managed_llmpipe_dir(&codex_home, &h) {
+        if std::fs::remove_dir_all(&codex_home).is_ok() {
+            println!("removed {codex_home}");
+        }
+    } else if is_personal_codex_home(&codex_home, &h) {
         println!("skipped {codex_home} (personal codex home)");
-    } else if std::fs::remove_dir_all(&codex_home).is_ok() {
-        println!("removed {codex_home}");
+    } else {
+        for name in ["llmpipe-framing.md", "llmpipe-catalog.json"] {
+            let p = std::path::Path::new(&codex_home).join(name);
+            if std::fs::remove_file(&p).is_ok() {
+                println!("removed {}", p.display());
+            }
+        }
+        println!("left custom codex home {codex_home} intact (outside ~/.llmpipe/)");
     }
     let framing = format!("{h}/.llmpipe/codex-framing.md");
     if std::fs::remove_file(&framing).is_ok() {
@@ -429,13 +469,13 @@ pub fn reset() -> Result<(), String> {
         println!("cleared {}", claude_projects.display());
     }
     let codex_home = crate::codex::home();
-    if is_personal_codex_home(&codex_home, &h) {
-        println!("skipped {codex_home}/sessions (personal codex home)");
-    } else {
+    if is_managed_llmpipe_dir(&codex_home, &h) {
         let codex_sessions = std::path::Path::new(&codex_home).join("sessions");
         if clear_dir(&codex_sessions)? {
             println!("cleared {}", codex_sessions.display());
         }
+    } else {
+        println!("skipped {codex_home}/sessions (outside ~/.llmpipe/)");
     }
     let cwd = std::path::PathBuf::from(format!("{h}/.llmpipe/cwd"));
     if clear_dir(&cwd)? {
@@ -558,5 +598,21 @@ mod units {
         assert!(is_personal_codex_home("~/.codex/", user_home));
         assert!(!is_personal_codex_home("/Users/example/.llmpipe/codex", user_home));
         assert!(!is_personal_codex_home("/Users/example/.codex-llmpipe", user_home));
+    }
+
+    #[test]
+    fn managed_llmpipe_dir_only_allows_strict_children() {
+        let user_home = "/Users/example";
+        assert!(is_managed_llmpipe_dir("/Users/example/.llmpipe/codex", user_home));
+        assert!(is_managed_llmpipe_dir("~/.llmpipe/codex", user_home));
+        assert!(is_managed_llmpipe_dir("/Users/example/.llmpipe/custom/codex", user_home));
+        assert!(!is_managed_llmpipe_dir("/Users/example/.llmpipe", user_home));
+        assert!(!is_managed_llmpipe_dir("/Users/example/.llmpipe/../.codex", user_home));
+        assert!(!is_managed_llmpipe_dir("/Users/example", user_home));
+        assert!(!is_managed_llmpipe_dir("~", user_home));
+        assert!(!is_managed_llmpipe_dir("/tmp", user_home));
+        assert!(!is_managed_llmpipe_dir("/Users/example/.codex", user_home));
+        assert!(!is_managed_llmpipe_dir("~/.codex", user_home));
+        assert!(!is_managed_llmpipe_dir("/Users/example/.llmpipe-other/codex", user_home));
     }
 }

@@ -70,18 +70,27 @@ async fn run_probe_cmd(args: &[&str]) -> std::io::Result<Output> {
     );
     let mut out = proc.child.stdout.take().expect("stdout piped");
     let mut err = proc.child.stderr.take().expect("stderr piped");
-    let fut = async {
+    let res = tokio::time::timeout(Duration::from_secs(10), async {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let out_fut = out.read_to_end(&mut stdout);
         let err_fut = err.read_to_end(&mut stderr);
         tokio::try_join!(out_fut, err_fut)?;
         let status = proc.child.wait().await?;
-        Ok(Output { status, stdout, stderr })
-    };
-    tokio::time::timeout(Duration::from_secs(10), fut)
-        .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out after 10s"))?
+        Ok::<Output, std::io::Error>(Output { status, stdout, stderr })
+    })
+    .await;
+    match res {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(e)) => {
+            proc.kill();
+            Err(e)
+        }
+        Err(_) => {
+            proc.kill();
+            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out after 10s"))
+        }
+    }
 }
 
 /// Write the no-tool agent definition and verify `agy --version` succeeds.

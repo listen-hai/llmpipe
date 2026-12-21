@@ -190,22 +190,84 @@ async fn serve() {
         .route("/v1/models", get(openai::models))
         .route("/status", get(openai::status))
         .route("/healthz", get(|| async { "ok" }))
+        .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
         .layer(axum::middleware::from_fn(openai::local_only))
         .with_state(state);
 
     let addr = format!("127.0.0.1:{port}");
     println!("llmpipe on http://{addr} (max {max} concurrent)");
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
-    axum::serve(listener, app).await.unwrap();
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .unwrap();
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
 
 /// The CLI is an unversioned contract: `--restricted` already behaves
 /// differently from its own docs. Record what we ran against.
 async fn check_cli_version() {
-    match cli::command().arg("--version").output().await {
-        Ok(o) => println!("claude {}", String::from_utf8_lossy(&o.stdout).trim()),
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+
+    let mut cmd = cli::command();
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true);
+    let child = match cmd.spawn() {
+        Ok(c) => c,
         Err(e) => {
             eprintln!("`claude` not runnable: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut proc = backend::Proc::new(child, None);
+    let mut out = proc.child.stdout.take().expect("stdout piped");
+    let mut err = proc.child.stderr.take().expect("stderr piped");
+    let res = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        tokio::try_join!(out.read_to_end(&mut stdout), err.read_to_end(&mut stderr))?;
+        let status = proc.child.wait().await?;
+        Ok::<_, std::io::Error>((status, stdout, stderr))
+    })
+    .await;
+    match res {
+        Ok(Ok((status, stdout, _stderr))) if status.success() => {
+            println!("claude {}", String::from_utf8_lossy(&stdout).trim());
+        }
+        Ok(Ok((_, _, stderr))) => {
+            eprintln!("`claude --version` failed: {}", String::from_utf8_lossy(&stderr).trim());
+            std::process::exit(1);
+        }
+        Ok(Err(e)) => {
+            proc.kill();
+            eprintln!("`claude` not runnable: {e}");
+            std::process::exit(1);
+        }
+        Err(_) => {
+            proc.kill();
+            eprintln!("`claude --version` timed out after 10s");
             std::process::exit(1);
         }
     }

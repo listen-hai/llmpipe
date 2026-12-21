@@ -39,8 +39,8 @@ impl Backend {
     ) -> std::io::Result<(Proc, String)> {
         match self {
             Backend::Claude => {
-                let (child, prompt) = cli::spawn(model, raw_messages, prepared, tools, effort, &state.cwd)?;
-                Ok((Proc::new(child, None), prompt))
+                let (child, prompt, sid_guard) = cli::spawn(model, raw_messages, prepared, tools, effort, &state.cwd)?;
+                Ok((Proc::new(child, None).with_claude_sid(sid_guard), prompt))
             }
             Backend::Codex => {
                 let env = state.codex.as_ref().ok_or_else(|| {
@@ -75,12 +75,20 @@ impl Backend {
 pub struct Proc {
     pub child: Child,
     lease: Option<crate::session::Lease>,
+    _claude_sid: Option<crate::session::ClaudeSidGuard>,
     _temp_dir: Option<crate::multimodal::TempDir>,
 }
 
 impl Proc {
     pub fn new(child: Child, lease: Option<crate::session::Lease>) -> Self {
-        Self { child, lease, _temp_dir: None }
+        Self { child, lease, _claude_sid: None, _temp_dir: None }
+    }
+
+    /// Hold an in-flight Claude session ID reservation until the child's process
+    /// group has been torn down in `Drop`.
+    pub fn with_claude_sid(mut self, guard: crate::session::ClaudeSidGuard) -> Self {
+        self._claude_sid = Some(guard);
+        self
     }
 
     /// Attach a per-request temp directory that is deleted on drop (after
@@ -115,9 +123,9 @@ impl Proc {
     }
 
     /// Commit the session lease after a clean terminal completion.
-    pub fn commit_session(&mut self) {
+    pub fn commit_session(&mut self, assistant_msg: Option<&Value>) {
         if let Some(lease) = self.lease.as_mut() {
-            lease.commit();
+            lease.commit(assistant_msg);
         }
     }
 

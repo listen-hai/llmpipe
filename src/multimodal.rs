@@ -278,6 +278,9 @@ async fn extract_pdf_text(bytes: &[u8]) -> Result<String, (String, &'static str)
         Ok::<(std::process::ExitStatus, Vec<u8>), PdfErr>((status, out_buf))
     };
     let result = tokio::time::timeout(Duration::from_secs(10), fut).await;
+    if !matches!(result, Ok(Ok(_))) {
+        proc.kill();
+    }
     drop(proc);
     let (status, out_buf) = match result {
         Ok(Ok(v)) => v,

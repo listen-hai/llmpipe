@@ -35,9 +35,11 @@ pub fn spawn(
     tools: &[Value],
     effort: Option<&str>,
     cwd: &str,
-) -> std::io::Result<(Child, String)> {
+) -> std::io::Result<(Child, String, crate::session::ClaudeSidGuard)> {
     use crate::session::Plan;
-    let plan = crate::session::plan_free_rendered(raw_messages, &prepared.messages, tools, model, cwd);
+    let model_key = format!("{model}#{}", effort.unwrap_or(""));
+    let (plan, sid_guard) =
+        crate::session::plan_free_rendered(raw_messages, &prepared.messages, tools, &model_key, cwd);
     let start_idx = plan.start_idx();
     let mut cmd = command();
     let prompt_text = match &plan {
@@ -85,7 +87,7 @@ pub fn spawn(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    Ok((cmd.spawn()?, stdin_payload))
+    Ok((cmd.spawn()?, stdin_payload, sid_guard))
 }
 
 fn build_stream_json_input(
@@ -139,6 +141,15 @@ pub fn parse(v: &Value) -> Vec<Out> {
     }
     match v.get("type").and_then(Value::as_str) {
         Some("stream_event") => {
+            if v.pointer("/event/type").and_then(Value::as_str) == Some("content_block_start")
+                && matches!(
+                    v.pointer("/event/content_block/type").and_then(Value::as_str),
+                    Some("tool_use" | "server_tool_use")
+                )
+            {
+                out.push(Out::Refused("claude attempted native tool_use".into()));
+                return out;
+            }
             let d = v.pointer("/event/delta");
             // Anything but text_delta is a thinking block or framing.
             if d.and_then(|d| d.get("type")).and_then(Value::as_str) == Some("text_delta") {
@@ -228,6 +239,22 @@ mod tests {
             p(r#"{"type":"result","subtype":"success","is_error":true,"result":"You've hit your limit · resets 5pm"}"#),
             vec![Out::Failed("You've hit your limit · resets 5pm".into())]
         );
+    }
+
+    #[test]
+    fn native_tool_use_is_refused() {
+        for kind in ["tool_use", "server_tool_use"] {
+            let line = format!(
+                r#"{{"type":"stream_event","event":{{"type":"content_block_start","index":0,"content_block":{{"type":"{kind}","id":"t1","name":"Bash"}}}}}}"#
+            );
+            assert_eq!(p(&line), vec![Out::Refused("claude attempted native tool_use".into())], "{kind}");
+        }
+        for ok in ["text", "thinking"] {
+            let line = format!(
+                r#"{{"type":"stream_event","event":{{"type":"content_block_start","index":0,"content_block":{{"type":"{ok}"}}}}}}"#
+            );
+            assert_eq!(p(&line), vec![], "{ok}");
+        }
     }
 
     #[test]

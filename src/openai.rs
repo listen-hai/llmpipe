@@ -248,11 +248,16 @@ pub async fn chat(
         return err(StatusCode::BAD_REQUEST, "messages required", "missing_messages");
     };
     let tools = body.get("tools").and_then(Value::as_array).cloned().unwrap_or_default();
+    let tools = match apply_tool_choice(&body, tools) {
+        Ok(t) => t,
+        Err(m) => return err(StatusCode::BAD_REQUEST, &m, "invalid_tool_choice"),
+    };
     // OpenAI nests the name under `function`, but clients also send it flat, and
     // a name we fail to recognize here silently turns that tool's calls into
     // plain text — the tool loop then just stops, with no error anywhere.
     let declared: Vec<String> = tools.iter().filter_map(tool_name).collect();
-    let (backend, model) = match route::route(body.get("model").and_then(Value::as_str).unwrap_or("")) {
+    let requested_model = resolve_model(body.get("model").and_then(Value::as_str), default_model());
+    let (backend, model) = match route::route(requested_model) {
         Ok((Backend::Claude, m)) => (Backend::Claude, map_model(m)),
         Ok((Backend::Codex, _)) if state.codex.is_none() => {
             return err(StatusCode::NOT_IMPLEMENTED, "codex is not installed", "backend_unavailable")
@@ -281,20 +286,70 @@ pub async fn chat(
         Ok(c) => c,
         Err(e) => return err(StatusCode::BAD_GATEWAY, &format!("spawn failed: {e}"), "spawn_failed"),
     };
-    if let Err(e) = backend::feed(&mut child.child, &prompt).await {
-        return err(StatusCode::BAD_GATEWAY, &format!("write failed: {e}"), "write_failed");
+    let started = std::time::Instant::now();
+    match tokio::time::timeout(state.timeout, backend::feed(&mut child.child, &prompt)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return err(StatusCode::BAD_GATEWAY, &format!("write failed: {e}"), "write_failed"),
+        Err(_) => {
+            let m = format!("timed out after {}s", state.timeout.as_secs());
+            return err(StatusCode::GATEWAY_TIMEOUT, &m, "timeout");
+        }
     }
 
     // Take the pipes here, eagerly: the SSE generator body does not run until
     // the first poll, and anything left owned by it can be dropped first.
     let out = child.child.stdout.take().expect("piped");
     let reader = Reader { lines: BufReader::new(out).lines(), backend, queue: Default::default(),
-        started: std::time::Instant::now(), deadline: state.timeout };
+        started, deadline: state.timeout };
     let errs = drain(child.child.stderr.take(), streaming);
+    let response_model = requested_model.to_string();
     if streaming {
-        Sse::new(stream(child, reader, errs, permit, declared, state)).into_response()
+        Sse::new(stream(child, reader, errs, permit, declared, response_model, state)).into_response()
     } else {
-        collect(child, reader, errs, permit, declared, state).await
+        collect(child, reader, errs, permit, declared, response_model, state).await
+    }
+}
+
+fn resolve_model<'a>(requested: Option<&'a str>, default: &'a str) -> &'a str {
+    requested.filter(|s| !s.is_empty()).unwrap_or(default)
+}
+
+/// Enforce OpenAI `tool_choice`:
+/// - absent / null / `"auto"`: pass `tools` through unchanged
+/// - `"none"`: strip all tools so the model cannot emit `tool_calls`
+/// - `"required"`: keep `tools` unchanged
+/// - `{"type": "function", "function": {"name": "..."}}`: filter to that tool
+fn apply_tool_choice(body: &Value, tools: Vec<Value>) -> Result<Vec<Value>, String> {
+    let Some(tc) = body.get("tool_choice").filter(|v| !v.is_null()) else {
+        return Ok(tools);
+    };
+    match tc {
+        Value::String(s) => match s.as_str() {
+            "auto" | "required" => Ok(tools),
+            "none" => Ok(Vec::new()),
+            other => Err(format!("invalid tool_choice `{other}`; expected none, auto, required, or a function object")),
+        },
+        Value::Object(obj) => {
+            if obj.get("type").and_then(Value::as_str) != Some("function") {
+                return Err("invalid tool_choice object: expected type `function`".into());
+            }
+            let Some(name) = tc
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err("invalid tool_choice object: missing function.name".into());
+            };
+            let filtered: Vec<Value> = tools
+                .into_iter()
+                .filter(|t| tool_name(t).as_deref() == Some(name))
+                .collect();
+            if filtered.is_empty() {
+                return Err(format!("tool_choice `{name}` is not in tools"));
+            }
+            Ok(filtered)
+        }
+        _ => Err("tool_choice must be a string or function object".into()),
     }
 }
 
@@ -352,14 +407,29 @@ fn to_tool_call(idx: usize, body: &str, declared: &[String]) -> Option<Value> {
 
 /// Some clients key their streaming state on `id` and reject a chunk without
 /// one, so every chunk in a response carries the same generated id.
-fn chunk(id: &str, delta: Value, finish: Option<&str>) -> String {
+fn chunk(id: &str, model: &str, delta: Value, finish: Option<&str>) -> String {
     json!({
         "id": id,
         "object": "chat.completion.chunk",
         "created": now(),
+        "model": model,
         "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
     })
     .to_string()
+}
+
+fn build_assistant_message(content: &str, tool_calls: &[Value]) -> Option<Value> {
+    if content.is_empty() && tool_calls.is_empty() {
+        return None;
+    }
+    let mut msg = json!({
+        "role": "assistant",
+        "content": if content.is_empty() { Value::Null } else { json!(content) },
+    });
+    if !tool_calls.is_empty() {
+        msg["tool_calls"] = json!(tool_calls);
+    }
+    Some(msg)
 }
 
 fn now() -> u64 {
@@ -401,36 +471,71 @@ impl Reader {
                 return Step::TimedOut;
             };
             let Ok(Some(line)) = read else { return Step::Eof };
-            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let v = match serde_json::from_str::<Value>(&line) {
+                Ok(v) => v,
+                Err(_) if matches!(self.backend, Backend::Codex | Backend::Agy) => {
+                    return Step::Out(Out::Refused("malformed JSON from CLI".into()));
+                }
+                Err(_) => continue,
+            };
             child.observe(self.backend, &v);
             self.queue.extend(self.backend.parse(&v));
         }
     }
 }
 
+/// Cap buffered stderr per request so a chatty CLI cannot exhaust memory while
+/// still keeping the tail lines needed for `last_words`.
+const MAX_STDERR_BYTES: usize = 64 * 1024;
+
 /// Kept, not just echoed: if the CLI dies without answering, its last stderr
 /// line is the only explanation the client can be given. Draining also keeps
 /// the child from blocking on a full pipe.
 fn drain(stderr: Option<ChildStderr>, echo: bool) -> tokio::task::JoinHandle<String> {
     tokio::spawn(async move {
-        let mut buf = String::new();
+        let mut ring: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        let mut total = 0usize;
         if let Some(e) = stderr {
             let mut l = BufReader::new(e).lines();
-            while let Ok(Some(x)) = l.next_line().await {
+            while let Ok(Some(mut x)) = l.next_line().await {
                 if echo {
                     eprintln!("[cli-stderr] {x}");
                 }
-                buf.push_str(&x);
-                buf.push('\n');
+                if x.len() > MAX_STDERR_BYTES {
+                    let mut end = MAX_STDERR_BYTES;
+                    while !x.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    x.truncate(end);
+                }
+                let entry_len = x.len() + 1;
+                while total + entry_len > MAX_STDERR_BYTES {
+                    if let Some(old) = ring.pop_front() {
+                        total = total.saturating_sub(old.len() + 1);
+                    } else {
+                        break;
+                    }
+                }
+                total += entry_len;
+                ring.push_back(x);
             }
         }
-        buf
+        ring.into_iter().collect::<Vec<_>>().join("\n")
     })
 }
 
 /// The last non-empty stderr line of a CLI that ended without a terminal event.
+/// Bounded with a short timeout so a grandchild holding stderr open cannot
+/// wedge a concurrency slot.
 async fn last_words(errs: tokio::task::JoinHandle<String>) -> String {
-    let e = errs.await.unwrap_or_default();
+    let e = tokio::time::timeout(std::time::Duration::from_secs(2), errs)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
     e.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("cli produced no result").to_string()
 }
 
@@ -444,6 +549,7 @@ fn stream(
     errs: tokio::task::JoinHandle<String>,
     permit: tokio::sync::OwnedSemaphorePermit,
     declared: Vec<String>,
+    model: String,
     state: Arc<State>,
 ) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
     async_stream::stream! {
@@ -451,13 +557,16 @@ fn stream(
         let _permit = permit;
         let mut sent = sentinel::Sentinel::default();
         let mut calls = 0usize;
+        let mut delivered_content = String::new();
+        let mut delivered_tool_calls: Vec<Value> = Vec::new();
         let mut ended = false;
+        let mut failed = false;
         let mut refused = None;
         let mut timed_out = false;
         let id = response_id();
         // OpenAI's first chunk announces the role; clients that build the
         // message incrementally expect it before any content.
-        yield Ok(Event::default().data(chunk(&id, json!({"role": "assistant", "content": ""}), None)));
+        yield Ok(Event::default().data(chunk(&id, &model, json!({"role": "assistant", "content": ""}), None)));
 
         loop {
             let o = match rd.next(&mut child).await {
@@ -469,14 +578,23 @@ fn stream(
                 Out::Text(text) => {
                     for ev in sent.push(&text) {
                         match ev {
-                            sentinel::Event::Text(t) => yield Ok(Event::default().data(chunk(&id, json!({"content": t}), None))),
+                            sentinel::Event::Text(t) => {
+                                delivered_content.push_str(&t);
+                                yield Ok(Event::default().data(chunk(&id, &model, json!({"content": t}), None)));
+                            }
                             sentinel::Event::Call(body) => {
                                 // A malformed body is returned as text, never as a
                                 // fabricated call.
                                 match to_tool_call(calls, &body, &declared) {
-                                    Some(tc) => { calls += 1;
-                                        yield Ok(Event::default().data(chunk(&id, json!({"tool_calls": [tc]}), None))); }
-                                    None => yield Ok(Event::default().data(chunk(&id, json!({"content": body}), None))),
+                                    Some(tc) => {
+                                        calls += 1;
+                                        delivered_tool_calls.push(tc.clone());
+                                        yield Ok(Event::default().data(chunk(&id, &model, json!({"tool_calls": [tc]}), None)));
+                                    }
+                                    None => {
+                                        delivered_content.push_str(&body);
+                                        yield Ok(Event::default().data(chunk(&id, &model, json!({"content": body}), None)));
+                                    }
                                 }
                             }
                         }
@@ -492,18 +610,20 @@ fn stream(
                 Out::Usage(u) => yield Ok(Event::default().data(json!({
                     "id": id,
                     "object": "chat.completion.chunk",
+                    "created": now(),
+                    "model": model,
                     "choices": [],
                     "usage": u,
                 }).to_string())),
                 // A terminal event ends the read: a command the CLI backgrounded
                 // can hold stdout open long after the turn is over.
                 Out::Done => {
-                    child.commit_session();
                     ended = true;
                     break;
                 }
                 Out::Failed(m) => {
                     ended = true;
+                    failed = true;
                     yield Ok(Event::default().data(json!({"error": {"message": m, "code": classify(&m)}}).to_string()));
                     break;
                 }
@@ -514,22 +634,28 @@ fn stream(
                 }
             }
         }
-        if let Some(sentinel::Event::Text(t)) = sent.finish() {
-            yield Ok(Event::default().data(chunk(&id, json!({"content": t}), None)));
-        }
-        // A stream that ended without a terminal event is a dead CLI, not an
-        // empty answer; say so rather than closing with a clean finish_reason.
+        // Only clean completions flush remaining text, commit the session, and
+        // emit a finish_reason chunk; error paths emit their error and [DONE].
         if let Some(kind) = refused {
             yield Ok(Event::default().data(json!({"error": {"message": refusal(&kind), "code": "agent_action_refused"}}).to_string()));
         } else if timed_out {
             let m = format!("timed out after {}s", rd.deadline.as_secs());
             yield Ok(Event::default().data(json!({"error": {"message": m, "code": "timeout"}}).to_string()));
+        } else if failed {
+            // Error event already emitted above.
         } else if !ended {
             let m = last_words(errs).await;
             yield Ok(Event::default().data(json!({"error": {"message": m, "code": classify(&m)}}).to_string()));
+        } else {
+            if let Some(sentinel::Event::Text(t)) = sent.finish() {
+                delivered_content.push_str(&t);
+                yield Ok(Event::default().data(chunk(&id, &model, json!({"content": t}), None)));
+            }
+            let assistant_msg = build_assistant_message(&delivered_content, &delivered_tool_calls);
+            child.commit_session(assistant_msg.as_ref());
+            let finish = if calls > 0 { "tool_calls" } else { "stop" };
+            yield Ok(Event::default().data(chunk(&id, &model, json!({}), Some(finish))));
         }
-        let finish = if calls > 0 { "tool_calls" } else { "stop" };
-        yield Ok(Event::default().data(chunk(&id, json!({}), Some(finish))));
         yield Ok(Event::default().data("[DONE]"));
     }
 }
@@ -540,6 +666,7 @@ async fn collect(
     errs: tokio::task::JoinHandle<String>,
     permit: tokio::sync::OwnedSemaphorePermit,
     declared: Vec<String>,
+    model: String,
     state: Arc<State>,
 ) -> Response {
     let _permit = permit;
@@ -559,7 +686,6 @@ async fn collect(
             // Terminal: stop here rather than wait for EOF, which a backgrounded
             // command holding stdout would postpone until the deadline.
             Step::Out(Out::Done) => {
-                child.commit_session();
                 ended = true;
                 break;
             }
@@ -606,6 +732,9 @@ async fn collect(
         }
     }
 
+    let assistant_msg = build_assistant_message(&content, &tool_calls);
+    child.commit_session(assistant_msg.as_ref());
+
     let mut msg = json!({"role": "assistant", "content": if content.is_empty() { Value::Null } else { json!(content) }});
     let finish = if tool_calls.is_empty() { "stop" } else {
         msg["tool_calls"] = json!(tool_calls);
@@ -616,6 +745,7 @@ async fn collect(
         "id": response_id(),
         "object": "chat.completion",
         "created": now(),
+        "model": model,
         "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
         "usage": usage,
     })).into_response(), quota)
@@ -720,6 +850,7 @@ mod tests {
         assert_eq!(err_type("invalid_api_key"), "authentication_error");
         assert_eq!(err_type("missing_messages"), "invalid_request_error");
         assert_eq!(err_type("invalid_reasoning_effort"), "invalid_request_error");
+        assert_eq!(err_type("invalid_tool_choice"), "invalid_request_error");
         assert_eq!(err_type("unsupported_modality"), "invalid_request_error");
         assert_eq!(err_type("invalid_attachment"), "invalid_request_error");
         assert_eq!(err_type("agent_action_refused"), "server_error");
@@ -780,6 +911,53 @@ mod tests {
                 assert!(parse_reasoning_effort(&bad, backend).is_err(), "{backend:?} {bad}");
             }
         }
+    }
+
+    #[test]
+    fn tool_choice_filters_clears_and_validates() {
+        let tools = vec![
+            json!({"type": "function", "function": {"name": "a"}}),
+            json!({"type": "function", "function": {"name": "b"}}),
+        ];
+        assert_eq!(apply_tool_choice(&json!({}), tools.clone()).unwrap().len(), 2);
+        assert_eq!(apply_tool_choice(&json!({"tool_choice": null}), tools.clone()).unwrap().len(), 2);
+        assert_eq!(apply_tool_choice(&json!({"tool_choice": "auto"}), tools.clone()).unwrap().len(), 2);
+        assert_eq!(apply_tool_choice(&json!({"tool_choice": "required"}), tools.clone()).unwrap().len(), 2);
+        assert!(apply_tool_choice(&json!({"tool_choice": "none"}), tools.clone()).unwrap().is_empty());
+
+        let only_b = apply_tool_choice(
+            &json!({"tool_choice": {"type": "function", "function": {"name": "b"}}}),
+            tools.clone(),
+        )
+        .unwrap();
+        assert_eq!(only_b.len(), 1);
+        assert_eq!(tool_name(&only_b[0]).as_deref(), Some("b"));
+
+        assert!(apply_tool_choice(
+            &json!({"tool_choice": {"type": "function", "function": {"name": "missing"}}}),
+            tools.clone(),
+        )
+        .is_err());
+        assert!(apply_tool_choice(&json!({"tool_choice": "bogus"}), tools.clone()).is_err());
+        assert!(apply_tool_choice(&json!({"tool_choice": 123}), tools).is_err());
+    }
+
+    #[test]
+    fn default_model_routes_before_prefix_check() {
+        let resolved = resolve_model(None, "codex/gpt-6.2-sol");
+        assert_eq!(route::route(resolved), Ok((Backend::Codex, "gpt-6.2-sol")));
+        let empty = resolve_model(Some(""), "agy/gemini-4-carbon-low");
+        assert_eq!(route::route(empty), Ok((Backend::Agy, "gemini-4-carbon-low")));
+        let explicit = resolve_model(Some("claude-sonnet-5"), "codex/gpt-6.2-sol");
+        assert_eq!(route::route(explicit), Ok((Backend::Claude, "claude-sonnet-5")));
+    }
+
+    #[test]
+    fn chunk_includes_model_field() {
+        let s = chunk("chatcmpl-1", "codex/gpt-6.2-sol", json!({"content": "hi"}), None);
+        let v: Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v["model"], "codex/gpt-6.2-sol");
+        assert_eq!(v["object"], "chat.completion.chunk");
     }
 }
 

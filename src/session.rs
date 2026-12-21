@@ -17,7 +17,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// How far back to look for a resumable prefix. A client that edits history
 /// deeper than this replays in full, which is slower but always correct.
@@ -137,31 +137,43 @@ fn ts_len(c: &[char]) -> Option<usize> {
     Some(i)
 }
 
-/// A conversation state is identified by everything that shaped it: the
-/// messages so far, the tools on offer, and the model (each model caches
-/// separately). Rendered as a UUID because that is what `--session-id` takes.
-fn fingerprint(messages: &[Value], tools: &[Value], model: &str) -> String {
+fn update_message(h: &mut Sha256, m: &Value) {
+    h.update([0]);
+    let raw = serde_json::to_string(m).unwrap_or_default();
+    // Masking is for a client that stamps the current time or a request id
+    // into its framing, where the churn is noise. Applied to user content or
+    // tool results it erases real differences: two questions about different
+    // dates, or two records with different ids, would collapse onto one
+    // session and the second would resume the first one's conversation.
+    let is_framing = matches!(
+        m.get("role").and_then(Value::as_str),
+        Some("system") | Some("developer")
+    );
+    h.update(if is_framing { normalize(&raw) } else { raw }.as_bytes());
+}
+
+fn fingerprint_state(messages: &[Value], tools: &[Value], model: &str) -> Sha256 {
     let mut h = Sha256::new();
     h.update(model.as_bytes());
     h.update([0]);
     h.update(normalize(&serde_json::to_string(tools).unwrap_or_default()).as_bytes());
     for m in messages {
-        h.update([0]);
-        let raw = serde_json::to_string(m).unwrap_or_default();
-        // Masking is for a client that stamps the current time or a request id
-        // into its framing, where the churn is noise. Applied to user content or
-        // tool results it erases real differences: two questions about different
-        // dates, or two records with different ids, would collapse onto one
-        // session and the second would resume the first one's conversation.
-        let is_framing = matches!(
-            m.get("role").and_then(Value::as_str),
-            Some("system") | Some("developer")
-        );
-        h.update(if is_framing { normalize(&raw) } else { raw }.as_bytes());
+        update_message(&mut h, m);
     }
+    h
+}
+
+fn finalize_fp(h: Sha256) -> String {
     let d = h.finalize();
     let x = |a: usize, b: usize| -> String { d[a..b].iter().map(|v| format!("{v:02x}")).collect() };
     format!("{}-{}-{}-{}-{}", x(0, 4), x(4, 6), x(6, 8), x(8, 10), x(10, 16))
+}
+
+/// A conversation state is identified by everything that shaped it: the
+/// messages so far, the tools on offer, and the model (each model caches
+/// separately). Rendered as a UUID because that is what `--session-id` takes.
+fn fingerprint(messages: &[Value], tools: &[Value], model: &str) -> String {
+    finalize_fp(fingerprint_state(messages, tools, model))
 }
 
 /// The CLI's config dir for every process llmpipe spawns, passed as
@@ -294,14 +306,32 @@ pub fn plan_rendered(
     Plan::Fresh { sid, prompt: crate::transcript::build(rendered_messages, tools) }
 }
 
+fn reserved_claude_sids() -> &'static Mutex<HashSet<String>> {
+    static RESERVED_CLAUDE_SIDS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    RESERVED_CLAUDE_SIDS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// RAII reservation for an in-flight Claude `--session-id`. Released when `Proc`
+/// drops so concurrent identical requests cannot race onto the same transcript file.
+pub struct ClaudeSidGuard {
+    sid: String,
+}
+
+impl Drop for ClaudeSidGuard {
+    fn drop(&mut self) {
+        let mut reserved = reserved_claude_sids().lock().unwrap_or_else(|e| e.into_inner());
+        reserved.remove(&self.sid);
+    }
+}
+
 /// The CLI refuses `--session-id` when that transcript already exists — and it
 /// says so on stderr while exiting 0 with no `result` line, which reads as an
 /// empty success. A replayed request (an SDK retry, a client reconnect, two
 /// callers with the same opening) hits this, so the writing id gets a suffix
-/// until it is free. The parent being resumed is unaffected, so the cache still
-/// hits; only the new transcript's name changes.
+/// until it is free on disk and unreserved in memory. The parent being resumed
+/// is unaffected, so the cache still hits; only the new transcript's name changes.
 #[cfg(test)]
-pub fn plan_free(messages: &[Value], tools: &[Value], model: &str, cwd: &str) -> Plan {
+pub fn plan_free(messages: &[Value], tools: &[Value], model: &str, cwd: &str) -> (Plan, ClaudeSidGuard) {
     plan_free_rendered(messages, messages, tools, model, cwd)
 }
 
@@ -311,23 +341,27 @@ pub fn plan_free_rendered(
     tools: &[Value],
     model: &str,
     cwd: &str,
-) -> Plan {
+) -> (Plan, ClaudeSidGuard) {
     let mut p = plan_rendered(raw_messages, rendered_messages, tools, model, cwd);
-    if !exists(cwd, p.sid()) {
-        return p;
-    }
+    let mut reserved = reserved_claude_sids().lock().unwrap_or_else(|e| e.into_inner());
     let base = p.sid().to_string();
+    if !exists(cwd, &base) && !reserved.contains(&base) {
+        reserved.insert(base.clone());
+        return (p, ClaudeSidGuard { sid: base });
+    }
     for n in 1..=u16::MAX {
         // Vary the last group, keeping the shape --session-id requires.
         let cand = format!("{}{:04x}", &base[..base.len() - 4], n);
-        if !exists(cwd, &cand) {
+        if !exists(cwd, &cand) && !reserved.contains(&cand) {
+            reserved.insert(cand.clone());
             match &mut p {
-                Plan::Fresh { sid, .. } | Plan::Fork { sid, .. } => *sid = cand,
+                Plan::Fresh { sid, .. } | Plan::Fork { sid, .. } => *sid = cand.clone(),
             }
-            return p;
+            return (p, ClaudeSidGuard { sid: cand });
         }
     }
-    p
+    reserved.insert(base.clone());
+    (p, ClaudeSidGuard { sid: base })
 }
 
 /// In-memory prefix-to-thread cache for CLIs that resume in place (no fork).
@@ -352,7 +386,9 @@ struct ThreadCacheInner {
 pub struct Lease {
     cache: Arc<ThreadCache>,
     parent_fp: Option<String>,
+    state_hasher: Sha256,
     target_fp: String,
+    commit_fp: Option<String>,
     leased_tid: Option<String>,
     observed_tid: Option<String>,
     committed: bool,
@@ -395,7 +431,8 @@ impl ThreadCache {
         model_key: &str,
     ) -> Checkout {
         debug_assert_eq!(raw_messages.len(), rendered_messages.len());
-        let target_fp = fingerprint(raw_messages, tools, model_key);
+        let state_hasher = fingerprint_state(raw_messages, tools, model_key);
+        let target_fp = finalize_fp(state_hasher.clone());
         let lo = raw_messages.len().saturating_sub(MAX_LOOKBACK).max(1);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for k in (lo..raw_messages.len()).rev() {
@@ -414,7 +451,9 @@ impl ThreadCache {
             let lease = Lease {
                 cache: self.clone(),
                 parent_fp: Some(parent_fp),
+                state_hasher,
                 target_fp,
+                commit_fp: None,
                 leased_tid: Some(tid.clone()),
                 observed_tid: None,
                 committed: false,
@@ -430,7 +469,9 @@ impl ThreadCache {
         let lease = Lease {
             cache: self.clone(),
             parent_fp: None,
+            state_hasher,
             target_fp,
+            commit_fp: None,
             leased_tid: None,
             observed_tid: None,
             committed: false,
@@ -452,9 +493,18 @@ impl Lease {
         }
     }
 
-    /// Mark this run cleanly completed. Actual cache publication and `in_flight`
-    /// release happen in `Drop` after `Proc::drop` has killed the process group.
-    pub fn commit(&mut self) {
+    /// Mark this run cleanly completed. When `assistant_msg` is provided, the
+    /// cached fingerprint includes the delivered assistant turn so the next
+    /// request matches only when it carries that exact reply unmodified.
+    pub fn commit(&mut self, assistant_msg: Option<&Value>) {
+        self.commit_fp = Some(match assistant_msg {
+            Some(msg) => {
+                let mut h = self.state_hasher.clone();
+                update_message(&mut h, msg);
+                finalize_fp(h)
+            }
+            None => self.target_fp.clone(),
+        });
         self.committed = true;
     }
 }
@@ -463,6 +513,7 @@ impl Drop for Lease {
     fn drop(&mut self) {
         let mut inner = self.cache.inner.lock().unwrap_or_else(|e| e.into_inner());
         if self.committed {
+            let publish_fp = self.commit_fp.as_ref().unwrap_or(&self.target_fp);
             if let Some(parent) = &self.parent_fp {
                 if inner.by_prefix.get(parent) == self.leased_tid.as_ref() {
                     inner.by_prefix.remove(parent);
@@ -470,7 +521,7 @@ impl Drop for Lease {
             }
             if let Some(tid) = self.observed_tid.as_ref().or(self.leased_tid.as_ref()) {
                 inner.by_prefix.retain(|_, v| v != tid);
-                let can_insert = if inner.by_prefix.contains_key(&self.target_fp)
+                let can_insert = if inner.by_prefix.contains_key(publish_fp)
                     || inner.by_prefix.len() < MAX_CACHED_THREADS
                 {
                     true
@@ -486,7 +537,7 @@ impl Drop for Lease {
                     false
                 };
                 if can_insert {
-                    inner.by_prefix.insert(self.target_fp.clone(), tid.clone());
+                    inner.by_prefix.insert(publish_fp.clone(), tid.clone());
                 }
             }
             if let Some(tid) = &self.leased_tid {
@@ -631,7 +682,7 @@ mod collision {
         std::fs::create_dir_all(&pdir).unwrap();
         std::fs::write(&f, "{}").unwrap();
 
-        let second = plan_free(&msgs, &[], "sonnet", dir.to_str().unwrap());
+        let (second, _guard) = plan_free(&msgs, &[], "sonnet", dir.to_str().unwrap());
         let sid2 = match &second {
             Plan::Fresh { sid, .. } | Plan::Fork { sid, .. } => sid.clone(),
         };
@@ -641,6 +692,20 @@ mod collision {
 
         assert_ne!(sid, sid2, "replay reused a taken session id");
         assert_eq!(sid2.split('-').map(str::len).collect::<Vec<_>>(), vec![8, 4, 4, 4, 12]);
+    }
+
+    #[test]
+    fn concurrent_plan_free_reserves_distinct_sids() {
+        let dir = "/nonexistent-llmpipe-concurrent-test";
+        let msgs = vec![json!({"role": "user", "content": "same concurrent opening"})];
+        let (p1, g1) = plan_free(&msgs, &[], "sonnet#high", dir);
+        let (p2, g2) = plan_free(&msgs, &[], "sonnet#high", dir);
+        assert_ne!(p1.sid(), p2.sid(), "concurrent requests raced onto the same session id");
+        let first_sid = p1.sid().to_string();
+        drop(g1);
+        drop(g2);
+        let (p3, _g3) = plan_free(&msgs, &[], "sonnet#high", dir);
+        assert_eq!(p3.sid(), first_sid, "released reservation should be reusable");
     }
 
     /// Forking off the empty-prefix session would put every single-message
@@ -783,7 +848,7 @@ mod thread_cache {
         assert!(tid.is_none());
         assert!(prompt.contains("turn-0"));
         lease.observe("T1");
-        lease.commit();
+        lease.commit(None);
         drop(lease);
 
         let m2 = turn_msgs(2);
@@ -799,7 +864,7 @@ mod thread_cache {
         let m1 = turn_msgs(1);
         let (_, _, mut l1) = cache.checkout(&m1, &[], "codex/m#");
         l1.observe("T1");
-        l1.commit();
+        l1.commit(None);
         drop(l1);
 
         // Turn 2a holds lease on T1.
@@ -826,7 +891,7 @@ mod thread_cache {
         let m1 = turn_msgs(1);
         let (_, _, mut l1) = cache.checkout(&m1, &[], "codex/m#");
         l1.observe("T1");
-        l1.commit();
+        l1.commit(None);
         drop(l1);
 
         let m2 = turn_msgs(2);
@@ -853,13 +918,13 @@ mod thread_cache {
         let m1 = turn_msgs(1);
         let (_, _, mut l1) = cache.checkout(&m1, &[], "codex/m#");
         l1.observe("T1");
-        l1.commit();
+        l1.commit(None);
         drop(l1);
 
         let m2 = turn_msgs(2);
         let (tid2, _, mut l2) = cache.checkout(&m2, &[], "codex/m#");
         assert_eq!(tid2.as_deref(), Some("T1"));
-        l2.commit();
+        l2.commit(None);
         drop(l2);
 
         // Old parent prefix (m1) is no longer mapped; m2 -> T1 is now mapped for Turn 3.
@@ -883,13 +948,13 @@ mod thread_cache {
         let m1 = turn_msgs(1);
         let (_, _, mut l1) = cache.checkout(&m1, &[], "codex/m#");
         l1.observe("T1");
-        l1.commit();
+        l1.commit(None);
         drop(l1);
 
         let m2 = turn_msgs(2);
         let (tid2, _, mut l2) = cache.checkout(&m2, &[], "codex/m#");
         assert_eq!(tid2.as_deref(), Some("T1"));
-        l2.commit();
+        l2.commit(None);
 
         // While l2 is still alive (before Proc::drop finishes), T1 stays in_flight
         // and m2 is not yet published.
@@ -913,7 +978,7 @@ mod thread_cache {
         let m1 = turn_msgs(1);
         let (_, _, mut l1) = cache.checkout(&m1, &[], "codex/m#");
         l1.observe("T1");
-        l1.commit();
+        l1.commit(None);
         drop(l1);
 
         // Request A resumes T1 from parent prefix m1.
@@ -924,11 +989,11 @@ mod thread_cache {
         // Concurrent fresh request B runs for m1 and publishes m1 -> T2.
         let (_, _, mut lease_b) = cache.checkout(&m1, &[], "codex/m#");
         lease_b.observe("T2");
-        lease_b.commit();
+        lease_b.commit(None);
         drop(lease_b);
 
         // When request A commits and drops, it must not evict m1 -> T2.
-        lease_a.commit();
+        lease_a.commit(None);
         drop(lease_a);
 
         let m2_other = vec![
@@ -941,7 +1006,7 @@ mod thread_cache {
         // Concurrent fresh request D replaces m1 -> T3 while lease_c holds T2.
         let (_, _, mut lease_d) = cache.checkout(&m1, &[], "codex/m#");
         lease_d.observe("T3");
-        lease_d.commit();
+        lease_d.commit(None);
         drop(lease_d);
 
         // Uncommitted drop of lease_c must also preserve m1 -> T3.
@@ -958,7 +1023,7 @@ mod thread_cache {
             let m = vec![json!({"role": "user", "content": format!("uniq-{i}")})];
             let (_, _, mut lease) = cache.checkout(&m, &[], "codex/m#");
             lease.observe(&format!("T{i}"));
-            lease.commit();
+            lease.commit(None);
             drop(lease);
         }
         let inner = cache.inner.lock().unwrap();
@@ -974,7 +1039,7 @@ mod thread_cache {
         assert!(c1.resume_id.is_none());
         assert_eq!(c1.start_idx, 0);
         c1.lease.observe("T1");
-        c1.lease.commit();
+        c1.lease.commit(None);
         drop(c1);
 
         // Different raw image with identical placeholder must NOT resume T1.
@@ -1004,5 +1069,49 @@ mod thread_cache {
         assert_eq!(c2.start_idx, 1);
         assert!(c2.prompt.contains("follow up"));
         assert!(!c2.prompt.contains("[attached image]"));
+    }
+
+    #[test]
+    fn assistant_turn_is_included_in_completed_fingerprint() {
+        let cache = Arc::new(ThreadCache::new());
+        let u1 = json!({"role": "user", "content": "hello"});
+        let a1 = json!({"role": "assistant", "content": "hi there"});
+        let u2 = json!({"role": "user", "content": "how are you?"});
+
+        let mut c1 = cache.checkout_rendered(&[u1.clone()], &[u1.clone()], &[], "codex/m#");
+        assert!(c1.resume_id.is_none());
+        c1.lease.observe("T1");
+        c1.lease.commit(Some(&a1));
+        drop(c1);
+
+        let turn2 = vec![u1, a1, u2];
+        let c2 = cache.checkout_rendered(&turn2, &turn2, &[], "codex/m#");
+        assert_eq!(c2.resume_id.as_deref(), Some("T1"));
+        assert_eq!(c2.start_idx, 2);
+        assert!(c2.prompt.contains("how are you?"));
+        assert!(!c2.prompt.contains("hi there"), "assistant reply must not be duplicated in delta");
+        assert!(!c2.prompt.contains("hello"));
+    }
+
+    #[test]
+    fn edited_assistant_turn_misses_cache_and_replays_fresh() {
+        let cache = Arc::new(ThreadCache::new());
+        let u1 = json!({"role": "user", "content": "hello"});
+        let a1 = json!({"role": "assistant", "content": "original reply"});
+        let a1_edited = json!({"role": "assistant", "content": "edited reply"});
+        let u2 = json!({"role": "user", "content": "follow up"});
+
+        let mut c1 = cache.checkout_rendered(&[u1.clone()], &[u1.clone()], &[], "codex/m#");
+        c1.lease.observe("T1");
+        c1.lease.commit(Some(&a1));
+        drop(c1);
+
+        let turn2_edited = vec![u1, a1_edited, u2];
+        let c2 = cache.checkout_rendered(&turn2_edited, &turn2_edited, &[], "codex/m#");
+        assert!(c2.resume_id.is_none(), "edited assistant turn must not resume stale thread");
+        assert_eq!(c2.start_idx, 0);
+        assert!(c2.prompt.contains("hello"));
+        assert!(c2.prompt.contains("edited reply"));
+        assert!(c2.prompt.contains("follow up"));
     }
 }

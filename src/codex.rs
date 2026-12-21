@@ -27,22 +27,32 @@ pub struct CodexEnv {
     pub sessions: Arc<ThreadCache>,
 }
 
-/// Isolated `CODEX_HOME`: `LLMPIPE_CODEX_HOME` if non-empty, else `~/.llmpipe/codex`.
-/// Resolved to an absolute path so framing, catalog, and `CODEX_HOME` stay valid
-/// after `spawn()` changes the child's working directory.
-pub fn home() -> String {
-    let raw = std::env::var("LLMPIPE_CODEX_HOME")
-        .ok()
+fn resolve_home(raw: Option<String>, user_home: &str) -> String {
+    let raw = raw
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| format!("{}/.llmpipe/codex", std::env::var("HOME").unwrap_or_default()));
-    let path = Path::new(&raw);
-    if path.is_absolute() {
-        raw
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(path).to_string_lossy().into_owned()
+        .unwrap_or_else(|| format!("{user_home}/.llmpipe/codex"));
+    let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+        PathBuf::from(user_home).join(rest)
+    } else if raw == "~" {
+        PathBuf::from(user_home)
     } else {
-        raw
+        PathBuf::from(&raw)
+    };
+    if expanded.is_absolute() {
+        expanded.to_string_lossy().into_owned()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(expanded).to_string_lossy().into_owned()
+    } else {
+        expanded.to_string_lossy().into_owned()
     }
+}
+
+/// Isolated `CODEX_HOME`: `LLMPIPE_CODEX_HOME` if non-empty, else `~/.llmpipe/codex`.
+/// Expands leading `~/` and resolves to an absolute path so framing, catalog,
+/// and `CODEX_HOME` stay valid after `spawn()` changes the child's working directory.
+pub fn home() -> String {
+    let user_home = std::env::var("HOME").unwrap_or_default();
+    resolve_home(std::env::var("LLMPIPE_CODEX_HOME").ok(), &user_home)
 }
 
 /// Features turned off with `--disable`. Each is a tool or agent behavior on by
@@ -110,18 +120,27 @@ async fn run_probe_cmd(home: &str, args: &[&str]) -> std::io::Result<Output> {
     );
     let mut out = proc.child.stdout.take().expect("stdout piped");
     let mut err = proc.child.stderr.take().expect("stderr piped");
-    let fut = async {
+    let res = tokio::time::timeout(Duration::from_secs(10), async {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let out_fut = out.read_to_end(&mut stdout);
         let err_fut = err.read_to_end(&mut stderr);
         tokio::try_join!(out_fut, err_fut)?;
         let status = proc.child.wait().await?;
-        Ok(Output { status, stdout, stderr })
-    };
-    tokio::time::timeout(Duration::from_secs(10), fut)
-        .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out after 10s"))?
+        Ok::<Output, std::io::Error>(Output { status, stdout, stderr })
+    })
+    .await;
+    match res {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(e)) => {
+            proc.kill();
+            Err(e)
+        }
+        Err(_) => {
+            proc.kill();
+            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out after 10s"))
+        }
+    }
 }
 
 /// Prepare the isolated `CODEX_HOME`, write the framing file, check that the
@@ -577,5 +596,14 @@ not valid json truncated prefix
         assert!(latest_rate_limits(root.to_str().unwrap()).is_none());
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn resolve_home_expands_tilde_and_defaults() {
+        assert_eq!(resolve_home(None, "/Users/alice"), "/Users/alice/.llmpipe/codex");
+        assert_eq!(resolve_home(Some(String::new()), "/Users/alice"), "/Users/alice/.llmpipe/codex");
+        assert_eq!(resolve_home(Some("~/my-codex".into()), "/Users/alice"), "/Users/alice/my-codex");
+        assert_eq!(resolve_home(Some("~".into()), "/Users/alice"), "/Users/alice");
+        assert_eq!(resolve_home(Some("/opt/codex".into()), "/Users/alice"), "/opt/codex");
     }
 }

@@ -195,6 +195,17 @@ reasoning behind each choice are in FINDINGS.md.
 - Using a subscription to back third-party agent frameworks is a grey area under
   Anthropic's consumer terms. Read them before relying on this.
 
+## Menu Bar App (macOS)
+
+A lightweight native SwiftUI menu bar app (`LLMPipeBar.app`, macOS 13+) controls
+the local gateway (start/stop/restart, port and environment settings, Launch at
+Login, reset/uninstall) and displays live per-backend status and 5h/weekly
+quotas for Claude, Codex, and Agy (Gemini).
+
+```bash
+./menubar/build-app.sh && open menubar/dist/LLMPipeBar.app
+```
+
 ## Layout
 
 `backend.rs` the `Out` event type every CLI reduces to · `cli.rs` / `codex.rs` / `agy.rs`

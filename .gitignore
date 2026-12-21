@@ -1,6 +1,8 @@
 target/
 .DS_Store
 OAUTH_TOKEN
+menubar/.build/
+menubar/dist/
 
 # research notes, kept out of the repo
 BACKENDS.md

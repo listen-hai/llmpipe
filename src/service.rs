@@ -61,6 +61,7 @@ fn env_block(port: u16) -> String {
         "LLMPIPE_MODEL",
         "LLMPIPE_TIMEOUT_SECS",
         "LLMPIPE_CODEX_HOME",
+        "LLMPIPE_AGY_PROJECT",
         AUTH_TOKEN,
     ] {
         if let Some(v) = env_var(k) {
@@ -405,6 +406,50 @@ pub fn log_size() -> (u64, usize) {
     let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     let lines = std::fs::read_to_string(&path).map(|s| s.lines().count()).unwrap_or(0);
     (bytes, lines)
+}
+
+fn clear_dir(path: &std::path::Path) -> Result<bool, String> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("failed to clear {}: {e}", path.display())),
+    }
+}
+
+/// `llmpipe reset` — clear all session transcripts, codex rollouts, cwd, and
+/// truncate the log while preserving logins, the service unit, and the binary.
+pub fn reset() -> Result<(), String> {
+    let was_running = sys::running();
+    if was_running {
+        sys::stop()?;
+    }
+    let h = home();
+    let claude_projects = std::path::Path::new(&crate::session::config_dir()).join("projects");
+    if clear_dir(&claude_projects)? {
+        println!("cleared {}", claude_projects.display());
+    }
+    let codex_home = crate::codex::home();
+    if is_personal_codex_home(&codex_home, &h) {
+        println!("skipped {codex_home}/sessions (personal codex home)");
+    } else {
+        let codex_sessions = std::path::Path::new(&codex_home).join("sessions");
+        if clear_dir(&codex_sessions)? {
+            println!("cleared {}", codex_sessions.display());
+        }
+    }
+    let cwd = std::path::PathBuf::from(format!("{h}/.llmpipe/cwd"));
+    if clear_dir(&cwd)? {
+        std::fs::create_dir_all(&cwd)
+            .map_err(|e| format!("failed to recreate {}: {e}", cwd.display()))?;
+        println!("cleared {}", cwd.display());
+    }
+    let freed = truncate_log()?;
+    println!("log: freed {}", human(freed));
+    if was_running {
+        sys::start()?;
+        println!("restarted");
+    }
+    Ok(())
 }
 
 /// `llmpipe clean` — reclaim what the daemon leaves behind, without touching

@@ -50,7 +50,7 @@ Upgrading from a version that shared `~/.claude`: the old transcripts under
 directory yourself. The old plist has no token, so the first upgrade is
 `./llmpipectl install`, not `update`.
 
-`install` `uninstall` `start` `stop` `restart` `status` `clean` `serve` — supervision,
+`install` `uninstall` `start` `stop` `restart` `status` `clean` `reset` `serve` — supervision,
 restart-on-crash and logging are launchd's; these subcommands only write the
 plist and call `launchctl`. `serve` runs in the foreground instead.
 
@@ -60,7 +60,7 @@ curl localhost:42069/v1/chat/completions -H 'content-type: application/json' \
 ```
 
 `install` carries LLMPIPE_TOKEN, LLMPIPE_MAX_CONCURRENT, LLMPIPE_CWD,
-LLMPIPE_MODEL, LLMPIPE_TIMEOUT_SECS, LLMPIPE_CODEX_HOME and
+LLMPIPE_MODEL, LLMPIPE_TIMEOUT_SECS, LLMPIPE_CODEX_HOME, LLMPIPE_AGY_PROJECT and
 CLAUDE_CODE_OAUTH_TOKEN from the installing shell into the service unit, along
 with its PATH. The unit — a
 LaunchAgent plist at `~/Library/LaunchAgents/dev.llmpipe.gateway.plist` on
@@ -80,10 +80,17 @@ sets the cutoff (default 24h).
 
 `status` also reports whether the plist carries the token; it cannot tell a
 revoked one from a live one, only a request can. `llmpipe clean` empties the
-log and does the same sweep on demand; `status` reports the size of both.
-`uninstall` removes the log, `~/.llmpipe/claude`, the isolated codex home (never
-`~/.codex`), `~/.llmpipe/cwd`, `~/.gemini/config/agents/llmpipe.md`, and
-`~/.llmpipe` if empty, since nothing in them outlives the service.
+log and does the same sweep on demand; `llmpipe reset` clears all session
+transcripts (`~/.llmpipe/claude/projects`), codex rollouts
+(`$CODEX_HOME/sessions`, never `~/.codex`), `~/.llmpipe/cwd`, and truncates the
+log while keeping logins, the service unit, and `~/.local/bin/llmpipe` intact.
+`GET /status` (loopback-only, same optional Bearer auth as `/v1/models`) returns
+JSON with `port`, per-backend installation/login/concurrency usage, and
+5h/weekly quota for `claude`, `codex`, and `agy`. `status` reports the size of
+both log and transcripts. `uninstall` removes the log, `~/.llmpipe/claude`, the
+isolated codex home (never `~/.codex`), `~/.llmpipe/cwd`,
+`~/.gemini/config/agents/llmpipe.md`, and `~/.llmpipe` if empty, since nothing
+in them outlives the service.
 
 macOS and Linux — `install` writes a LaunchAgent or a systemd user unit and
 enables it. On Linux, user units stop at logout unless you run
@@ -93,7 +100,8 @@ enables it. On Linux, user units stop at logout unless you run
 busy or wedged backend cannot starve the others) · `LLMPIPE_TOKEN` (bearer
 auth, off by default) · `LLMPIPE_CWD` (`~/.llmpipe/cwd`) · `LLMPIPE_MODEL`
 (`sonnet`, used when a request names no model) · `LLMPIPE_CODEX_HOME`
-(`~/.llmpipe/codex`, isolated `CODEX_HOME` for `codex/` models)
+(`~/.llmpipe/codex`, isolated `CODEX_HOME` for `codex/` models) ·
+`LLMPIPE_AGY_PROJECT` (`llmpipe`, `--project` name isolating `agy/` conversations)
 
 `LLMPIPE_CWD` is the spawned CLI's working directory, and it stays empty: nothing
 is ever written there. It exists for two properties. Fixed, because the CLI
@@ -124,11 +132,11 @@ launched dies with it, and fails the request with
 `agent_action_refused`. Each CLI's output is reduced to one event type
 (`backend::Out`), so streaming, tool-call parsing, usage and errors are shared.
 
-`agy/<model>` runs `agy --output-format stream-json --disable-slash-commands`
-with a dedicated no-tool agent definition written at startup
-(`~/.gemini/config/agents/llmpipe.md`, `tools: []`,
-`commandExecutionPolicy: off`) carrying the same framing prompt. As with codex,
-the parser is fail-closed: any `step_update` outside `user_input`,
+`agy/<model>` runs `agy --output-format stream-json --disable-slash-commands
+--project <LLMPIPE_AGY_PROJECT>` (default `llmpipe`) with a dedicated no-tool
+agent definition written at startup (`~/.gemini/config/agents/llmpipe.md`,
+`tools: []`, `commandExecutionPolicy: off`) carrying the same framing prompt. As
+with codex, the parser is fail-closed: any `step_update` outside `user_input`,
 `system_message`, `agent_response` or `thinking` — or any unexpected top-level
 event — kills the process group and fails the request with
 `agent_action_refused`.

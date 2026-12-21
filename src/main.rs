@@ -37,9 +37,15 @@ impl BackendSlots {
             route::Backend::Agy => self.agy.clone(),
         }
     }
+
+    pub fn available(&self, b: route::Backend) -> usize {
+        self.for_backend(b).available_permits()
+    }
 }
 
 pub struct State {
+    pub port: u16,
+    pub max_concurrent: usize,
     /// One `claude` process is ~200-400MB of node. Cap them or a parallel agent
     /// framework will OOM the machine.
     pub slots: BackendSlots,
@@ -52,6 +58,10 @@ pub struct State {
     pub codex: Option<codex::CodexEnv>,
     /// Environment for `agy/` models; `None` (agy not runnable) makes them 501s.
     pub agy: Option<agy::AgyEnv>,
+    /// Latest parsed quota JSON observed from `claude` responses.
+    pub claude_quota: std::sync::Mutex<Option<serde_json::Value>>,
+    /// Cached `agy usage` output for `/status` (60s TTL).
+    pub agy_quota_cache: tokio::sync::Mutex<Option<(std::time::Instant, Option<serde_json::Value>)>>,
 }
 
 fn main() {
@@ -67,6 +77,7 @@ fn main() {
         "restart" => service::stop().and_then(|_| service::start()),
         "status" => return service::status(port, &cwd),
         "clean" => service::clean(&cwd),
+        "reset" => service::reset(),
         "-h" | "--help" | "help" => return usage(),
         other => Err(format!("unknown command: {other}")),
     };
@@ -88,14 +99,18 @@ fn usage() {
   restart     stop then start
   status      registration, liveness, port, log path
   clean       trim the log and drop transcripts older than a day
+  reset       clear all session transcripts, codex rollouts, cwd and log (keeps logins & service)
+
+endpoints: /v1/chat/completions  /v1/models  /status  /healthz
 
 env: LLMPIPE_PORT LLMPIPE_MAX_CONCURRENT LLMPIPE_TOKEN LLMPIPE_CWD
      LLMPIPE_TIMEOUT_SECS LLMPIPE_MODEL LLMPIPE_KEEP_SESSIONS_SECS
-     LLMPIPE_CODEX_HOME
+     LLMPIPE_CODEX_HOME LLMPIPE_AGY_PROJECT
      CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`; the spawned CLI
      runs with its own config dir, ~/.llmpipe/claude, and no other login)
      `codex/` models run with an isolated CODEX_HOME (~/.llmpipe/codex by
-     default, override with LLMPIPE_CODEX_HOME)"
+     default, override with LLMPIPE_CODEX_HOME)
+     `agy/` models run under --project llmpipe (override with LLMPIPE_AGY_PROJECT)"
     );
 }
 
@@ -130,6 +145,9 @@ async fn serve() {
         println!("codex home: {}", c.home);
     }
     let agy = agy::probe().await;
+    if let Some(ref a) = agy {
+        println!("agy project: {}", a.project);
+    }
     println!("claude config dir: {}", session::config_dir());
     println!("auth: {}", service::auth_status(false));
 
@@ -153,6 +171,8 @@ async fn serve() {
 
     let max: usize = std::env::var("LLMPIPE_MAX_CONCURRENT").ok().and_then(|s| s.parse().ok()).filter(|n| *n > 0).unwrap_or(4);
     let state = Arc::new(State {
+        port,
+        max_concurrent: max,
         slots: BackendSlots::new(max),
         cwd,
         token: std::env::var("LLMPIPE_TOKEN").ok(),
@@ -161,11 +181,14 @@ async fn serve() {
         ),
         codex,
         agy,
+        claude_quota: std::sync::Mutex::new(None),
+        agy_quota_cache: tokio::sync::Mutex::new(None),
     });
 
     let app = Router::new()
         .route("/v1/chat/completions", post(openai::chat))
         .route("/v1/models", get(openai::models))
+        .route("/status", get(openai::status))
         .route("/healthz", get(|| async { "ok" }))
         .layer(axum::middleware::from_fn(openai::local_only))
         .with_state(state);

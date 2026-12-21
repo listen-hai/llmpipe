@@ -118,6 +118,94 @@ pub async fn models(St(state): St<Arc<State>>, headers: HeaderMap) -> Response {
     })).into_response()
 }
 
+const AGY_QUOTA_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+pub async fn status(St(state): St<Arc<State>>, headers: HeaderMap) -> Response {
+    if let Some(e) = authorized(&state, &headers) {
+        return e;
+    }
+
+    let in_use = |b: Backend| state.max_concurrent.saturating_sub(state.slots.available(b));
+
+    let claude_logged_in = std::env::var("CLAUDE_CODE_OAUTH_TOKEN")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .is_some();
+    let claude_quota = state.claude_quota.lock().unwrap_or_else(|e| e.into_inner()).clone();
+
+    let (codex_installed, codex_logged_in, codex_home, codex_quota) = match &state.codex {
+        Some(c) => {
+            let home = c.home.clone();
+            let quota = tokio::task::spawn_blocking(move || crate::codex::latest_rate_limits(&home))
+                .await
+                .ok()
+                .flatten();
+            (true, crate::codex::logged_in(&c.home), Some(c.home.as_str()), quota)
+        }
+        None => (false, false, None, None),
+    };
+
+    let (agy_installed, agy_logged_in, agy_project, agy_quota) = match &state.agy {
+        Some(a) => {
+            let cached = {
+                let cache = state.agy_quota_cache.lock().await;
+                match cache.as_ref() {
+                    Some((ts, val)) if ts.elapsed() < AGY_QUOTA_TTL => Some(val.clone()),
+                    _ => None,
+                }
+            };
+            let quota = match cached {
+                Some(val) => val,
+                None => {
+                    let fresh = crate::agy::fetch_usage().await;
+                    *state.agy_quota_cache.lock().await =
+                        Some((std::time::Instant::now(), fresh.clone()));
+                    fresh
+                }
+            };
+            (true, quota.is_some(), Some(a.project.as_str()), quota)
+        }
+        None => (false, false, None, None),
+    };
+
+    Json(json!({
+        "port": state.port,
+        "max_concurrent": state.max_concurrent,
+        "backends": {
+            "claude": {
+                "installed": true,
+                "logged_in": claude_logged_in,
+                "in_use": in_use(Backend::Claude),
+                "max_concurrent": state.max_concurrent,
+                "quota": claude_quota,
+            },
+            "codex": {
+                "installed": codex_installed,
+                "logged_in": codex_logged_in,
+                "in_use": in_use(Backend::Codex),
+                "max_concurrent": state.max_concurrent,
+                "home": codex_home,
+                "quota": codex_quota,
+            },
+            "agy": {
+                "installed": agy_installed,
+                "logged_in": agy_logged_in,
+                "in_use": in_use(Backend::Agy),
+                "max_concurrent": state.max_concurrent,
+                "project": agy_project,
+                "quota": agy_quota,
+            },
+        },
+    }))
+    .into_response()
+}
+
+fn record_claude_quota(state: &State, raw: &str) {
+    if let Ok(v) = serde_json::from_str::<Value>(raw) {
+        *state.claude_quota.lock().unwrap_or_else(|e| e.into_inner()) = Some(v);
+    }
+}
+
 fn default_model() -> &'static str {
     // Leaked once: the value never changes for the life of the process.
     static DEFAULT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -204,9 +292,9 @@ pub async fn chat(
         started: std::time::Instant::now(), deadline: state.timeout };
     let errs = drain(child.child.stderr.take(), streaming);
     if streaming {
-        Sse::new(stream(child, reader, errs, permit, declared)).into_response()
+        Sse::new(stream(child, reader, errs, permit, declared, state)).into_response()
     } else {
-        collect(child, reader, errs, permit, declared).await
+        collect(child, reader, errs, permit, declared, state).await
     }
 }
 
@@ -356,6 +444,7 @@ fn stream(
     errs: tokio::task::JoinHandle<String>,
     permit: tokio::sync::OwnedSemaphorePermit,
     declared: Vec<String>,
+    state: Arc<State>,
 ) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
     async_stream::stream! {
         // `child` is held so its group is killed when the client disconnects mid-stream.
@@ -394,7 +483,10 @@ fn stream(
                     }
                 }
                 // Surfaced so clients can back off.
-                Out::Quota(q) => yield Ok(Event::default().event("llmpipe.quota").data(q)),
+                Out::Quota(q) => {
+                    record_claude_quota(&state, &q);
+                    yield Ok(Event::default().event("llmpipe.quota").data(q));
+                }
                 // Clients need prompt_tokens to see the context growing and
                 // decide when to compact; without it they never do.
                 Out::Usage(u) => yield Ok(Event::default().data(json!({
@@ -448,6 +540,7 @@ async fn collect(
     errs: tokio::task::JoinHandle<String>,
     permit: tokio::sync::OwnedSemaphorePermit,
     declared: Vec<String>,
+    state: Arc<State>,
 ) -> Response {
     let _permit = permit;
     let mut ended = false;
@@ -459,7 +552,10 @@ async fn collect(
         match rd.next(&mut child).await {
             Step::Out(Out::Text(t)) => text.push_str(&t),
             Step::Out(Out::Usage(u)) => usage = Some(u),
-            Step::Out(Out::Quota(q)) => quota = Some(q),
+            Step::Out(Out::Quota(q)) => {
+                record_claude_quota(&state, &q);
+                quota = Some(q);
+            }
             // Terminal: stop here rather than wait for EOF, which a backgrounded
             // command holding stdout would postpone until the deadline.
             Step::Out(Out::Done) => {

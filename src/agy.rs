@@ -20,10 +20,19 @@ use tokio::process::Command;
 /// Resolved environment for spawning `agy`.
 pub struct AgyEnv {
     pub agent: String,
+    pub project: String,
     pub sessions: Arc<ThreadCache>,
 }
 
 const AGENT_NAME: &str = "llmpipe";
+
+/// Dedicated `agy` project name: `LLMPIPE_AGY_PROJECT` if non-empty, else `"llmpipe"`.
+pub fn project() -> String {
+    std::env::var("LLMPIPE_AGY_PROJECT")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "llmpipe".into())
+}
 
 /// Step types a model-only turn produces. Anything else (tool execution, file
 /// edits, shell commands, ...) is the agent acting and is refused.
@@ -97,6 +106,7 @@ pub async fn probe() -> Option<AgyEnv> {
             println!("agy {}", String::from_utf8_lossy(&o.stdout).trim());
             Some(AgyEnv {
                 agent: AGENT_NAME.into(),
+                project: project(),
                 sessions: Arc::new(ThreadCache::new()),
             })
         }
@@ -132,6 +142,7 @@ pub fn spawn(
 
     let mut cmd = Command::new("agy");
     cmd.args(["--output-format", "stream-json", "--disable-slash-commands"])
+        .args(["--project", &env.project])
         .arg(format!("--agent={}", env.agent));
     if !model.is_empty() {
         cmd.args(["--model", model]);
@@ -207,6 +218,71 @@ pub fn parse(v: &Value) -> Vec<Out> {
         }
         other => vec![Out::Refused(format!("unexpected agy event: {}", other.unwrap_or("missing")))],
     }
+}
+
+/// Parse tab-separated `agy usage` output into structured remaining-percent JSON.
+pub fn parse_usage(raw: &str) -> Option<Value> {
+    let mut gemini = serde_json::Map::new();
+    let mut claude_gpt = serde_json::Map::new();
+
+    for line in raw.lines() {
+        let mut cols = line.split('\t');
+        let Some(group_raw) = cols.next().map(str::trim) else { continue };
+        let Some(window_raw) = cols.next().map(str::trim) else { continue };
+        let Some(value_raw) = cols.next().map(str::trim) else { continue };
+        let reset_raw = cols.next().map(str::trim).unwrap_or("");
+
+        let group_lc = group_raw.to_ascii_lowercase();
+        let target = if group_lc.contains("gemini") {
+            &mut gemini
+        } else if group_lc.contains("claude") || group_lc.contains("gpt") {
+            &mut claude_gpt
+        } else {
+            continue;
+        };
+
+        let window_lc = window_raw.to_ascii_lowercase();
+        let prefix = if window_lc.contains("five hour") || window_lc.contains("5h") {
+            "five_hour"
+        } else if window_lc.contains("weekly") {
+            "weekly"
+        } else {
+            continue;
+        };
+
+        let pct = value_raw
+            .strip_suffix('%')
+            .and_then(|n| n.trim().parse::<f64>().ok())
+            .filter(|n| n.is_finite())
+            .map(|n| json!(n))
+            .unwrap_or(Value::Null);
+        target.insert(format!("{prefix}_remaining_percent"), pct);
+        if !reset_raw.is_empty() {
+            target.insert(format!("{prefix}_resets_at"), json!(reset_raw));
+        }
+    }
+
+    let mut root = serde_json::Map::new();
+    if !gemini.is_empty() {
+        root.insert("gemini".into(), Value::Object(gemini));
+    }
+    if !claude_gpt.is_empty() {
+        root.insert("claude_gpt".into(), Value::Object(claude_gpt));
+    }
+    if root.is_empty() {
+        None
+    } else {
+        Some(Value::Object(root))
+    }
+}
+
+/// Query `agy usage` with bounded timeout and process-group cleanup.
+pub async fn fetch_usage() -> Option<Value> {
+    let out = run_probe_cmd(&["usage"]).await.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_usage(&String::from_utf8_lossy(&out.stdout))
 }
 
 #[cfg(test)]
@@ -294,5 +370,39 @@ mod tests {
             p(r#"{"step_type":"agent_response"}"#),
             vec![Out::Refused("unexpected agy event: missing".into())]
         );
+    }
+
+    #[test]
+    fn parse_usage_parses_tab_separated_limits() {
+        let raw = "\
+Gemini Models\tWeekly Limit Remaining\t99%\t2026-12-27T04:54:30Z
+Gemini Models\tFive Hour Limit Remaining\t97%\t2026-12-20T22:27:54Z
+Claude and GPT models\tWeekly Limit Remaining\t0%\t2026-12-24T06:11:30Z
+Claude and GPT models\tFive Hour Limit Remaining\tdisabled\t
+";
+        let got = parse_usage(raw).expect("valid usage");
+        assert_eq!(
+            got,
+            json!({
+                "gemini": {
+                    "five_hour_remaining_percent": 97.0,
+                    "five_hour_resets_at": "2026-12-20T22:27:54Z",
+                    "weekly_remaining_percent": 99.0,
+                    "weekly_resets_at": "2026-12-27T04:54:30Z"
+                },
+                "claude_gpt": {
+                    "five_hour_remaining_percent": null,
+                    "weekly_remaining_percent": 0.0,
+                    "weekly_resets_at": "2026-12-24T06:11:30Z"
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn parse_usage_rejects_empty_or_unrecognized() {
+        assert!(parse_usage("").is_none());
+        assert!(parse_usage("not\ttab\tusage").is_none());
+        assert!(parse_usage("Other Models\tWeekly Limit Remaining\t50%\t2026-12-27T00:00:00Z").is_none());
     }
 }

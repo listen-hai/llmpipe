@@ -11,10 +11,11 @@
 use crate::backend::{Out, Proc};
 use crate::session::ThreadCache;
 use serde_json::{json, Value};
-use std::path::Path;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
@@ -300,6 +301,95 @@ pub fn parse(v: &Value) -> Vec<Out> {
     }
 }
 
+/// Extract the latest `payload.rate_limits` entry from a codex rollout JSONL
+/// transcript, returning remaining percentages and reset timestamps.
+pub fn parse_rate_limits(jsonl: &str) -> Option<Value> {
+    for line in jsonl.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else { continue };
+        let Some(rl) = v.pointer("/payload/rate_limits").and_then(Value::as_object) else {
+            continue;
+        };
+        let mut out = serde_json::Map::new();
+        if let Some(plan) = rl.get("plan_type").and_then(Value::as_str) {
+            out.insert("plan_type".into(), json!(plan));
+        }
+        let mut found_window = false;
+        for (src, fallback_prefix) in [("primary", "five_hour"), ("secondary", "weekly")] {
+            let Some(win) = rl.get(src).and_then(Value::as_object) else { continue };
+            let prefix = match win.get("window_minutes").and_then(Value::as_u64) {
+                Some(m) if m <= 1440 => "five_hour",
+                Some(_) => "weekly",
+                None => fallback_prefix,
+            };
+            if let Some(used) = win.get("used_percent").and_then(Value::as_f64).filter(|n| n.is_finite()) {
+                let remaining = (100.0 - used).clamp(0.0, 100.0);
+                out.insert(format!("{prefix}_remaining_percent"), json!(remaining));
+                found_window = true;
+            }
+            if let Some(resets) = win.get("resets_at").filter(|v| !v.is_null()) {
+                out.insert(format!("{prefix}_resets_at"), resets.clone());
+            }
+        }
+        if found_window {
+            return Some(Value::Object(out));
+        }
+    }
+    None
+}
+
+fn collect_rollouts(root: &Path, out: &mut Vec<(SystemTime, PathBuf)>) {
+    let Ok(entries) = std::fs::read_dir(root) else { return };
+    for e in entries.flatten() {
+        let Ok(ft) = e.file_type() else { continue };
+        let path = e.path();
+        if ft.is_dir() {
+            collect_rollouts(&path, out);
+        } else if ft.is_file() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("rollout-") && name.ends_with(".jsonl") {
+                if let Ok(t) = e.metadata().and_then(|m| m.modified()) {
+                    out.push((t, path));
+                }
+            }
+        }
+    }
+}
+
+fn read_rate_limits_tail(path: &Path) -> Option<Value> {
+    const MAX_TAIL: u64 = 256 * 1024;
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len > MAX_TAIL {
+        f.seek(SeekFrom::End(-(MAX_TAIL as i64))).ok()?;
+    }
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    parse_rate_limits(&String::from_utf8_lossy(&buf))
+}
+
+/// Read the latest rate limits from the newest `rollout-*.jsonl` files under `{home}/sessions`.
+pub fn latest_rate_limits(home: &str) -> Option<Value> {
+    let mut rollouts = Vec::new();
+    collect_rollouts(&Path::new(home).join("sessions"), &mut rollouts);
+    rollouts.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in rollouts.into_iter().take(5) {
+        if let Some(rl) = read_rate_limits_tail(&path) {
+            return Some(rl);
+        }
+    }
+    None
+}
+
+/// Whether the isolated `CODEX_HOME` has a saved login.
+pub fn logged_in(home: &str) -> bool {
+    Path::new(home).join("auth.json").exists()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,5 +493,89 @@ mod tests {
         assert!(trim_catalog("{}").is_none());
         assert!(trim_catalog(r#"{"models": "not-an-array"}"#).is_none());
         assert!(trim_catalog(r#"{"models": [null]}"#).is_none());
+    }
+
+    #[test]
+    fn parse_rate_limits_picks_last_entry_and_computes_remaining() {
+        let jsonl = "\
+not valid json truncated prefix
+{\"type\":\"event_msg\",\"payload\":{\"rate_limits\":{\"plan_type\":\"plus\",\"primary\":{\"used_percent\":50.0,\"resets_at\":1797700000},\"secondary\":{\"used_percent\":10.0,\"resets_at\":1797900000}}}}
+{\"type\":\"event_msg\",\"payload\":{\"rate_limits\":null}}
+{\"type\":\"event_msg\",\"payload\":{\"rate_limits\":{\"plan_type\":\"plus\",\"primary\":{\"used_percent\":0.0,\"resets_at\":1797720824},\"secondary\":{\"used_percent\":43.0,\"resets_at\":1797989661}}}}
+{\"type\":\"turn.completed\"}
+";
+        let got = parse_rate_limits(jsonl).expect("rate limits");
+        assert_eq!(
+            got,
+            json!({
+                "plan_type": "plus",
+                "five_hour_remaining_percent": 100.0,
+                "five_hour_resets_at": 1797720824,
+                "weekly_remaining_percent": 57.0,
+                "weekly_resets_at": 1797989661
+            })
+        );
+    }
+
+    #[test]
+    fn parse_rate_limits_clamps_and_handles_missing() {
+        let clamped = r#"{"payload":{"rate_limits":{"primary":{"used_percent":120.0},"secondary":{"used_percent":-5.0}}}}"#;
+        assert_eq!(
+            parse_rate_limits(clamped).unwrap(),
+            json!({
+                "five_hour_remaining_percent": 0.0,
+                "weekly_remaining_percent": 100.0
+            })
+        );
+        assert!(parse_rate_limits("").is_none());
+        assert!(parse_rate_limits(r#"{"payload":{"rate_limits":{}}}"#).is_none());
+    }
+
+    #[test]
+    fn parse_rate_limits_maps_by_window_minutes() {
+        let swapped = r#"{"payload":{"rate_limits":{"plan_type":"pro","primary":{"window_minutes":10080,"used_percent":25.0,"resets_at":200},"secondary":{"window_minutes":300,"used_percent":10.0,"resets_at":100}}}}"#;
+        assert_eq!(
+            parse_rate_limits(swapped).unwrap(),
+            json!({
+                "plan_type": "pro",
+                "weekly_remaining_percent": 75.0,
+                "weekly_resets_at": 200,
+                "five_hour_remaining_percent": 90.0,
+                "five_hour_resets_at": 100
+            })
+        );
+        let weekly_only = r#"{"payload":{"rate_limits":{"primary":{"window_minutes":10080,"used_percent":40.0}}}}"#;
+        assert_eq!(
+            parse_rate_limits(weekly_only).unwrap(),
+            json!({
+                "weekly_remaining_percent": 60.0
+            })
+        );
+    }
+
+    #[test]
+    fn latest_rate_limits_falls_back_across_five_newest_rollouts() {
+        let root = std::env::temp_dir().join(format!("llmpipe-codex-rl-{}", uuid::Uuid::new_v4().simple()));
+        let sessions = root.join("sessions/2026/01/01");
+        std::fs::create_dir_all(&sessions).unwrap();
+
+        let valid = r#"{"payload":{"rate_limits":{"primary":{"window_minutes":300,"used_percent":12.0}}}}"#;
+        let old = sessions.join("rollout-01.jsonl");
+        std::fs::write(&old, format!("{valid}\n")).unwrap();
+        let newest = sessions.join("rollout-02.jsonl");
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&newest, "{\"type\":\"turn.started\"}\n").unwrap();
+
+        let got = latest_rate_limits(root.to_str().unwrap()).expect("should fall back to older rollout");
+        assert_eq!(got, json!({"five_hour_remaining_percent": 88.0}));
+
+        // Adding 4 more newer empty rollouts pushes `old` to 6th place (outside top 5).
+        for i in 3..=6 {
+            std::thread::sleep(Duration::from_millis(20));
+            std::fs::write(sessions.join(format!("rollout-{i:02}.jsonl")), "{\"type\":\"turn.started\"}\n").unwrap();
+        }
+        assert!(latest_rate_limits(root.to_str().unwrap()).is_none());
+
+        std::fs::remove_dir_all(&root).ok();
     }
 }

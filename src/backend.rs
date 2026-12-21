@@ -75,19 +75,19 @@ impl Backend {
 pub struct Proc {
     pub child: Child,
     lease: Option<crate::session::Lease>,
-    _claude_sid: Option<crate::session::ClaudeSidGuard>,
+    claude_sid: Option<crate::session::ClaudeSidGuard>,
     _temp_dir: Option<crate::multimodal::TempDir>,
 }
 
 impl Proc {
     pub fn new(child: Child, lease: Option<crate::session::Lease>) -> Self {
-        Self { child, lease, _claude_sid: None, _temp_dir: None }
+        Self { child, lease, claude_sid: None, _temp_dir: None }
     }
 
     /// Hold an in-flight Claude session ID reservation until the child's process
     /// group has been torn down in `Drop`.
     pub fn with_claude_sid(mut self, guard: crate::session::ClaudeSidGuard) -> Self {
-        self._claude_sid = Some(guard);
+        self.claude_sid = Some(guard);
         self
     }
 
@@ -126,6 +126,9 @@ impl Proc {
     pub fn commit_session(&mut self, assistant_msg: Option<&Value>) {
         if let Some(lease) = self.lease.as_mut() {
             lease.commit(assistant_msg);
+        }
+        if let Some(claude_sid) = self.claude_sid.as_mut() {
+            claude_sid.commit(assistant_msg);
         }
     }
 

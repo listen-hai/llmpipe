@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import ServiceManagement
 
@@ -179,26 +180,26 @@ final class GatewayController: ObservableObject {
             return
         }
 
-        let env = dict["EnvironmentVariables"] as? [String: String] ?? [:]
+        let env = dict["EnvironmentVariables"] as? [String: Any] ?? [:]
         var loaded = GatewayConfig()
 
-        if let p = env["LLMPIPE_PORT"].flatMap(Int.init), (1...65535).contains(p) {
+        if let p = (env["LLMPIPE_PORT"] as? String).flatMap(Int.init), (1...65535).contains(p) {
             loaded.port = p
         }
-        if let m = env["LLMPIPE_MAX_CONCURRENT"].flatMap(Int.init), m > 0 {
+        if let m = (env["LLMPIPE_MAX_CONCURRENT"] as? String).flatMap(Int.init), m > 0 {
             loaded.maxConcurrent = min(max(m, GatewayConfig.maxConcurrentRange.lowerBound), GatewayConfig.maxConcurrentRange.upperBound)
         }
-        if let model = env["LLMPIPE_MODEL"], !model.isEmpty {
+        if let model = env["LLMPIPE_MODEL"] as? String, !model.isEmpty {
             loaded.model = model
         }
-        if let t = env["LLMPIPE_TIMEOUT_SECS"].flatMap(Int.init), t > 0 {
+        if let t = (env["LLMPIPE_TIMEOUT_SECS"] as? String).flatMap(Int.init), t > 0 {
             loaded.timeoutSecs = t
         }
-        loaded.codexHome = env["LLMPIPE_CODEX_HOME"] ?? ""
-        loaded.agyProject = env["LLMPIPE_AGY_PROJECT"] ?? ""
-        loaded.token = env["LLMPIPE_TOKEN"] ?? ""
+        loaded.codexHome = (env["LLMPIPE_CODEX_HOME"] as? String) ?? ""
+        loaded.agyProject = (env["LLMPIPE_AGY_PROJECT"] as? String) ?? ""
+        loaded.token = (env["LLMPIPE_TOKEN"] as? String) ?? ""
         loaded.runAtLoad = (dict["RunAtLoad"] as? Bool) ?? true
-        loaded.hasClaudeOAuthToken = !(env["CLAUDE_CODE_OAUTH_TOKEN"] ?? "").isEmpty
+        loaded.hasClaudeOAuthToken = !((env["CLAUDE_CODE_OAUTH_TOKEN"] as? String) ?? "").isEmpty
 
         config = loaded
     }
@@ -221,25 +222,34 @@ final class GatewayController: ObservableObject {
             return
         }
 
+        var normalized = updated
+        switch Self.validateCodexHome(updated.codexHome) {
+        case .success(let resolvedCodexHome):
+            normalized.codexHome = resolvedCodexHome
+        case .failure(let validationError):
+            setCommandError(validationError.message)
+            return
+        }
+
         let previousPlistData = FileManager.default.contents(atPath: plistPath)
 
         do {
             try writeUpdatedPlist { dict in
-                var env = dict["EnvironmentVariables"] as? [String: String] ?? [:]
-                env["LLMPIPE_PORT"] = String(updated.port)
-                env["LLMPIPE_MAX_CONCURRENT"] = String(updated.maxConcurrent)
-                env["LLMPIPE_TIMEOUT_SECS"] = String(updated.timeoutSecs)
+                var env = dict["EnvironmentVariables"] as? [String: Any] ?? [:]
+                env["LLMPIPE_PORT"] = String(normalized.port)
+                env["LLMPIPE_MAX_CONCURRENT"] = String(normalized.maxConcurrent)
+                env["LLMPIPE_TIMEOUT_SECS"] = String(normalized.timeoutSecs)
 
-                Self.setOrRemove(&env, key: "LLMPIPE_MODEL", value: updated.model)
-                Self.setOrRemove(&env, key: "LLMPIPE_CODEX_HOME", value: updated.codexHome)
-                Self.setOrRemove(&env, key: "LLMPIPE_AGY_PROJECT", value: updated.agyProject)
-                Self.setOrRemove(&env, key: "LLMPIPE_TOKEN", value: updated.token)
+                Self.setOrRemove(&env, key: "LLMPIPE_MODEL", value: normalized.model)
+                Self.setOrRemove(&env, key: "LLMPIPE_CODEX_HOME", value: normalized.codexHome)
+                Self.setOrRemove(&env, key: "LLMPIPE_AGY_PROJECT", value: normalized.agyProject)
+                Self.setOrRemove(&env, key: "LLMPIPE_TOKEN", value: normalized.token)
 
                 dict["EnvironmentVariables"] = env
-                dict["RunAtLoad"] = updated.runAtLoad
-                dict["KeepAlive"] = updated.runAtLoad
+                dict["RunAtLoad"] = normalized.runAtLoad
+                dict["KeepAlive"] = normalized.runAtLoad
             }
-            config = updated
+            config = normalized
             clearError()
         } catch {
             setCommandError("Failed to save plist: \(error.localizedDescription)")
@@ -255,10 +265,19 @@ final class GatewayController: ObservableObject {
                 do {
                     try writeRawPlistData(previousPlistData)
                     loadConfig()
-                    setCommandError("Restart failed; previous settings restored. \(restartError)")
                 } catch {
                     setCommandError("Restart failed and could not restore previous plist: \(error.localizedDescription)")
+                    return
                 }
+                let rollbackRestarted = await runLLMPipeSubcommand("restart", busyLabel: "Restoring previous gateway...")
+                if rollbackRestarted {
+                    setCommandError("Restart failed; previous settings restored and gateway restarted. \(restartError)")
+                } else {
+                    let rollbackError = errorMessage ?? "Rollback restart failed."
+                    setCommandError("Restart failed; previous settings restored, but restarting previous gateway also failed (\(rollbackError)). Original error: \(restartError)")
+                }
+            } else {
+                setCommandError("Restart failed and no previous plist was available to restore. \(restartError)")
             }
         }
     }
@@ -278,7 +297,29 @@ final class GatewayController: ObservableObject {
         }
     }
 
-    private static func setOrRemove(_ env: inout [String: String], key: String, value: String) {
+    private struct ValidationError: Error {
+        let message: String
+    }
+
+    private static func validateCodexHome(_ raw: String) -> Result<String, ValidationError> {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return .success("")
+        }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        guard expanded.hasPrefix("/") else {
+            return .failure(ValidationError(message: "Codex home must be an absolute path (or start with ~/), e.g. ~/.llmpipe/codex."))
+        }
+        let standardized = (expanded as NSString).standardizingPath
+        let homeDir = (NSHomeDirectory() as NSString).standardizingPath
+        let personalCodex = ((homeDir as NSString).appendingPathComponent(".codex") as NSString).standardizingPath
+        if standardized == "/" || standardized == homeDir || standardized == personalCodex {
+            return .failure(ValidationError(message: "Codex home cannot be /, your home directory, or your personal ~/.codex directory."))
+        }
+        return .success(standardized)
+    }
+
+    private static func setOrRemove(_ env: inout [String: Any], key: String, value: String) {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             env.removeValue(forKey: key)
@@ -625,6 +666,9 @@ final class GatewayController: ObservableObject {
                 [.posixPermissions: NSNumber(value: Int16(0o755))],
                 ofItemAtPath: tempURL.path
             )
+            // Strip Gatekeeper quarantine xattr so launchd is not blocked when
+            // running the synced binary copied out of a downloaded .app bundle.
+            _ = Darwin.removexattr(tempURL.path, "com.apple.quarantine", 0)
             if fm.fileExists(atPath: destURL.path) {
                 _ = try fm.replaceItemAt(destURL, withItemAt: tempURL)
             } else {

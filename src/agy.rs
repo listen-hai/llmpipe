@@ -25,6 +25,28 @@ pub struct AgyEnv {
 }
 
 const AGENT_NAME: &str = "llmpipe";
+/// Conservative cap on `-p=<prompt>` argv length to stay safely below macOS
+/// `ARG_MAX` (256 KiB including envp) and return a clean 400 instead of `E2BIG`.
+const MAX_PROMPT_BYTES: usize = 200_000;
+
+fn validate_prompt(prompt: &str) -> std::io::Result<()> {
+    if prompt.len() > MAX_PROMPT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "rendered prompt ({} bytes) exceeds agy CLI argument limit ({MAX_PROMPT_BYTES} bytes)",
+                prompt.len()
+            ),
+        ));
+    }
+    if prompt.contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "rendered prompt contains NUL byte, which agy CLI arguments cannot carry",
+        ));
+    }
+    Ok(())
+}
 
 /// Dedicated `agy` project name: `LLMPIPE_AGY_PROJECT` if non-empty, else `"llmpipe"`.
 pub fn project() -> String {
@@ -148,6 +170,7 @@ pub fn spawn(
     let checkout = env
         .sessions
         .checkout_rendered(raw_messages, &prepared.messages, tools, &model_key);
+    validate_prompt(&checkout.prompt)?;
 
     let mut cmd = Command::new("agy");
     cmd.args(["--output-format", "stream-json", "--disable-slash-commands"])
@@ -413,5 +436,15 @@ Claude and GPT models\tFive Hour Limit Remaining\tdisabled\t
         assert!(parse_usage("").is_none());
         assert!(parse_usage("not\ttab\tusage").is_none());
         assert!(parse_usage("Other Models\tWeekly Limit Remaining\t50%\t2026-12-27T00:00:00Z").is_none());
+    }
+
+    #[test]
+    fn validate_prompt_rejects_oversized_or_nul() {
+        assert!(validate_prompt("hello").is_ok());
+        assert!(validate_prompt(&"a".repeat(MAX_PROMPT_BYTES)).is_ok());
+        let too_big = validate_prompt(&"a".repeat(MAX_PROMPT_BYTES + 1)).unwrap_err();
+        assert_eq!(too_big.kind(), std::io::ErrorKind::InvalidInput);
+        let has_nul = validate_prompt("hi\0there").unwrap_err();
+        assert_eq!(has_nul.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

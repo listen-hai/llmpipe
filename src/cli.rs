@@ -158,6 +158,18 @@ pub fn parse(v: &Value) -> Vec<Out> {
                 }
             }
         }
+        Some("assistant") => {
+            if let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) {
+                if blocks.iter().any(|b| {
+                    matches!(
+                        b.get("type").and_then(Value::as_str),
+                        Some("tool_use" | "server_tool_use")
+                    )
+                }) {
+                    out.push(Out::Refused("claude attempted native tool_use".into()));
+                }
+            }
+        }
         Some("result") => {
             meter(v);
             if let Some(u) = v.get("usage") {
@@ -254,6 +266,16 @@ mod tests {
                 r#"{{"type":"stream_event","event":{{"type":"content_block_start","index":0,"content_block":{{"type":"{ok}"}}}}}}"#
             );
             assert_eq!(p(&line), vec![], "{ok}");
+        }
+        for kind in ["tool_use", "server_tool_use"] {
+            let line = format!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"hi"}},{{"type":"{kind}","id":"t1","name":"Bash"}}]}}}}"#
+            );
+            assert_eq!(
+                p(&line),
+                vec![Out::Refused("claude attempted native tool_use".into())],
+                "assistant {kind}"
+            );
         }
     }
 

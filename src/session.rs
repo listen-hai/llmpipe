@@ -169,6 +169,13 @@ fn finalize_fp(h: Sha256) -> String {
     format!("{}-{}-{}-{}-{}", x(0, 4), x(4, 6), x(6, 8), x(8, 10), x(10, 16))
 }
 
+fn finalize_completed_fp(mut h: Sha256) -> String {
+    // Domain-separate completed turns from raw request fingerprints so an
+    // uncommitted transcript can never collide with a committed resume alias.
+    h.update([1]);
+    finalize_fp(h)
+}
+
 /// A conversation state is identified by everything that shaped it: the
 /// messages so far, the tools on offer, and the model (each model caches
 /// separately). Rendered as a UUID because that is what `--session-id` takes.
@@ -268,31 +275,48 @@ fn exists(cwd: &str, sid: &str) -> bool {
     transcript(cwd, sid).exists()
 }
 
-#[cfg(test)]
-pub fn plan(messages: &[Value], tools: &[Value], model: &str, cwd: &str) -> Plan {
-    plan_rendered(messages, messages, tools, model, cwd)
+fn claude_completed() -> &'static Mutex<HashMap<String, String>> {
+    static CLAUDE_COMPLETED: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    CLAUDE_COMPLETED.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub fn plan_rendered(
+#[cfg(test)]
+pub fn plan(messages: &[Value], tools: &[Value], model: &str, cwd: &str) -> Plan {
+    let state_hasher = fingerprint_state(messages, tools, model);
+    plan_rendered_with_state(messages, messages, tools, model, cwd, state_hasher)
+}
+
+fn plan_rendered_with_state(
     raw_messages: &[Value],
     rendered_messages: &[Value],
     tools: &[Value],
     model: &str,
     cwd: &str,
+    state_hasher: Sha256,
 ) -> Plan {
     debug_assert_eq!(raw_messages.len(), rendered_messages.len());
-    let sid = fingerprint(raw_messages, tools, model);
+    let sid = finalize_fp(state_hasher);
 
-    // Walk back from the newest message looking for a prefix we have already
-    // served. Longest match first: it sends the least and reads the most cache.
-    // The lower bound is 1: forking off the empty-prefix session would put every
-    // single-message request downstream of whatever the first such request said.
+    // Walk back from the newest message looking for a committed assistant turn
+    // we have already served. Longest match first: it sends the least and reads
+    // the most cache. Only prefixes ending in an assistant turn can match a
+    // committed session, so aborted/in-flight transcripts are never reused and
+    // edited assistant turns cleanly miss and replay fresh.
     let lo = raw_messages.len().saturating_sub(MAX_LOOKBACK).max(1);
     for k in (lo..raw_messages.len()).rev() {
-        let parent = fingerprint(&raw_messages[..k], tools, model);
-        if !exists(cwd, &parent) {
+        if raw_messages[k - 1].get("role").and_then(Value::as_str) != Some("assistant") {
             continue;
         }
+        let completed_fp = finalize_completed_fp(fingerprint_state(&raw_messages[..k], tools, model));
+        let mapped = {
+            let map = claude_completed().lock().unwrap_or_else(|e| e.into_inner());
+            map.get(&completed_fp).cloned()
+        };
+        let parent = match mapped {
+            Some(mapped_sid) if exists(cwd, &mapped_sid) => mapped_sid,
+            _ if exists(cwd, &completed_fp) => completed_fp,
+            _ => continue,
+        };
         let delta = crate::transcript::render(&rendered_messages[k..]);
         // A match that produces no delta would resume and send nothing — the
         // model answers with the user's actual input missing, and it looks like
@@ -313,12 +337,47 @@ fn reserved_claude_sids() -> &'static Mutex<HashSet<String>> {
 
 /// RAII reservation for an in-flight Claude `--session-id`. Released when `Proc`
 /// drops so concurrent identical requests cannot race onto the same transcript file.
+/// On clean completion, `commit(Some(assistant_msg))` records the completed-turn
+/// fingerprint so `Drop` publishes the alias after the child process group is
+/// torn down.
 pub struct ClaudeSidGuard {
     sid: String,
+    cwd: String,
+    state_hasher: Sha256,
+    commit_fp: Option<String>,
+}
+
+impl ClaudeSidGuard {
+    /// Mark this Claude turn cleanly completed with the delivered assistant
+    /// message. If `assistant_msg` is `None`, the turn is not committed so
+    /// empty/failed runs are never resumable.
+    pub fn commit(&mut self, assistant_msg: Option<&Value>) {
+        if let Some(msg) = assistant_msg {
+            let mut h = self.state_hasher.clone();
+            update_message(&mut h, msg);
+            self.commit_fp = Some(finalize_completed_fp(h));
+        }
+    }
 }
 
 impl Drop for ClaudeSidGuard {
     fn drop(&mut self) {
+        if let Some(completed_fp) = &self.commit_fp {
+            let src = transcript(&self.cwd, &self.sid);
+            let dst = transcript(&self.cwd, completed_fp);
+            if completed_fp != &self.sid && src.exists() && !dst.exists() {
+                if std::fs::hard_link(&src, &dst).is_err() {
+                    let _ = std::fs::copy(&src, &dst);
+                }
+            }
+            let mut map = claude_completed().lock().unwrap_or_else(|e| e.into_inner());
+            if !map.contains_key(completed_fp) && map.len() >= MAX_CACHED_THREADS {
+                if let Some(evict) = map.keys().next().cloned() {
+                    map.remove(&evict);
+                }
+            }
+            map.insert(completed_fp.clone(), self.sid.clone());
+        }
         let mut reserved = reserved_claude_sids().lock().unwrap_or_else(|e| e.into_inner());
         reserved.remove(&self.sid);
     }
@@ -342,12 +401,16 @@ pub fn plan_free_rendered(
     model: &str,
     cwd: &str,
 ) -> (Plan, ClaudeSidGuard) {
-    let mut p = plan_rendered(raw_messages, rendered_messages, tools, model, cwd);
+    let state_hasher = fingerprint_state(raw_messages, tools, model);
+    let mut p = plan_rendered_with_state(raw_messages, rendered_messages, tools, model, cwd, state_hasher.clone());
     let mut reserved = reserved_claude_sids().lock().unwrap_or_else(|e| e.into_inner());
     let base = p.sid().to_string();
     if !exists(cwd, &base) && !reserved.contains(&base) {
         reserved.insert(base.clone());
-        return (p, ClaudeSidGuard { sid: base });
+        return (
+            p,
+            ClaudeSidGuard { sid: base, cwd: cwd.to_string(), state_hasher, commit_fp: None },
+        );
     }
     for n in 1..=u16::MAX {
         // Vary the last group, keeping the shape --session-id requires.
@@ -357,11 +420,17 @@ pub fn plan_free_rendered(
             match &mut p {
                 Plan::Fresh { sid, .. } | Plan::Fork { sid, .. } => *sid = cand.clone(),
             }
-            return (p, ClaudeSidGuard { sid: cand });
+            return (
+                p,
+                ClaudeSidGuard { sid: cand, cwd: cwd.to_string(), state_hasher, commit_fp: None },
+            );
         }
     }
     reserved.insert(base.clone());
-    (p, ClaudeSidGuard { sid: base })
+    (
+        p,
+        ClaudeSidGuard { sid: base, cwd: cwd.to_string(), state_hasher, commit_fp: None },
+    )
 }
 
 /// In-memory prefix-to-thread cache for CLIs that resume in place (no fork).
@@ -718,6 +787,121 @@ mod collision {
             Plan::Fresh { .. } => {}
             Plan::Fork { parent, .. } => assert_ne!(parent, empty),
         }
+    }
+
+    #[test]
+    fn claude_committed_turn_resumes_with_only_user_delta_and_survives_restart() {
+        let dir = std::env::temp_dir().join(format!("llmpipe-claude-commit-{}", uuid::Uuid::new_v4().simple()));
+        let cwd = dir.to_str().unwrap();
+        let pdir = project_dir(cwd);
+        std::fs::create_dir_all(&pdir).unwrap();
+
+        let u1 = json!({"role": "user", "content": "turn 1 question"});
+        let a1 = json!({"role": "assistant", "content": "turn 1 answer"});
+        let u2 = json!({"role": "user", "content": "turn 2 follow up"});
+
+        let (p1, mut g1) = plan_free(&[u1.clone()], &[], "sonnet#", cwd);
+        let sid1 = p1.sid().to_string();
+        assert!(matches!(p1, Plan::Fresh { .. }));
+        // Simulate claude writing {sid1}.jsonl on disk.
+        std::fs::write(transcript(cwd, &sid1), "{\"type\":\"assistant\"}\n").unwrap();
+        g1.commit(Some(&a1));
+        drop(g1);
+
+        // Turn 2: [u1, a1, u2] matches k=2 and sends ONLY [u2].
+        let turn2 = vec![u1.clone(), a1.clone(), u2.clone()];
+        let (p2, _g2) = plan_free(&turn2, &[], "sonnet#", cwd);
+        match p2 {
+            Plan::Fork { parent, delta, from, .. } => {
+                assert_eq!(parent, sid1);
+                assert_eq!(from, 2);
+                assert!(delta.contains("turn 2 follow up"));
+                assert!(!delta.contains("turn 1 answer"), "assistant reply was duplicated in delta");
+                assert!(!delta.contains("turn 1 question"));
+            }
+            Plan::Fresh { .. } => panic!("expected Fork after committed assistant turn"),
+        }
+
+        // Simulate a daemon restart by clearing the in-memory completed map:
+        // the hardlinked {completed_fp}.jsonl on disk must still allow a hit.
+        let completed_fp = finalize_completed_fp(fingerprint_state(&[u1, a1], &[], "sonnet#"));
+        {
+            let mut map = claude_completed().lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&completed_fp);
+        }
+        assert!(transcript(cwd, &completed_fp).exists(), "hardlinked completed transcript missing");
+        let (p2_restart, _g2_restart) = plan_free(&turn2, &[], "sonnet#", cwd);
+        match p2_restart {
+            Plan::Fork { parent, delta, from, .. } => {
+                assert_eq!(parent, completed_fp);
+                assert_eq!(from, 2);
+                assert!(delta.contains("turn 2 follow up"));
+                assert!(!delta.contains("turn 1 answer"));
+            }
+            Plan::Fresh { .. } => panic!("expected Fork via disk hardlink after restart"),
+        }
+
+        std::fs::remove_dir_all(&pdir).ok();
+    }
+
+    #[test]
+    fn claude_edited_assistant_turn_misses_and_replays_fresh() {
+        let dir = std::env::temp_dir().join(format!("llmpipe-claude-edited-{}", uuid::Uuid::new_v4().simple()));
+        let cwd = dir.to_str().unwrap();
+        let pdir = project_dir(cwd);
+        std::fs::create_dir_all(&pdir).unwrap();
+
+        let u1 = json!({"role": "user", "content": "hello"});
+        let a1 = json!({"role": "assistant", "content": "original assistant reply"});
+        let a1_edited = json!({"role": "assistant", "content": "edited assistant reply"});
+        let u2 = json!({"role": "user", "content": "next question"});
+
+        let (p1, mut g1) = plan_free(&[u1.clone()], &[], "sonnet#", cwd);
+        std::fs::write(transcript(cwd, p1.sid()), "{}\n").unwrap();
+        g1.commit(Some(&a1));
+        drop(g1);
+
+        let edited_turn2 = vec![u1, a1_edited, u2];
+        let (p2, _g2) = plan_free(&edited_turn2, &[], "sonnet#", cwd);
+        match p2 {
+            Plan::Fresh { prompt, .. } => {
+                assert!(prompt.contains("hello"));
+                assert!(prompt.contains("edited assistant reply"));
+                assert!(prompt.contains("next question"));
+            }
+            Plan::Fork { .. } => panic!("edited assistant turn must not resume stale session"),
+        }
+
+        std::fs::remove_dir_all(&pdir).ok();
+    }
+
+    #[test]
+    fn claude_uncommitted_transcript_is_never_reused_as_parent() {
+        let dir = std::env::temp_dir().join(format!("llmpipe-claude-uncommitted-{}", uuid::Uuid::new_v4().simple()));
+        let cwd = dir.to_str().unwrap();
+        let pdir = project_dir(cwd);
+        std::fs::create_dir_all(&pdir).unwrap();
+
+        let u1 = json!({"role": "user", "content": "aborted turn"});
+        let a1 = json!({"role": "assistant", "content": "partial reply"});
+        let u2 = json!({"role": "user", "content": "retry"});
+
+        // Turn 1 writes a transcript on disk, then aborts without calling commit.
+        let (p1, g1) = plan_free(&[u1.clone()], &[], "sonnet#", cwd);
+        std::fs::write(transcript(cwd, p1.sid()), "{}\n").unwrap();
+        drop(g1);
+
+        // Even if a request ending in an assistant turn aborts on disk, its raw
+        // sid is domain-separated from completed_fp so it can never be matched.
+        let (p_aborted_asst, g_aborted_asst) = plan_free(&[u1.clone(), a1.clone()], &[], "sonnet#", cwd);
+        std::fs::write(transcript(cwd, p_aborted_asst.sid()), "{}\n").unwrap();
+        drop(g_aborted_asst);
+
+        let turn2 = vec![u1, a1, u2];
+        let (p2, _g2) = plan_free(&turn2, &[], "sonnet#", cwd);
+        assert!(matches!(p2, Plan::Fresh { .. }), "uncommitted transcript was reused as parent");
+
+        std::fs::remove_dir_all(&pdir).ok();
     }
 }
 

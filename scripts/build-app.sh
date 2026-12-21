@@ -43,6 +43,8 @@ chmod +x "$MACOS_DIR/LLMPipeBar"
 cp "$RUST_BIN" "$RESOURCES_DIR/llmpipe"
 chmod +x "$RESOURCES_DIR/llmpipe"
 
+cp "$REPO_ROOT/LICENSE" "$RESOURCES_DIR/LICENSE"
+
 cat > "$CONTENTS_DIR/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -75,6 +77,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
 PLIST
 
 echo "Signing $APP_DIR (ad-hoc)..."
-codesign --force --deep --sign - "$APP_DIR"
+codesign --force --sign - "$RESOURCES_DIR/llmpipe"
+codesign --force --sign - "$APP_DIR"
 
 echo "Built: $APP_DIR"

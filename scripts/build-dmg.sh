@@ -16,6 +16,7 @@ STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
 cp -R "$REPO_ROOT/dist/LLMPipeBar.app" "$STAGE/LLMPipeBar.app"
+cp "$REPO_ROOT/LICENSE" "$STAGE/LICENSE"
 ln -s /Applications "$STAGE/Applications"
 
 rm -f "$DMG_PATH" "$SHA_PATH"

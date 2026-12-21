@@ -284,6 +284,9 @@ pub async fn chat(
 
     let (mut child, prompt) = match backend.spawn(model, messages, &prepared, &tools, effort, &state) {
         Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+            return err(StatusCode::BAD_REQUEST, &e.to_string(), "context_length_exceeded");
+        }
         Err(e) => return err(StatusCode::BAD_GATEWAY, &format!("spawn failed: {e}"), "spawn_failed"),
     };
     let started = std::time::Instant::now();

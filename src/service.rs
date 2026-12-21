@@ -327,7 +327,7 @@ fn expand_home(path: &str, user_home: &str) -> std::path::PathBuf {
 
 /// Guard against touching the user's personal `~/.codex` if `LLMPIPE_CODEX_HOME`
 /// was pointed at it.
-fn is_personal_codex_home(codex_home: &str, user_home: &str) -> bool {
+pub(crate) fn is_personal_codex_home(codex_home: &str, user_home: &str) -> bool {
     let expanded = expand_home(codex_home, user_home);
     let personal = std::path::Path::new(user_home).join(".codex");
     normalize_path(&expanded) == normalize_path(&personal)
@@ -336,7 +336,7 @@ fn is_personal_codex_home(codex_home: &str, user_home: &str) -> bool {
 /// True only when `path` resolves strictly inside `{user_home}/.llmpipe/`.
 /// Prevents `uninstall` and `reset` from recursively deleting arbitrary custom
 /// directories such as `$HOME`, `/tmp`, or `~/.codex`.
-fn is_managed_llmpipe_dir(path: &str, user_home: &str) -> bool {
+pub(crate) fn is_managed_llmpipe_dir(path: &str, user_home: &str) -> bool {
     let resolved = normalize_path(&expand_home(path, user_home));
     let root = normalize_path(&std::path::Path::new(user_home).join(".llmpipe"));
     resolved.starts_with(&root) && resolved != root
@@ -464,32 +464,57 @@ pub fn reset() -> Result<(), String> {
         sys::stop()?;
     }
     let h = home();
+    let mut errors: Vec<String> = Vec::new();
+
     let claude_projects = std::path::Path::new(&crate::session::config_dir()).join("projects");
-    if clear_dir(&claude_projects)? {
-        println!("cleared {}", claude_projects.display());
+    match clear_dir(&claude_projects) {
+        Ok(true) => println!("cleared {}", claude_projects.display()),
+        Ok(false) => {}
+        Err(e) => errors.push(e),
     }
+
     let codex_home = crate::codex::home();
     if is_managed_llmpipe_dir(&codex_home, &h) {
         let codex_sessions = std::path::Path::new(&codex_home).join("sessions");
-        if clear_dir(&codex_sessions)? {
-            println!("cleared {}", codex_sessions.display());
+        match clear_dir(&codex_sessions) {
+            Ok(true) => println!("cleared {}", codex_sessions.display()),
+            Ok(false) => {}
+            Err(e) => errors.push(e),
         }
     } else {
         println!("skipped {codex_home}/sessions (outside ~/.llmpipe/)");
     }
+
     let cwd = std::path::PathBuf::from(format!("{h}/.llmpipe/cwd"));
-    if clear_dir(&cwd)? {
-        std::fs::create_dir_all(&cwd)
-            .map_err(|e| format!("failed to recreate {}: {e}", cwd.display()))?;
-        println!("cleared {}", cwd.display());
+    match clear_dir(&cwd) {
+        Ok(true) => {
+            if let Err(e) = std::fs::create_dir_all(&cwd) {
+                errors.push(format!("failed to recreate {}: {e}", cwd.display()));
+            } else {
+                println!("cleared {}", cwd.display());
+            }
+        }
+        Ok(false) => {}
+        Err(e) => errors.push(e),
     }
-    let freed = truncate_log()?;
-    println!("log: freed {}", human(freed));
+
+    match truncate_log() {
+        Ok(freed) => println!("log: freed {}", human(freed)),
+        Err(e) => errors.push(e),
+    }
+
     if was_running {
-        sys::start()?;
-        println!("restarted");
+        match sys::start() {
+            Ok(()) => println!("restarted"),
+            Err(e) => errors.push(format!("failed to restart: {e}")),
+        }
     }
-    Ok(())
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 /// `llmpipe clean` — reclaim what the daemon leaves behind, without touching

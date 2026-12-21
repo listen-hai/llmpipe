@@ -163,9 +163,12 @@ async fn serve() {
         println!("swept {swept} cold transcripts");
     }
     if let Some(ref c) = codex {
-        let codex_swept = session::sweep_dir(std::path::Path::new(&c.home).join("sessions").as_path(), keep);
-        if codex_swept > 0 {
-            println!("swept {codex_swept} cold codex sessions");
+        let user_home = std::env::var("HOME").unwrap_or_default();
+        if !user_home.is_empty() && service::is_managed_llmpipe_dir(&c.home, &user_home) {
+            let codex_swept = session::sweep_dir(std::path::Path::new(&c.home).join("sessions").as_path(), keep);
+            if codex_swept > 0 {
+                println!("swept {codex_swept} cold codex sessions");
+            }
         }
     }
 

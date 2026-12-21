@@ -33,6 +33,14 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Verify tag matches Cargo.toml version
+        run: |
+          VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ "$GITHUB_REF_NAME" != "v${VERSION}" ]; then
+            echo "error: tag $GITHUB_REF_NAME does not match Cargo.toml version v${VERSION}" >&2
+            exit 1
+          fi
+
       - name: Build macOS app & DMG
         run: ./scripts/build-dmg.sh
 

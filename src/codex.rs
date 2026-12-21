@@ -147,6 +147,11 @@ async fn run_probe_cmd(home: &str, args: &[&str]) -> std::io::Result<Output> {
 /// binary runs, and build a trimmed model catalog when possible.
 pub async fn probe() -> Option<CodexEnv> {
     let home = home();
+    let user_home = std::env::var("HOME").unwrap_or_default();
+    if !user_home.is_empty() && crate::service::is_personal_codex_home(&home, &user_home) {
+        eprintln!("refusing to use personal ~/.codex as LLMPIPE_CODEX_HOME; codex/ models disabled");
+        return None;
+    }
     let framing = format!("{home}/llmpipe-framing.md");
     let ready = std::fs::create_dir_all(&home)
         .and_then(|_| std::fs::write(&framing, crate::transcript::SYSTEM_PROMPT));

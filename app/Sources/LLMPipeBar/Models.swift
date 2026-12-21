@@ -11,13 +11,23 @@ struct QuotaWindow: Equatable, Sendable {
     }
 }
 
-struct BackendQuota: Equatable, Sendable {
+struct QuotaGroup: Equatable, Sendable, Identifiable {
+    let id: String
+    let title: String?
     let fiveHour: QuotaWindow?
     let weekly: QuotaWindow?
-    let planType: String?
 
     var isEmpty: Bool {
         fiveHour == nil && weekly == nil
+    }
+}
+
+struct BackendQuota: Equatable, Sendable {
+    let groups: [QuotaGroup]
+    let planType: String?
+
+    var isEmpty: Bool {
+        groups.allSatisfy(\.isEmpty)
     }
 }
 
@@ -44,8 +54,8 @@ struct GatewayStatus: Equatable, Sendable {
                 .init(codingPath: [], debugDescription: "Root /status payload is not a JSON object")
             )
         }
-        let port = intValue(root["port"]) ?? 42069
-        let maxConcurrent = intValue(root["max_concurrent"]) ?? 4
+        let port = intValue(root["port"]) ?? GatewayConfig.defaultPort
+        let maxConcurrent = intValue(root["max_concurrent"]) ?? GatewayConfig.defaultMaxConcurrent
         let backends = root["backends"] as? [String: Any] ?? [:]
 
         let claude = parseBackend(backends["claude"] as? [String: Any], kind: .claude, defaultMax: maxConcurrent)
@@ -129,9 +139,9 @@ struct GatewayStatus: Equatable, Sendable {
             firstDict(in: windows, keys: ["7d", "weekly", "7_day", "seven_day", "sevenDay", "secondary"])
         ) ?? parseFlatWindow(raw, prefix: "weekly")
 
-        let planType = raw["plan_type"] as? String
-        let quota = BackendQuota(fiveHour: fiveHour, weekly: weekly, planType: planType)
-        return quota.isEmpty ? nil : quota
+        let group = QuotaGroup(id: "default", title: nil, fiveHour: fiveHour, weekly: weekly)
+        guard !group.isEmpty else { return nil }
+        return BackendQuota(groups: [group], planType: raw["plan_type"] as? String)
     }
 
     private static func parseUnifiedWindow(_ win: [String: Any]?) -> QuotaWindow? {
@@ -154,26 +164,34 @@ struct GatewayStatus: Equatable, Sendable {
 
     /// Parses Codex flat quota (`five_hour_remaining_percent`, `weekly_remaining_percent`, etc.).
     private static func parseFlatQuota(_ raw: [String: Any]) -> BackendQuota? {
-        let fiveHour = parseFlatWindow(raw, prefix: "five_hour")
-        let weekly = parseFlatWindow(raw, prefix: "weekly")
-        let planType = raw["plan_type"] as? String
-        let quota = BackendQuota(fiveHour: fiveHour, weekly: weekly, planType: planType)
-        return quota.isEmpty ? nil : quota
+        guard let group = parseFlatGroup(raw, id: "default", title: nil) else { return nil }
+        return BackendQuota(groups: [group], planType: raw["plan_type"] as? String)
     }
 
-    /// Parses Agy quota (`{"gemini": {...}, "claude_gpt": {...}}` or flat).
+    /// Parses Agy quota (`{"gemini": {...}, "claude_gpt": {...}}` or flat),
+    /// preserving both `gemini` and `claude_gpt` groups when present.
     private static func parseAgyQuota(_ raw: [String: Any]) -> BackendQuota? {
+        var groups: [QuotaGroup] = []
         if let gemini = raw["gemini"] as? [String: Any],
-           let parsed = parseFlatQuota(gemini) {
-            return parsed
+           let group = parseFlatGroup(gemini, id: "gemini", title: "Gemini") {
+            groups.append(group)
         }
-        if let flat = parseFlatQuota(raw) {
-            return flat
+        if let claudeGpt = raw["claude_gpt"] as? [String: Any],
+           let group = parseFlatGroup(claudeGpt, id: "claude_gpt", title: "Claude / GPT") {
+            groups.append(group)
         }
-        if let claudeGpt = raw["claude_gpt"] as? [String: Any] {
-            return parseFlatQuota(claudeGpt)
+        if groups.isEmpty, let flat = parseFlatGroup(raw, id: "default", title: nil) {
+            groups.append(flat)
         }
-        return nil
+        guard !groups.isEmpty else { return nil }
+        return BackendQuota(groups: groups, planType: raw["plan_type"] as? String)
+    }
+
+    private static func parseFlatGroup(_ raw: [String: Any], id: String, title: String?) -> QuotaGroup? {
+        let fiveHour = parseFlatWindow(raw, prefix: "five_hour")
+        let weekly = parseFlatWindow(raw, prefix: "weekly")
+        let group = QuotaGroup(id: id, title: title, fiveHour: fiveHour, weekly: weekly)
+        return group.isEmpty ? nil : group
     }
 
     private static func parseFlatWindow(_ dict: [String: Any], prefix: String) -> QuotaWindow? {
@@ -213,12 +231,21 @@ struct GatewayStatus: Equatable, Sendable {
         return nil
     }
 
+    // Valid epoch seconds range: 2000-01-01 to 2200-01-01.
+    private static let minValidEpochSeconds: Double = 946_684_800
+    private static let maxValidEpochSeconds: Double = 7_258_118_400
+
     /// Formats Unix timestamps, ISO-8601 dates, or pre-formatted strings (from `agy usage`).
     static func formatResetTime(_ raw: Any?) -> String? {
         guard let raw, !(raw is NSNull) else { return nil }
 
-        if let num = doubleValue(raw), num > 0 {
+        if let num = doubleValue(raw), num.isFinite, num > 0 {
             let seconds = num > 10_000_000_000 ? num / 1000.0 : num
+            guard seconds.isFinite,
+                  seconds >= minValidEpochSeconds,
+                  seconds <= maxValidEpochSeconds else {
+                return nil
+            }
             return formatFutureDate(Date(timeIntervalSince1970: seconds))
         }
 
@@ -244,12 +271,15 @@ struct GatewayStatus: Equatable, Sendable {
         return plain.date(from: string)
     }
 
-    private static func formatFutureDate(_ date: Date) -> String {
+    private static func formatFutureDate(_ date: Date) -> String? {
         let delta = date.timeIntervalSinceNow
+        guard delta.isFinite else { return nil }
         if delta <= 0 {
             return "now"
         }
-        let totalMinutes = Int(delta / 60)
+        // Cap delta before Int conversion to prevent arithmetic traps on extreme dates.
+        let maxMinutes: Double = 100 * 365 * 24 * 60
+        let totalMinutes = Int(min(delta / 60.0, maxMinutes))
         let days = totalMinutes / (24 * 60)
         let hours = (totalMinutes % (24 * 60)) / 60
         let minutes = totalMinutes % 60
@@ -267,10 +297,10 @@ struct GatewayStatus: Equatable, Sendable {
 // MARK: - Gateway Configuration (LaunchAgent Plist)
 
 struct GatewayConfig: Equatable, Sendable {
-    var port: Int = 42069
-    var maxConcurrent: Int = 4
-    var model: String = "sonnet"
-    var timeoutSecs: Int = 600
+    var port: Int = defaultPort
+    var maxConcurrent: Int = defaultMaxConcurrent
+    var model: String = defaultModel
+    var timeoutSecs: Int = defaultTimeoutSecs
     var codexHome: String = ""
     var agyProject: String = ""
     var token: String = ""
@@ -279,6 +309,7 @@ struct GatewayConfig: Equatable, Sendable {
 
     static let defaultPort = 42069
     static let defaultMaxConcurrent = 4
+    static let maxConcurrentRange = 1...64
     static let defaultModel = "sonnet"
     static let defaultTimeoutSecs = 600
     static let defaultAgyProject = "llmpipe"

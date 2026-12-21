@@ -185,7 +185,7 @@ struct MenuContentView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
                 Button {
-                    controller.errorMessage = nil
+                    controller.clearError()
                 } label: {
                     Image(systemName: "xmark")
                         .font(.caption2)
@@ -354,12 +354,15 @@ struct MenuContentView: View {
                         .font(.caption2)
                         .foregroundColor(.orange)
                 } else if let quota = status.quota, !quota.isEmpty {
-                    VStack(spacing: 4) {
-                        if let fiveHour = quota.fiveHour {
-                            quotaRow(label: "5h", window: fiveHour)
-                        }
-                        if let weekly = quota.weekly {
-                            quotaRow(label: "Weekly", window: weekly)
+                    VStack(spacing: 5) {
+                        ForEach(quota.groups) { group in
+                            let prefix = group.title.map { "\($0) · " } ?? ""
+                            if let fiveHour = group.fiveHour {
+                                quotaRow(label: "\(prefix)5h", window: fiveHour)
+                            }
+                            if let weekly = group.weekly {
+                                quotaRow(label: "\(prefix)Weekly", window: weekly)
+                            }
                         }
                     }
                 } else {
@@ -428,7 +431,7 @@ struct MenuContentView: View {
             VStack(alignment: .leading, spacing: 10) {
                 VStack(spacing: 6) {
                     settingField(label: "Port", text: $portText, placeholder: "42069")
-                    settingField(label: "Max Concurrent", text: $maxConcurrentText, placeholder: "4")
+                    settingField(label: "Max Concurrent", text: $maxConcurrentText, placeholder: "4 (1–64)")
                     settingField(label: "Default Model", text: $modelText, placeholder: "sonnet")
                     settingField(label: "Timeout (s)", text: $timeoutText, placeholder: "600")
                     settingField(label: "Codex Home", text: $codexHomeText, placeholder: "~/.llmpipe/codex")
@@ -558,15 +561,16 @@ struct MenuContentView: View {
 
     private func saveSettings() {
         guard let port = Int(portText.trimmingCharacters(in: .whitespaces)), (1...65535).contains(port) else {
-            controller.errorMessage = "Port must be an integer between 1 and 65535."
+            controller.setCommandError("Port must be an integer between 1 and 65535.")
             return
         }
-        guard let maxConc = Int(maxConcurrentText.trimmingCharacters(in: .whitespaces)), maxConc >= 1 else {
-            controller.errorMessage = "Max Concurrent must be at least 1."
+        guard let maxConc = Int(maxConcurrentText.trimmingCharacters(in: .whitespaces)),
+              GatewayConfig.maxConcurrentRange.contains(maxConc) else {
+            controller.setCommandError("Max Concurrent must be between \(GatewayConfig.maxConcurrentRange.lowerBound) and \(GatewayConfig.maxConcurrentRange.upperBound).")
             return
         }
         guard let timeout = Int(timeoutText.trimmingCharacters(in: .whitespaces)), timeout >= 1 else {
-            controller.errorMessage = "Timeout must be at least 1 second."
+            controller.setCommandError("Timeout must be at least 1 second.")
             return
         }
 

@@ -16,18 +16,22 @@ final class GatewayController: ObservableObject {
 
     private let plistPath: String
     private let logPath: String
+    private let installedBinPath: String
     private let session: URLSession
     private var pollTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
+    private var pollGeneration: UInt64 = 0
+    private var isPollError: Bool = false
 
     init() {
         let home = NSHomeDirectory()
         self.plistPath = "\(home)/Library/LaunchAgents/dev.llmpipe.gateway.plist"
         self.logPath = "\(home)/.llmpipe/llmpipe.log"
+        self.installedBinPath = "\(home)/.local/bin/llmpipe"
 
         let sessionConfig = URLSessionConfiguration.ephemeral
-        sessionConfig.timeoutIntervalForRequest = 3
-        sessionConfig.timeoutIntervalForResource = 5
+        sessionConfig.timeoutIntervalForRequest = 12
+        sessionConfig.timeoutIntervalForResource = 15
         self.session = URLSession(configuration: sessionConfig)
 
         self.canManageLoginItem = Bundle.main.bundleURL.pathExtension == "app"
@@ -63,17 +67,46 @@ final class GatewayController: ObservableObject {
         "http://127.0.0.1:\(activePort)/v1"
     }
 
+    // MARK: - Error Helpers
+
+    func setCommandError(_ message: String) {
+        errorMessage = message
+        isPollError = false
+    }
+
+    func clearError() {
+        errorMessage = nil
+        isPollError = false
+    }
+
+    private func setPollError(_ message: String) {
+        errorMessage = message
+        isPollError = true
+    }
+
+    private func clearPollErrorOnly() {
+        if isPollError {
+            errorMessage = nil
+            isPollError = false
+        }
+    }
+
     // MARK: - Polling & Status
 
     private func startPolling() {
         pollTask?.cancel()
         pollTask = Task { [weak self] in
-            guard let self else { return }
-            await self.refreshStatus()
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(15))
-                if Task.isCancelled { break }
-                await self.refreshStatus()
+                if let controller = self {
+                    await controller.refreshStatus()
+                } else {
+                    break
+                }
+                do {
+                    try await Task.sleep(for: .seconds(15))
+                } catch {
+                    break
+                }
             }
         }
     }
@@ -85,6 +118,9 @@ final class GatewayController: ObservableObject {
     }
 
     func refreshStatus() async {
+        pollGeneration &+= 1
+        let generation = pollGeneration
+
         loadConfig()
         reloadLoginItemStatus()
 
@@ -102,7 +138,7 @@ final class GatewayController: ObservableObject {
 
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
-        request.timeoutInterval = 3
+        request.timeoutInterval = 12
         let token = config.token.trimmingCharacters(in: .whitespacesAndNewlines)
         if !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -110,6 +146,8 @@ final class GatewayController: ObservableObject {
 
         do {
             let (data, response) = try await session.data(for: request)
+            guard generation == pollGeneration else { return }
+
             guard let http = response as? HTTPURLResponse else {
                 connectionState = .stopped
                 lastUpdated = Date()
@@ -119,14 +157,15 @@ final class GatewayController: ObservableObject {
             if http.statusCode == 200 {
                 let status = try GatewayStatus.parse(from: data)
                 connectionState = .running(status)
-                errorMessage = nil
+                clearPollErrorOnly()
             } else if http.statusCode == 401 || http.statusCode == 403 {
                 connectionState = .unauthorized
-                errorMessage = "Gateway rejected Bearer token (HTTP \(http.statusCode))."
+                setPollError("Gateway rejected Bearer token (HTTP \(http.statusCode)).")
             } else {
                 connectionState = .stopped
             }
         } catch {
+            guard generation == pollGeneration else { return }
             connectionState = .stopped
         }
         lastUpdated = Date()
@@ -147,7 +186,7 @@ final class GatewayController: ObservableObject {
             loaded.port = p
         }
         if let m = env["LLMPIPE_MAX_CONCURRENT"].flatMap(Int.init), m > 0 {
-            loaded.maxConcurrent = m
+            loaded.maxConcurrent = min(max(m, GatewayConfig.maxConcurrentRange.lowerBound), GatewayConfig.maxConcurrentRange.upperBound)
         }
         if let model = env["LLMPIPE_MODEL"], !model.isEmpty {
             loaded.model = model
@@ -167,19 +206,22 @@ final class GatewayController: ObservableObject {
     /// Saves updated settings into `dev.llmpipe.gateway.plist`, preserving
     /// `CLAUDE_CODE_OAUTH_TOKEN`, `PATH`, and all other unmanaged keys untouched,
     /// while maintaining `0600` file permissions atomically.
+    /// If restarting the gateway fails after writing, restores the previous plist.
     func saveConfigAndRestart(_ updated: GatewayConfig) async {
         guard (1...65535).contains(updated.port) else {
-            errorMessage = "Port must be between 1 and 65535."
+            setCommandError("Port must be between 1 and 65535.")
             return
         }
-        guard updated.maxConcurrent >= 1 else {
-            errorMessage = "Max concurrent must be at least 1."
+        guard GatewayConfig.maxConcurrentRange.contains(updated.maxConcurrent) else {
+            setCommandError("Max concurrent must be between \(GatewayConfig.maxConcurrentRange.lowerBound) and \(GatewayConfig.maxConcurrentRange.upperBound).")
             return
         }
         guard updated.timeoutSecs >= 1 else {
-            errorMessage = "Timeout must be at least 1 second."
+            setCommandError("Timeout must be at least 1 second.")
             return
         }
+
+        let previousPlistData = FileManager.default.contents(atPath: plistPath)
 
         do {
             try writeUpdatedPlist { dict in
@@ -195,17 +237,29 @@ final class GatewayController: ObservableObject {
 
                 dict["EnvironmentVariables"] = env
                 dict["RunAtLoad"] = updated.runAtLoad
+                dict["KeepAlive"] = updated.runAtLoad
             }
             config = updated
-            errorMessage = nil
+            clearError()
         } catch {
-            errorMessage = "Failed to save plist: \(error.localizedDescription)"
+            setCommandError("Failed to save plist: \(error.localizedDescription)")
             return
         }
 
-        await restartGateway()
-        if errorMessage == nil {
+        let restarted = await runLLMPipeSubcommand("restart", busyLabel: "Restarting gateway...")
+        if restarted {
             showToast("Settings saved and gateway restarted")
+        } else {
+            let restartError = errorMessage ?? "Gateway restart failed."
+            if let previousPlistData {
+                do {
+                    try writeRawPlistData(previousPlistData)
+                    loadConfig()
+                    setCommandError("Restart failed; previous settings restored. \(restartError)")
+                } catch {
+                    setCommandError("Restart failed and could not restore previous plist: \(error.localizedDescription)")
+                }
+            }
         }
     }
 
@@ -214,12 +268,13 @@ final class GatewayController: ObservableObject {
         do {
             try writeUpdatedPlist { dict in
                 dict["RunAtLoad"] = enabled
+                dict["KeepAlive"] = enabled
             }
             config.runAtLoad = enabled
-            errorMessage = nil
+            clearError()
             showToast(enabled ? "Gateway will launch at login" : "Gateway login launch disabled")
         } catch {
-            errorMessage = "Failed to update RunAtLoad: \(error.localizedDescription)"
+            setCommandError("Failed to update RunAtLoad: \(error.localizedDescription)")
         }
     }
 
@@ -259,7 +314,10 @@ final class GatewayController: ObservableObject {
             format: .xml,
             options: 0
         )
+        try writeRawPlistData(xmlData)
+    }
 
+    private func writeRawPlistData(_ xmlData: Data) throws {
         let targetURL = URL(fileURLWithPath: plistPath)
         let dirURL = targetURL.deletingLastPathComponent()
         let tempURL = dirURL.appendingPathComponent(".dev.llmpipe.gateway.plist.\(UUID().uuidString).tmp")
@@ -305,7 +363,7 @@ final class GatewayController: ObservableObject {
 
     func setLaunchBarAtLogin(_ enabled: Bool) {
         guard canManageLoginItem else {
-            errorMessage = "Login item requires running from LLMPipeBar.app bundle."
+            setCommandError("Login item requires running from LLMPipeBar.app bundle.")
             launchBarAtLogin = false
             return
         }
@@ -316,31 +374,31 @@ final class GatewayController: ObservableObject {
                 try SMAppService.mainApp.unregister()
             }
             reloadLoginItemStatus()
-            errorMessage = nil
+            clearError()
             showToast(launchBarAtLogin ? "Menu bar app will launch at login" : "Menu bar app login launch disabled")
         } catch {
             reloadLoginItemStatus()
-            errorMessage = "Login item error: \(error.localizedDescription)"
+            setCommandError("Login item error: \(error.localizedDescription)")
         }
     }
 
     // MARK: - Daemon Actions
 
     func startGateway() async {
-        await runLLMPipeSubcommand("start", busyLabel: "Starting gateway...")
+        _ = await runLLMPipeSubcommand("start", busyLabel: "Starting gateway...")
     }
 
     func stopGateway() async {
-        await runLLMPipeSubcommand("stop", busyLabel: "Stopping gateway...")
+        _ = await runLLMPipeSubcommand("stop", busyLabel: "Stopping gateway...")
     }
 
     func restartGateway() async {
-        await runLLMPipeSubcommand("restart", busyLabel: "Restarting gateway...")
+        _ = await runLLMPipeSubcommand("restart", busyLabel: "Restarting gateway...")
     }
 
     func resetGateway() async {
-        await runLLMPipeSubcommand("reset", busyLabel: "Resetting caches...")
-        if errorMessage == nil {
+        let ok = await runLLMPipeSubcommand("reset", busyLabel: "Resetting caches...")
+        if ok {
             showToast("Caches and logs cleared")
         }
     }
@@ -348,66 +406,102 @@ final class GatewayController: ObservableObject {
     func uninstallGateway() async {
         isBusy = true
         busyMessage = "Uninstalling llmpipe..."
-        errorMessage = nil
+        clearError()
 
-        let result: CommandResult
-        if let ctlPath = findLLMPipeCtl() {
-            result = await Self.runProcess(executable: "/bin/bash", arguments: [ctlPath, "uninstall"])
-        } else if let binPath = findLLMPipeBinary() {
-            result = await Self.runProcess(executable: binPath, arguments: ["uninstall"])
-        } else {
-            isBusy = false
-            busyMessage = nil
-            errorMessage = "Could not find llmpipectl or llmpipe binary."
-            return
+        if let binPath = findLLMPipeBinary(syncBundled: false) {
+            let result = await Self.runProcess(executable: binPath, arguments: ["uninstall"])
+            if result.exitCode != 0 {
+                isBusy = false
+                busyMessage = nil
+                let msg = result.combinedOutput.isEmpty
+                    ? "Uninstall failed (exit \(result.exitCode))."
+                    : result.combinedOutput
+                setCommandError(msg)
+                return
+            }
+        }
+
+        // Remove installed binary and any residual state.
+        let fm = FileManager.default
+        let home = NSHomeDirectory()
+        try? fm.removeItem(atPath: installedBinPath)
+        try? fm.removeItem(atPath: "\(home)/.llmpipe/codex")
+        try? fm.removeItem(atPath: "\(home)/.llmpipe/cwd")
+        try? fm.removeItem(atPath: "\(home)/.llmpipe/codex-framing.md")
+        try? fm.removeItem(atPath: "\(home)/.gemini/config/agents/llmpipe.md")
+        let llmpipeDir = "\(home)/.llmpipe"
+        if let contents = try? fm.contentsOfDirectory(atPath: llmpipeDir), contents.isEmpty {
+            try? fm.removeItem(atPath: llmpipeDir)
+        }
+
+        if canManageLoginItem && SMAppService.mainApp.status == .enabled {
+            try? await SMAppService.mainApp.unregister()
         }
 
         isBusy = false
         busyMessage = nil
-
-        if result.exitCode == 0 {
-            NSApplication.shared.terminate(nil)
-        } else {
-            let msg = result.combinedOutput.isEmpty ? "Uninstall failed (exit \(result.exitCode))." : result.combinedOutput
-            errorMessage = msg
-        }
+        NSApplication.shared.terminate(nil)
     }
 
-    private func runLLMPipeSubcommand(_ subcommand: String, busyLabel: String) async {
-        guard let bin = findLLMPipeBinary() else {
-            errorMessage = "Could not find llmpipe binary. Install llmpipe first."
-            return
+    @discardableResult
+    private func runLLMPipeSubcommand(_ subcommand: String, busyLabel: String) async -> Bool {
+        guard let bin = findLLMPipeBinary(syncBundled: true) else {
+            setCommandError("Could not find llmpipe binary. Install llmpipe first.")
+            return false
         }
 
         isBusy = true
         busyMessage = busyLabel
-        errorMessage = nil
+        clearError()
 
         let result = await Self.runProcess(executable: bin, arguments: [subcommand])
 
         isBusy = false
         busyMessage = nil
 
-        if result.exitCode != 0 {
-            let msg = result.combinedOutput.isEmpty ? "`llmpipe \(subcommand)` failed (exit \(result.exitCode))." : result.combinedOutput
-            errorMessage = msg
+        let succeeded = (result.exitCode == 0)
+        if !succeeded {
+            let msg = result.combinedOutput.isEmpty
+                ? "`llmpipe \(subcommand)` failed (exit \(result.exitCode))."
+                : result.combinedOutput
+            setCommandError(msg)
         }
 
         // Give launchd a brief moment to bind or release the port before polling.
         try? await Task.sleep(for: .milliseconds(350))
         await refreshStatus()
+        return succeeded
     }
 
     // MARK: - Terminal & Utility Actions
 
     func installInTerminal() {
-        if let ctlPath = findLLMPipeCtl() {
-            let cmd = "\(Self.shellQuote(ctlPath)) install"
-            launchInTerminal(command: cmd)
-        } else {
-            let cmd = "echo 'Run ./llmpipectl install from your llmpipe repository directory.'"
-            launchInTerminal(command: cmd)
+        let binPath: String
+        do {
+            if let synced = try syncBundledBinaryIfNeeded() {
+                binPath = synced
+            } else if let existing = findLLMPipeBinary(syncBundled: false) {
+                binPath = existing
+            } else {
+                setCommandError("Bundled llmpipe binary not found. Run from LLMPipeBar.app or install llmpipe into ~/.local/bin.")
+                return
+            }
+        } catch {
+            setCommandError("Failed to prepare llmpipe binary: \(error.localizedDescription)")
+            return
         }
+
+        let quotedBin = Self.shellQuote(binPath)
+        let cmd = """
+        if [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
+          echo "Run \\`claude setup-token\\` in another terminal and paste the token here."
+          read -rsp 'token: ' CLAUDE_CODE_OAUTH_TOKEN
+          echo
+          export CLAUDE_CODE_OAUTH_TOKEN
+        fi
+        \(quotedBin) install
+        """
+        launchInTerminal(command: cmd)
     }
 
     func loginProvider(_ provider: BackendProvider) {
@@ -443,7 +537,8 @@ final class GatewayController: ObservableObject {
     /// Launches a command in Terminal.app via an ephemeral `0700` `.command` script,
     /// avoiding shell injection and AppleScript Automation TCC prompts.
     private func launchInTerminal(command: String) {
-        let scriptURL = FileManager.default.temporaryDirectory
+        let fm = FileManager.default
+        let scriptURL = fm.temporaryDirectory
             .appendingPathComponent("llmpipe-\(UUID().uuidString).command")
         let script = """
         #!/bin/bash
@@ -451,18 +546,36 @@ final class GatewayController: ObservableObject {
         \(command)
         """
 
-        let created = FileManager.default.createFile(
+        let created = fm.createFile(
             atPath: scriptURL.path,
             contents: Data(script.utf8),
             attributes: [.posixPermissions: NSNumber(value: Int16(0o700))]
         )
         guard created else {
-            errorMessage = "Could not create temporary Terminal script."
+            setCommandError("Could not create temporary Terminal script.")
             return
         }
 
-        Task.detached {
-            _ = await Self.runProcess(executable: "/usr/bin/open", arguments: ["-a", "Terminal", scriptURL.path])
+        do {
+            try fm.setAttributes(
+                [.posixPermissions: NSNumber(value: Int16(0o700))],
+                ofItemAtPath: scriptURL.path
+            )
+        } catch {
+            try? fm.removeItem(at: scriptURL)
+            setCommandError("Could not set permissions on temporary Terminal script: \(error.localizedDescription)")
+            return
+        }
+
+        Task { [weak self] in
+            let result = await Self.runProcess(executable: "/usr/bin/open", arguments: ["-a", "Terminal", scriptURL.path])
+            if result.exitCode != 0 {
+                try? FileManager.default.removeItem(at: scriptURL)
+                let msg = result.combinedOutput.isEmpty
+                    ? "Failed to open Terminal (exit \(result.exitCode))."
+                    : result.combinedOutput
+                self?.setCommandError(msg)
+            }
         }
     }
 
@@ -477,9 +590,77 @@ final class GatewayController: ObservableObject {
         }
     }
 
-    // MARK: - Binary & Script Discovery
+    // MARK: - Bundled Binary Sync & Discovery
 
-    private func findLLMPipeBinary() -> String? {
+    private func bundledLLMPipeURL() -> URL? {
+        guard let url = Bundle.main.url(forResource: "llmpipe", withExtension: nil),
+              FileManager.default.isExecutableFile(atPath: url.path) else {
+            return nil
+        }
+        return url
+    }
+
+    /// Copies the bundled `llmpipe` binary atomically to `~/.local/bin/llmpipe` (`0755`)
+    /// whenever `~/.local/bin/llmpipe` is missing or older than the bundled binary.
+    /// Returns `~/.local/bin/llmpipe` when a bundled binary is present, or `nil` otherwise.
+    private func syncBundledBinaryIfNeeded() throws -> String? {
+        guard let bundledURL = bundledLLMPipeURL() else {
+            return nil
+        }
+
+        let fm = FileManager.default
+        let destURL = URL(fileURLWithPath: installedBinPath)
+        let dirURL = destURL.deletingLastPathComponent()
+
+        if !needsBinarySync(bundledURL: bundledURL, installedURL: destURL) {
+            return installedBinPath
+        }
+
+        try fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
+
+        let tempURL = dirURL.appendingPathComponent(".llmpipe.\(UUID().uuidString).tmp")
+        do {
+            try fm.copyItem(at: bundledURL, to: tempURL)
+            try fm.setAttributes(
+                [.posixPermissions: NSNumber(value: Int16(0o755))],
+                ofItemAtPath: tempURL.path
+            )
+            if fm.fileExists(atPath: destURL.path) {
+                _ = try fm.replaceItemAt(destURL, withItemAt: tempURL)
+            } else {
+                try fm.moveItem(at: tempURL, to: destURL)
+            }
+            try fm.setAttributes(
+                [.posixPermissions: NSNumber(value: Int16(0o755))],
+                ofItemAtPath: destURL.path
+            )
+        } catch {
+            try? fm.removeItem(at: tempURL)
+            throw error
+        }
+
+        return installedBinPath
+    }
+
+    private func needsBinarySync(bundledURL: URL, installedURL: URL) -> Bool {
+        let fm = FileManager.default
+        guard fm.isExecutableFile(atPath: installedURL.path) else {
+            return true
+        }
+        guard let bundledAttrs = try? fm.attributesOfItem(atPath: bundledURL.path),
+              let installedAttrs = try? fm.attributesOfItem(atPath: installedURL.path),
+              let bundledDate = bundledAttrs[.modificationDate] as? Date,
+              let installedDate = installedAttrs[.modificationDate] as? Date else {
+            return true
+        }
+        return bundledDate > installedDate
+    }
+
+    private func findLLMPipeBinary(syncBundled: Bool) -> String? {
+        if syncBundled, let synced = try? syncBundledBinaryIfNeeded() {
+            return synced
+        }
+
         let fm = FileManager.default
 
         if let dict = readPlistDictionary(),
@@ -489,9 +670,15 @@ final class GatewayController: ObservableObject {
             return first
         }
 
-        let home = NSHomeDirectory()
+        if fm.isExecutableFile(atPath: installedBinPath) {
+            return installedBinPath
+        }
+
+        if let bundled = bundledLLMPipeURL() {
+            return bundled.path
+        }
+
         var candidates = [
-            "\(home)/.local/bin/llmpipe",
             "/opt/homebrew/bin/llmpipe",
             "/usr/local/bin/llmpipe",
         ]
@@ -500,26 +687,6 @@ final class GatewayController: ObservableObject {
                 candidates.append("\(dir)/llmpipe")
             }
         }
-
-        for path in candidates where fm.isExecutableFile(atPath: path) {
-            return path
-        }
-        return nil
-    }
-
-    private func findLLMPipeCtl() -> String? {
-        let fm = FileManager.default
-        var candidates: [String] = []
-
-        // Walk up from the running bundle/executable (e.g. repo/menubar/dist/LLMPipeBar.app).
-        var dir = Bundle.main.bundleURL.deletingLastPathComponent()
-        for _ in 0..<5 {
-            candidates.append(dir.appendingPathComponent("llmpipectl").path)
-            dir = dir.deletingLastPathComponent()
-        }
-
-        candidates.append("\(fm.currentDirectoryPath)/llmpipectl")
-        candidates.append("\(NSHomeDirectory())/Workspace/llmpipe/llmpipectl")
 
         for path in candidates where fm.isExecutableFile(atPath: path) {
             return path
@@ -546,46 +713,71 @@ final class GatewayController: ObservableObject {
         }
     }
 
+    /// Runs a subprocess while draining stdout and stderr concurrently before waiting
+    /// for exit so a child filling either OS pipe buffer can never deadlock.
     private nonisolated static func runProcess(executable: String, arguments: [String]) async -> CommandResult {
         await Task.detached(priority: .userInitiated) {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = arguments
-
-            // Ensure common user binary locations are in PATH for launchd/app-bundle runs.
-            var env = ProcessInfo.processInfo.environment
-            let home = NSHomeDirectory()
-            let extraPath = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-            env["PATH"] = env["PATH"].map { "\($0):\(extraPath)" } ?? extraPath
-            process.environment = env
-
-            let outPipe = Pipe()
-            let errPipe = Pipe()
-            process.standardOutput = outPipe
-            process.standardError = errPipe
-
-            return await withCheckedContinuation { continuation in
-                process.terminationHandler = { proc in
-                    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                    let stdout = String(data: outData, encoding: .utf8) ?? ""
-                    let stderr = String(data: errData, encoding: .utf8) ?? ""
-                    continuation.resume(returning: CommandResult(
-                        exitCode: proc.terminationStatus,
-                        stdout: stdout,
-                        stderr: stderr
-                    ))
-                }
-                do {
-                    try process.run()
-                } catch {
-                    continuation.resume(returning: CommandResult(
-                        exitCode: -1,
-                        stdout: "",
-                        stderr: error.localizedDescription
-                    ))
-                }
-            }
+            runProcessSync(executable: executable, arguments: arguments)
         }.value
+    }
+
+    private nonisolated static func runProcessSync(executable: String, arguments: [String]) -> CommandResult {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+
+        // Ensure common user binary locations are in PATH for launchd/app-bundle runs.
+        var env = ProcessInfo.processInfo.environment
+        let home = NSHomeDirectory()
+        let extraPath = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        env["PATH"] = env["PATH"].map { "\($0):\(extraPath)" } ?? extraPath
+        process.environment = env
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+
+        do {
+            try process.run()
+        } catch {
+            return CommandResult(
+                exitCode: -1,
+                stdout: "",
+                stderr: error.localizedDescription
+            )
+        }
+
+        final class PipeBox: @unchecked Sendable {
+            var data = Data()
+        }
+        let outBox = PipeBox()
+        let errBox = PipeBox()
+
+        let readQueue = DispatchQueue.global(qos: .userInitiated)
+        let group = DispatchGroup()
+
+        group.enter()
+        readQueue.async {
+            outBox.data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+
+        group.enter()
+        readQueue.async {
+            errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+
+        process.waitUntilExit()
+        group.wait()
+
+        let stdout = String(data: outBox.data, encoding: .utf8) ?? ""
+        let stderr = String(data: errBox.data, encoding: .utf8) ?? ""
+        return CommandResult(
+            exitCode: process.terminationStatus,
+            stdout: stdout,
+            stderr: stderr
+        )
     }
 }

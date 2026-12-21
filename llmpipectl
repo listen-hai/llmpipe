@@ -7,7 +7,7 @@ ROOT="$HOME/.local"   # binary lands in $ROOT/bin, which is what the service uni
 build() {
   command -v cargo >/dev/null \
     || { echo "cargo not found: install Rust (https://rustup.rs), then \`source ~/.cargo/env\`" >&2; exit 1; }
-  cargo install --path . --root "$ROOT" --quiet
+  cargo install --path . --root "$ROOT" --locked --quiet
 }
 
 case "${1:-}" in

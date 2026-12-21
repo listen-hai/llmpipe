@@ -1,213 +1,189 @@
 # llmpipe
 
-Serves an OpenAI-compatible HTTP API backed by your already-authenticated
-`claude` CLI. Local agent frameworks (Hermes, Pi, Antigravity) point at it and
-get a plain model: text in, text or `tool_calls` out, executed by *them*.
+Serves a local OpenAI-compatible HTTP API backed by your already-authenticated
+`claude`, `codex`, and `agy` CLIs. Local agent frameworks (Hermes, Pi,
+Antigravity) point at `http://127.0.0.1:42069/v1` and get a plain model: text
+and multimodal inputs in, text or `tool_calls` out, executed by *them*.
 
-**If you have an `ANTHROPIC_API_KEY`, don't use this.** Calling the API directly
-is faster, cheaper per token, and semantically lossless. llmpipe exists for one
-reason: spending a Claude Code subscription instead of paying per token again.
+**If you have API keys and want to pay per token, don't use this.** Calling
+provider APIs directly is faster and semantically lossless. llmpipe exists for
+one reason: spending existing CLI subscriptions instead of paying per token
+again.
 
-## Session reuse
+## Quick Start
 
-A request whose prefix was served before resumes that session and sends only
-the new messages; anything else replays in full. The session id IS the prefix
-hash, so there is no table to keep in sync — the transcript files under
-`~/.llmpipe/claude/projects` are the index.
+### Option 1: macOS App (DMG — no Rust or repo required)
 
-Measured over 4 turns of a 21K-token conversation: **$0.392 -> $0.031**. After
-the first turn each turn writes ~72 tokens and reads back the whole history.
+1. Download `LLMPipe-<version>-<arch>.dmg` from GitHub Releases and drag
+   `LLMPipeBar.app` to `/Applications`.
+2. Because releases are ad-hoc signed (no Apple Developer notarization), clear
+   macOS quarantine once before first launch:
 
-Resuming forks rather than continuing the parent, because two processes
-resuming one session id interleave into a single transcript and get a synthetic
-"Continue from where you left off." turn injected — silently, exit 0 both times.
+   ```bash
+   xattr -cr /Applications/LLMPipeBar.app
+   open /Applications/LLMPipeBar.app
+   ```
 
-## Run
+3. Click the menu bar icon and select **Install in Terminal**. The bundled
+   `llmpipe` binary is copied to `~/.local/bin/llmpipe`, prompts for your
+   `claude setup-token` subscription token, and registers the LaunchAgent.
+
+### Option 2: Build from Source
+
+Build a self-contained macOS `.app` and `.dmg`:
 
 ```bash
-claude setup-token    # a long-lived subscription token for the daemon's own use
-./llmpipectl install  # cargo install into ~/.local/bin, prompt for the token, register with launchd
+./scripts/build-dmg.sh
+# produces dist/LLMPipeBar.app, dist/LLMPipe-<version>-<arch>.dmg, and .sha256
+```
+
+Or install the CLI/daemon directly (macOS and Linux):
+
+```bash
+claude setup-token    # long-lived subscription token for the daemon's own use
+./llmpipectl install  # cargo install --locked into ~/.local/bin, prompt for token, register service
 llmpipe status
 ```
 
 `./llmpipectl update` rebuilds and restarts; `./llmpipectl uninstall` is a
 one-command full removal (unregisters the service, deletes all llmpipe-owned
 state under `~/.llmpipe/` and `~/.gemini/config/agents/llmpipe.md`, and removes
-the binary). Without the wrapper that is `cargo install --path . --root
-~/.local` followed by `CLAUDE_CODE_OAUTH_TOKEN=<token> llmpipe install`.
-
-The spawned `claude` runs with its own config dir, `~/.llmpipe/claude`, and
-authenticates with that token. It never reads or refreshes the login in your
-`~/.claude`: Anthropic's refresh tokens are single-use, so a daemon sharing your
-interactive login would log it out (or be logged out by it) every 8 hours.
-The token is subscription-scoped, not an API key — it bills the same plan as
-`/login`, it just doesn't rotate. It is the daemon's only credential, so
-`install` refuses to register without one. The mechanism and the incident
-behind it are in AUTH.md.
-
-Upgrading from a version that shared `~/.claude`: the old transcripts under
-`~/.claude/projects/-…--llmpipe-cwd/` are no longer read or swept; delete that
-directory yourself. The old plist has no token, so the first upgrade is
-`./llmpipectl install`, not `update`.
-
-`install` `uninstall` `start` `stop` `restart` `status` `clean` `reset` `serve` — supervision,
-restart-on-crash and logging are launchd's; these subcommands only write the
-plist and call `launchctl`. `serve` runs in the foreground instead.
+the binary). Without the wrapper, run `cargo install --path . --root ~/.local
+--locked` followed by `CLAUDE_CODE_OAUTH_TOKEN=<token> llmpipe install`.
 
 ```bash
-curl localhost:42069/v1/chat/completions -H 'content-type: application/json' \
+curl http://127.0.0.1:42069/v1/chat/completions \
+  -H 'content-type: application/json' \
   -d '{"model":"claude-sonnet-5","messages":[{"role":"user","content":"hi"}]}'
 ```
 
-`install` carries LLMPIPE_TOKEN, LLMPIPE_MAX_CONCURRENT, LLMPIPE_CWD,
-LLMPIPE_MODEL, LLMPIPE_TIMEOUT_SECS, LLMPIPE_CODEX_HOME, LLMPIPE_AGY_PROJECT and
-CLAUDE_CODE_OAUTH_TOKEN from the installing shell into the service unit, along
-with its PATH. The unit — a
-LaunchAgent plist at `~/Library/LaunchAgents/dev.llmpipe.gateway.plist` on
-macOS, a systemd user unit at `~/.config/systemd/user/llmpipe.service` on
-Linux — is what the supervisor reads to start the daemon, and it is the only
-place the token lives, in plain text with mode 0600; keep it out of your shell
-rc or it will also take over your interactive `claude`. `uninstall` deletes the
-unit, which removes the local copy of the token and nothing more: the token
-stays valid server-side for a year from minting. No CLI or API can revoke it;
-that is claude.ai → Settings → Claude Code → revoke, and it is on you after
-`uninstall`.
+## Backends & Model Routing
 
-One request leaves one transcript, and they are the session index rather than
-logs. Cold ones are swept at startup — past the cache TTL a transcript can no
-longer earn a hit, so nothing resumable is touched. `LLMPIPE_KEEP_SESSIONS_SECS`
-sets the cutoff (default 24h).
+| Prefix / Model | CLI Backend | Auth |
+| --- | --- | --- |
+| `claude/<model>` or unprefixed (e.g. `sonnet`, `claude-sonnet-5`) | `claude` | `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token` (isolated `~/.llmpipe/claude`) |
+| `codex/<model>` (e.g. `codex/gpt-5.4`) | `codex` | `CODEX_HOME="$HOME/.llmpipe/codex" codex login` (isolated from `~/.codex`) |
+| `agy/<model>` (e.g. `agy/gemini-3-pro`) | `agy` | `agy login` (isolated via `--project <LLMPIPE_AGY_PROJECT>`, default `llmpipe`) |
 
-`status` also reports whether the plist carries the token; it cannot tell a
-revoked one from a live one, only a request can. `llmpipe clean` empties the
-log and does the same sweep on demand; `llmpipe reset` clears all session
-transcripts (`~/.llmpipe/claude/projects`), codex rollouts
-(`$CODEX_HOME/sessions`, never `~/.codex`), `~/.llmpipe/cwd`, and truncates the
-log while keeping logins, the service unit, and `~/.local/bin/llmpipe` intact.
-`GET /status` (loopback-only, same optional Bearer auth as `/v1/models`) returns
-JSON with `port`, per-backend installation/login/concurrency usage, and
-5h/weekly quota for `claude`, `codex`, and `agy`. `status` reports the size of
-both log and transcripts. `uninstall` removes the log, `~/.llmpipe/claude`, the
-isolated codex home (never `~/.codex`), `~/.llmpipe/cwd`,
-`~/.gemini/config/agents/llmpipe.md`, and `~/.llmpipe` if empty, since nothing
-in them outlives the service.
+- `/v1/models` advertises supported parameters (`tools`, `tool_choice`, `stream`,
+  `reasoning_effort`) and known models, but is not a gate: any model name is
+  forwarded to its routed CLI unchanged. An empty `model` falls back to
+  `LLMPIPE_MODEL` (default `sonnet`).
+- `codex` and `agy` are optional: if their startup `--version` probe fails,
+  requests to `codex/` or `agy/` return `501`.
 
-macOS and Linux — `install` writes a LaunchAgent or a systemd user unit and
-enables it. On Linux, user units stop at logout unless you run
-`loginctl enable-linger $USER`. `serve` runs anywhere.
+## Protocol Features
 
-`LLMPIPE_PORT` (42069) · `LLMPIPE_MAX_CONCURRENT` (4, enforced per backend so a
-busy or wedged backend cannot starve the others) · `LLMPIPE_TOKEN` (bearer
-auth, off by default) · `LLMPIPE_CWD` (`~/.llmpipe/cwd`) · `LLMPIPE_MODEL`
-(`sonnet`, used when a request names no model) · `LLMPIPE_CODEX_HOME`
-(`~/.llmpipe/codex`, isolated `CODEX_HOME` for `codex/` models) ·
-`LLMPIPE_AGY_PROJECT` (`llmpipe`, `--project` name isolating `agy/` conversations)
+- **Session reuse**:
+  - `claude`: A request whose prefix was served before forks that session and
+    sends only the new messages; anything else replays in full. The session id
+    is the prefix hash, so the transcripts under `~/.llmpipe/claude/projects`
+    are the index. Forking avoids concurrent-resume transcript interleaving.
+    Measured over 4 turns of a 21K-token conversation: **$0.392 -> $0.031**.
+  - `codex` and `agy`: In-memory prefix cache (`ThreadCache`) with a concurrency
+    conflict guard that falls back to a fresh run rather than interleaving into
+    an in-flight thread or conversation.
+- **Tool calling & `tool_choice`**:
+  - Tool calls are emitted as `<tool_call>{...}</tool_call>` sentinels and
+    parsed into OpenAI `tool_calls` for the client to execute.
+  - `tool_choice` supports `none` (strips tools), `auto`, `required`, and
+    `{"type": "function", "function": {"name": "..."}}` (filters to the named
+    tool; returns `400` `invalid_tool_choice` if the name is missing or not in
+    `tools`).
+- **Reasoning effort**:
+  - `reasoning_effort` (or OpenRouter-style `reasoning.effort`) accepts `low`,
+    `medium`, `high`, `xhigh`, `max` on `claude` (`--effort`), `none`,
+    `minimal`, `low`, `medium`, `high`, `xhigh`, `max` on `codex`
+    (`-c model_reasoning_effort=...`), and `none`, `low`, `medium`, `high`,
+    `xhigh`, `max` on `agy` (`--effort`). Unsupported values for the routed
+    backend return `400` (`invalid_reasoning_effort`).
+- **Multimodal inputs**:
+  - `messages[].content[]` accepts base64 `data:` URLs (20 MiB decoded cap):
+    - `image_url` (`image/png`, `image/jpeg`, `image/webp`, `image/gif`):
+      forwarded natively to `claude` (`--input-format stream-json`) and `codex`
+      (per-request temp files via `-i`, cleaned up on drop); returns `400`
+      (`unsupported_modality`) on `agy`.
+    - `file`: inlines UTF-8 text files into `<file name="...">...</file>` on all
+      backends, sends PDFs natively to `claude`, and extracts PDF text via
+      `pdftotext` on `codex` and `agy`.
+    - Remote `http(s)://` media URLs, `input_audio`, `video_url`, `input_video`,
+      and unknown part types return `400` (`unsupported_modality`) instead of
+      being silently dropped.
+- **Status & Quota (`GET /status`)**:
+  - Loopback-only endpoint (uses the same optional Bearer token as `/v1/models`)
+    returning JSON with `port`, `max_concurrent`, per-backend installation,
+    login, active concurrency (`in_use`/`max_concurrent`), and 5h/weekly quota
+    windows for `claude`, `codex`, and `agy` (both `gemini` and `claude_gpt`
+    groups).
 
-`LLMPIPE_CWD` is the spawned CLI's working directory, and it stays empty: nothing
-is ever written there. It exists for two properties. Fixed, because the CLI
-buckets transcripts by working directory and session resume only looks in that
-one bucket. Empty, because the CLI reads the working directory as a project —
-CLAUDE.md, `.claude/`, git state, the tree — and all of it would enter the
-model's context. Your home or the config dir would both be scanned; a dedicated
-empty directory scans to nothing. Point it elsewhere if you like, but at
-another empty directory.
+## Daemon, Auth & Maintenance
 
-## Design
+Subcommands: `install` `uninstall` `start` `stop` `restart` `status` `clean`
+`reset` `serve`.
 
-Wrapped as a model, not an agent: `--tools ""` removes Claude Code's own tools
-and a framing system prompt tells it it cannot execute anything. Either alone
-fails — with tools removed but no framing, it hallucinates tool calls and
-fabricates their output.
+- **Auth isolation**: Spawned `claude` runs with `~/.llmpipe/claude` and
+  `CLAUDE_CODE_OAUTH_TOKEN`, never touching your interactive `~/.claude` login
+  (whose refresh tokens are single-use). The service unit — a LaunchAgent plist
+  at `~/Library/LaunchAgents/dev.llmpipe.gateway.plist` on macOS, or a systemd
+  user unit at `~/.config/systemd/user/llmpipe.service` on Linux — stores the
+  token with mode `0600`. See [docs/AUTH.md](docs/AUTH.md) for details.
+- **`llmpipe clean`**: Truncates the log and sweeps cold session transcripts
+  older than `LLMPIPE_KEEP_SESSIONS_SECS` (default 24h).
+- **`llmpipe reset`**: Clears all session transcripts
+  (`~/.llmpipe/claude/projects`), isolated codex rollouts (`$CODEX_HOME/sessions`,
+  never `~/.codex`), `~/.llmpipe/cwd`, and truncates the log while preserving
+  logins, the service unit, and `~/.local/bin/llmpipe`.
+- **`llmpipe uninstall`**: Unregisters the service and deletes the unit, log,
+  `~/.llmpipe/claude`, isolated codex home (never `~/.codex`), `~/.llmpipe/cwd`,
+  `~/.gemini/config/agents/llmpipe.md`, and `~/.llmpipe` if empty. Note that
+  revoking a minted Claude OAuth token server-side is done at `claude.ai ->
+  Settings -> Claude Code -> revoke`.
 
-`codex/<model>` runs `codex exec --json` the same way: `-c
-model_instructions_file` replaces its persona with the same framing, `-c
-model_catalog_json` loads a trimmed catalog generated from `codex debug models`
-with built-in tool metadata stripped, `-c approval_policy="never"` silences
-non-interactive approval warnings, its tool and agent features are `--disable`d,
-and the sandbox is read-only. The hard
-guarantee is the parser, not the flags: any stream item other than
-`agent_message`, `reasoning` or `error` (a `command_execution`, `file_change`,
-`web_search`, ...) kills codex's whole process group, so a command it already
-launched dies with it, and fails the request with
-`agent_action_refused`. Each CLI's output is reduced to one event type
-(`backend::Out`), so streaming, tool-call parsing, usage and errors are shared.
+### Environment Variables
 
-`agy/<model>` runs `agy --output-format stream-json --disable-slash-commands
---project <LLMPIPE_AGY_PROJECT>` (default `llmpipe`) with a dedicated no-tool
-agent definition written at startup (`~/.gemini/config/agents/llmpipe.md`,
-`tools: []`, `commandExecutionPolicy: off`) carrying the same framing prompt. As
-with codex, the parser is fail-closed: any `step_update` outside `user_input`,
-`system_message`, `agent_response` or `thinking` — or any unexpected top-level
-event — kills the process group and fails the request with
-`agent_action_refused`.
+| Variable | Default | Description |
+| --- | --- | --- |
+| `LLMPIPE_PORT` | `42069` | Localhost HTTP bind port |
+| `LLMPIPE_MAX_CONCURRENT` | `4` | Max concurrent requests per backend (isolated so one busy backend cannot starve others) |
+| `LLMPIPE_TOKEN` | *(unset)* | Optional Bearer auth token for `/v1/*` and `/status` |
+| `LLMPIPE_MODEL` | `sonnet` | Default model when request omits `model` |
+| `LLMPIPE_TIMEOUT_SECS` | `600` | Per-request timeout in seconds |
+| `LLMPIPE_KEEP_SESSIONS_SECS` | `86400` | Startup sweep cutoff for cold session transcripts |
+| `LLMPIPE_CWD` | `~/.llmpipe/cwd` | Dedicated empty working directory for spawned CLIs |
+| `LLMPIPE_CODEX_HOME` | `~/.llmpipe/codex` | Isolated `CODEX_HOME` for `codex/` models |
+| `LLMPIPE_AGY_PROJECT` | `llmpipe` | `--project` name isolating `agy/` conversations |
 
-Both `codex/` and `agy/` reuse sessions in place via an in-memory prefix cache
-(`ThreadCache`) with a concurrency conflict guard: if a matching thread or
-conversation is already in flight, concurrent requests fall back to a fresh run
-instead of interleaving into one session. Cold codex rollouts under
-`$CODEX_HOME/sessions` are swept at startup using `LLMPIPE_KEEP_SESSIONS_SECS`.
+## Design & Known Limits
 
-Tool calls come back as `<tool_call>{...}</tool_call>` sentinels and are parsed
-into OpenAI `tool_calls` for the client to execute. Measurements and the
-reasoning behind each choice are in FINDINGS.md.
-
-## Known limits
+Each backend CLI is wrapped strictly as a model, not an agent: built-in tools are
+disabled, a framing prompt instructs the model that it cannot execute actions,
+and `codex`/`agy` parsers fail closed by killing the child process group and
+returning `agent_action_refused` on any unexpected tool/action event. All CLI
+outputs reduce to one shared `backend::Out` event stream.
 
 - `temperature`, `top_p`, `max_tokens`, `stop`, `seed`, `n`, `logprobs` have no
-  CLI equivalent and are ignored; `/v1/models` advertises only what works.
-- `reasoning_effort` (or OpenRouter-style `reasoning.effort`) accepts `low`,
-  `medium`, `high`, `xhigh`, `max` on `claude` (forwarded to `--effort`),
-  `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` on `codex`
-  (forwarded to `-c model_reasoning_effort=...`), and `none`, `low`, `medium`,
-  `high`, `xhigh`, `max` on `agy` (forwarded to `--effort`); any other value
-  for the routed backend returns 400 (`invalid_reasoning_effort`).
-- `/v1/models` is an advertisement, not a gate: a `model` it doesn't list is
-  passed to the CLI unchanged (any alias it knows, any full model id), so a new
-  model needs no change here. A name the CLI rejects comes back as an error
-  rather than a silent fallback; an empty `model` means `LLMPIPE_MODEL`, or
-  `sonnet` if that is unset.
-- Sentinel-parsed tool calls are less reliable than native function calling, and
-  buffer until the closing tag, so a call does not stream incrementally.
-- Multimodal `messages[].content[]` inputs accept base64 `data:` URLs (20 MiB
-  decoded cap): `image_url` (`image/png`, `image/jpeg`, `image/webp`,
-  `image/gif`) is forwarded natively to `claude` (`--input-format stream-json`)
-  and `codex` (per-request temp files via `-i`, cleaned up on drop), and
-  rejected with 400 (`unsupported_modality`) on `agy`; `file` inlines UTF-8
-  text files into `<file name="...">...</file>` on all backends, sends PDFs
-  natively to `claude`, and extracts PDF text via `pdftotext` on `codex` and
-  `agy`. Remote `http(s)://` media URLs, `input_audio`, `video_url`,
-  `input_video`, and unknown part types return 400 (`unsupported_modality`)
-  instead of being silently dropped.
-- `codex/` runs with an isolated `CODEX_HOME` (`LLMPIPE_CODEX_HOME`, default
-  `~/.llmpipe/codex`), separate from your interactive `~/.codex`; authenticate
-  it with `CODEX_HOME="$HOME/.llmpipe/codex" codex login` (or your custom
-  `LLMPIPE_CODEX_HOME` path). Session reuse is in-memory (`ThreadCache`) with
-  cold rollouts swept at startup, on top of ~1.7K tokens of fixed overhead on
-  `gpt-6.2-sol` (codex-cli 0.179.0, after `TRIM` and the trimmed model
-  catalog). Both `codex` and `agy` are optional: if their startup `--version`
-  probe fails, `codex/` or `agy/` models answer 501. Neither reports quota, so
-  their responses carry no `x-llmpipe-quota`. Verified against codex-cli
-  0.179.0; all codex contact is in `src/codex.rs` and all agy contact is in
-  `src/agy.rs`.
-- ~1.3s process floor per request; each `claude` is 200-400MB of node.
-- The CLI is an unversioned contract (`--restricted` already diverges from its
-  own docs). Verified against 2.1.259; all CLI contact is in `src/cli.rs`.
-- Using a subscription to back third-party agent frameworks is a grey area under
-  Anthropic's consumer terms. Read them before relying on this.
+  CLI equivalent and are ignored.
+- Sentinel-parsed tool calls buffer until the closing `</tool_call>` tag, so
+  tool call arguments do not stream incrementally.
+- ~1.3s process floor per request; each `claude` process is 200-400 MB of Node.
+- Upstream CLIs are unversioned contracts; all binary-specific integration is
+  isolated in `src/cli.rs`, `src/codex.rs`, and `src/agy.rs`.
+- Measurements and design rationale are documented in
+  [docs/FINDINGS.md](docs/FINDINGS.md).
+- Using a consumer subscription to back third-party agent frameworks may be a
+  grey area under provider terms of service; review your plan's terms before
+  relying on this.
 
-## Menu Bar App (macOS)
+## Repository Layout
 
-A lightweight native SwiftUI menu bar app (`LLMPipeBar.app`, macOS 13+) controls
-the local gateway (start/stop/restart, port and environment settings, Launch at
-Login, reset/uninstall) and displays live per-backend status and 5h/weekly
-quotas for Claude, Codex, and Agy (Gemini).
+- `src/` — Rust gateway (`backend.rs`, `cli.rs`, `codex.rs`, `agy.rs`,
+  `multimodal.rs`, `transcript.rs`, `sentinel.rs`, `openai.rs`, `session.rs`,
+  `service.rs`)
+- `app/` — macOS SwiftUI menu bar app (`LLMPipeBar`)
+- `scripts/` — `build-app.sh` and `build-dmg.sh`
+- `docs/` — [AUTH.md](docs/AUTH.md) and [FINDINGS.md](docs/FINDINGS.md)
+- `llmpipectl` — source-build install/update/uninstall helper
 
-```bash
-./menubar/build-app.sh && open menubar/dist/LLMPipeBar.app
-```
+## License
 
-## Layout
-
-`backend.rs` the `Out` event type every CLI reduces to · `cli.rs` / `codex.rs` / `agy.rs`
-the only modules touching each binary · `transcript.rs` messages -> prompt
-· `sentinel.rs` incremental tool_call parser · `openai.rs` protocol surface
+[MIT](LICENSE)

@@ -1,21 +1,35 @@
 #!/bin/bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-cd "$SCRIPT_DIR"
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$REPO_ROOT"
 
-echo "Building LLMPipeBar (release)..."
-swift build -c release
-
-BIN_DIR="$(swift build -c release --show-bin-path)"
-BIN_PATH="$BIN_DIR/LLMPipeBar"
-
-if [ ! -x "$BIN_PATH" ]; then
-  echo "error: built binary not found at $BIN_PATH" >&2
+VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+if [ -z "$VERSION" ]; then
+  echo "error: could not parse version from Cargo.toml" >&2
   exit 1
 fi
 
-APP_DIR="$SCRIPT_DIR/dist/LLMPipeBar.app"
+echo "Building llmpipe v${VERSION} (Rust release)..."
+cargo build --release --locked
+
+RUST_BIN="$REPO_ROOT/target/release/llmpipe"
+if [ ! -x "$RUST_BIN" ]; then
+  echo "error: built Rust binary not found at $RUST_BIN" >&2
+  exit 1
+fi
+
+echo "Building LLMPipeBar v${VERSION} (Swift release)..."
+swift build --package-path app -c release
+
+SWIFT_BIN_DIR="$(swift build --package-path app -c release --show-bin-path)"
+SWIFT_BIN="$SWIFT_BIN_DIR/LLMPipeBar"
+if [ ! -x "$SWIFT_BIN" ]; then
+  echo "error: built Swift binary not found at $SWIFT_BIN" >&2
+  exit 1
+fi
+
+APP_DIR="$REPO_ROOT/dist/LLMPipeBar.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
@@ -23,10 +37,13 @@ RESOURCES_DIR="$CONTENTS_DIR/Resources"
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
-cp "$BIN_PATH" "$MACOS_DIR/LLMPipeBar"
+cp "$SWIFT_BIN" "$MACOS_DIR/LLMPipeBar"
 chmod +x "$MACOS_DIR/LLMPipeBar"
 
-cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
+cp "$RUST_BIN" "$RESOURCES_DIR/llmpipe"
+chmod +x "$RESOURCES_DIR/llmpipe"
+
+cat > "$CONTENTS_DIR/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -44,9 +61,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0.0</string>
+  <string>${VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>${VERSION}</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>LSUIElement</key>

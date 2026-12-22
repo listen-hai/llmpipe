@@ -12,6 +12,7 @@ struct MenuContentView: View {
     @State private var maxConcurrentText: String = ""
     @State private var modelText: String = ""
     @State private var timeoutText: String = ""
+    @State private var llmpipeHomeText: String = ""
     @State private var codexHomeText: String = ""
     @State private var agyProjectText: String = ""
     @State private var tokenText: String = ""
@@ -221,14 +222,34 @@ struct MenuContentView: View {
         VStack(spacing: 10) {
             // Daemon controls
             if controller.connectionState == .notInstalled {
-                Button {
-                    controller.installInTerminal()
-                } label: {
-                    Label("Install in Terminal", systemImage: "terminal")
-                        .frame(maxWidth: .infinity)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Text("Data Dir")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .frame(width: 54, alignment: .leading)
+                        TextField("~/.llmpipe", text: $controller.config.llmpipeHome)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                        Button("Choose…") {
+                            controller.chooseDataDir()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    Button {
+                        controller.installInTerminal()
+                    } label: {
+                        Label("Install in Terminal", systemImage: "terminal")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.regular)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.regular)
+                .padding(8)
+                .background(Color.primary.opacity(0.04))
+                .cornerRadius(8)
             } else {
                 HStack(spacing: 8) {
                     if controller.isRunning {
@@ -434,6 +455,25 @@ struct MenuContentView: View {
                     settingField(label: "Max Concurrent", text: $maxConcurrentText, placeholder: "4 (1–64)")
                     settingField(label: "Default Model", text: $modelText, placeholder: "sonnet")
                     settingField(label: "Timeout (s)", text: $timeoutText, placeholder: "600")
+
+                    HStack(spacing: 6) {
+                        Text("Data Root")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .frame(width: 96, alignment: .leading)
+                        TextField("~/.llmpipe", text: $llmpipeHomeText)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                        Button("Choose…") {
+                            controller.chooseDataDir(initialPath: llmpipeHomeText) { chosen in
+                                llmpipeHomeText = chosen
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    .help("LLMPIPE_HOME root directory (default ~/.llmpipe)")
+
                     settingField(label: "Codex Home", text: $codexHomeText, placeholder: "~/.llmpipe/codex")
                     settingField(label: "Agy Project", text: $agyProjectText, placeholder: "llmpipe")
 
@@ -554,6 +594,7 @@ struct MenuContentView: View {
         maxConcurrentText = String(cfg.maxConcurrent)
         modelText = cfg.model
         timeoutText = String(cfg.timeoutSecs)
+        llmpipeHomeText = cfg.llmpipeHome
         codexHomeText = cfg.codexHome
         agyProjectText = cfg.agyProject
         tokenText = cfg.token
@@ -579,6 +620,7 @@ struct MenuContentView: View {
         updated.maxConcurrent = maxConc
         updated.model = modelText.trimmingCharacters(in: .whitespacesAndNewlines)
         updated.timeoutSecs = timeout
+        updated.llmpipeHome = llmpipeHomeText.trimmingCharacters(in: .whitespacesAndNewlines)
         updated.codexHome = codexHomeText.trimmingCharacters(in: .whitespacesAndNewlines)
         updated.agyProject = agyProjectText.trimmingCharacters(in: .whitespacesAndNewlines)
         updated.token = tokenText.trimmingCharacters(in: .whitespacesAndNewlines)

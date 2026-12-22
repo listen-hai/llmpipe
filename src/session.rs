@@ -192,7 +192,7 @@ fn fingerprint(messages: &[Value], tools: &[Value], model: &str) -> String {
 /// the other out), and `uninstall` can remove the whole directory. The CLI
 /// creates it on first run.
 pub fn config_dir() -> String {
-    format!("{}/.llmpipe/claude", std::env::var("HOME").unwrap_or_default())
+    format!("{}/claude", crate::service::data_dir())
 }
 
 /// Claude Code stores transcripts at

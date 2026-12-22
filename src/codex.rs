@@ -27,10 +27,10 @@ pub struct CodexEnv {
     pub sessions: Arc<ThreadCache>,
 }
 
-fn resolve_home(raw: Option<String>, user_home: &str) -> String {
+fn resolve_home(raw: Option<String>, default_root: &str, user_home: &str) -> String {
     let raw = raw
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| format!("{user_home}/.llmpipe/codex"));
+        .unwrap_or_else(|| format!("{default_root}/codex"));
     let expanded = if let Some(rest) = raw.strip_prefix("~/") {
         PathBuf::from(user_home).join(rest)
     } else if raw == "~" {
@@ -47,12 +47,13 @@ fn resolve_home(raw: Option<String>, user_home: &str) -> String {
     }
 }
 
-/// Isolated `CODEX_HOME`: `LLMPIPE_CODEX_HOME` if non-empty, else `~/.llmpipe/codex`.
+/// Isolated `CODEX_HOME`: `LLMPIPE_CODEX_HOME` if non-empty, else `{LLMPIPE_HOME}/codex`.
 /// Expands leading `~/` and resolves to an absolute path so framing, catalog,
 /// and `CODEX_HOME` stay valid after `spawn()` changes the child's working directory.
 pub fn home() -> String {
     let user_home = std::env::var("HOME").unwrap_or_default();
-    resolve_home(std::env::var("LLMPIPE_CODEX_HOME").ok(), &user_home)
+    let data_dir = crate::service::data_dir();
+    resolve_home(std::env::var("LLMPIPE_CODEX_HOME").ok(), &data_dir, &user_home)
 }
 
 /// Features turned off with `--disable`. Each is a tool or agent behavior on by
@@ -605,10 +606,11 @@ not valid json truncated prefix
 
     #[test]
     fn resolve_home_expands_tilde_and_defaults() {
-        assert_eq!(resolve_home(None, "/Users/alice"), "/Users/alice/.llmpipe/codex");
-        assert_eq!(resolve_home(Some(String::new()), "/Users/alice"), "/Users/alice/.llmpipe/codex");
-        assert_eq!(resolve_home(Some("~/my-codex".into()), "/Users/alice"), "/Users/alice/my-codex");
-        assert_eq!(resolve_home(Some("~".into()), "/Users/alice"), "/Users/alice");
-        assert_eq!(resolve_home(Some("/opt/codex".into()), "/Users/alice"), "/opt/codex");
+        assert_eq!(resolve_home(None, "/Users/alice/.llmpipe", "/Users/alice"), "/Users/alice/.llmpipe/codex");
+        assert_eq!(resolve_home(Some(String::new()), "/Users/alice/.llmpipe", "/Users/alice"), "/Users/alice/.llmpipe/codex");
+        assert_eq!(resolve_home(None, "/Volumes/SSD/llmpipe", "/Users/alice"), "/Volumes/SSD/llmpipe/codex");
+        assert_eq!(resolve_home(Some("~/my-codex".into()), "/Users/alice/.llmpipe", "/Users/alice"), "/Users/alice/my-codex");
+        assert_eq!(resolve_home(Some("~".into()), "/Users/alice/.llmpipe", "/Users/alice"), "/Users/alice");
+        assert_eq!(resolve_home(Some("/opt/codex".into()), "/Users/alice/.llmpipe", "/Users/alice"), "/opt/codex");
     }
 }

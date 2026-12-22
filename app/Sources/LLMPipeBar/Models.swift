@@ -301,6 +301,7 @@ struct GatewayConfig: Equatable, Sendable {
     var maxConcurrent: Int = defaultMaxConcurrent
     var model: String = defaultModel
     var timeoutSecs: Int = defaultTimeoutSecs
+    var llmpipeHome: String = ""
     var codexHome: String = ""
     var agyProject: String = ""
     var token: String = ""
@@ -314,10 +315,18 @@ struct GatewayConfig: Equatable, Sendable {
     static let defaultTimeoutSecs = 600
     static let defaultAgyProject = "llmpipe"
 
+    var effectiveDataDir: String {
+        let trimmed = llmpipeHome.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return "\(NSHomeDirectory())/.llmpipe"
+        }
+        return (trimmed as NSString).expandingTildeInPath
+    }
+
     var effectiveCodexHome: String {
         let trimmed = codexHome.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
-            return "\(NSHomeDirectory())/.llmpipe/codex"
+            return "\(effectiveDataDir)/codex"
         }
         return (trimmed as NSString).expandingTildeInPath
     }

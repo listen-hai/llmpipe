@@ -16,7 +16,6 @@ final class GatewayController: ObservableObject {
     @Published var canManageLoginItem: Bool = false
 
     private let plistPath: String
-    private let logPath: String
     private let installedBinPath: String
     private let session: URLSession
     private var pollTask: Task<Void, Never>?
@@ -24,10 +23,13 @@ final class GatewayController: ObservableObject {
     private var pollGeneration: UInt64 = 0
     private var isPollError: Bool = false
 
+    private var logPath: String {
+        "\(config.effectiveDataDir)/llmpipe.log"
+    }
+
     init() {
         let home = NSHomeDirectory()
         self.plistPath = "\(home)/Library/LaunchAgents/dev.llmpipe.gateway.plist"
-        self.logPath = "\(home)/.llmpipe/llmpipe.log"
         self.installedBinPath = "\(home)/.local/bin/llmpipe"
 
         let sessionConfig = URLSessionConfiguration.ephemeral
@@ -176,7 +178,10 @@ final class GatewayController: ObservableObject {
 
     func loadConfig() {
         guard let dict = readPlistDictionary() else {
-            config = GatewayConfig()
+            let pendingHome = config.llmpipeHome
+            var fresh = GatewayConfig()
+            fresh.llmpipeHome = pendingHome
+            config = fresh
             return
         }
 
@@ -195,6 +200,7 @@ final class GatewayController: ObservableObject {
         if let t = (env["LLMPIPE_TIMEOUT_SECS"] as? String).flatMap(Int.init), t > 0 {
             loaded.timeoutSecs = t
         }
+        loaded.llmpipeHome = (env["LLMPIPE_HOME"] as? String) ?? ""
         loaded.codexHome = (env["LLMPIPE_CODEX_HOME"] as? String) ?? ""
         loaded.agyProject = (env["LLMPIPE_AGY_PROJECT"] as? String) ?? ""
         loaded.token = (env["LLMPIPE_TOKEN"] as? String) ?? ""
@@ -223,6 +229,13 @@ final class GatewayController: ObservableObject {
         }
 
         var normalized = updated
+        switch Self.validateDataDir(updated.llmpipeHome) {
+        case .success(let resolvedDataDir):
+            normalized.llmpipeHome = resolvedDataDir
+        case .failure(let validationError):
+            setCommandError(validationError.message)
+            return
+        }
         switch Self.validateCodexHome(updated.codexHome) {
         case .success(let resolvedCodexHome):
             normalized.codexHome = resolvedCodexHome
@@ -234,12 +247,18 @@ final class GatewayController: ObservableObject {
         let previousPlistData = FileManager.default.contents(atPath: plistPath)
 
         do {
+            try FileManager.default.createDirectory(
+                atPath: normalized.effectiveDataDir,
+                withIntermediateDirectories: true
+            )
+            let updatedLogPath = "\(normalized.effectiveDataDir)/llmpipe.log"
             try writeUpdatedPlist { dict in
                 var env = dict["EnvironmentVariables"] as? [String: Any] ?? [:]
                 env["LLMPIPE_PORT"] = String(normalized.port)
                 env["LLMPIPE_MAX_CONCURRENT"] = String(normalized.maxConcurrent)
                 env["LLMPIPE_TIMEOUT_SECS"] = String(normalized.timeoutSecs)
 
+                Self.setOrRemove(&env, key: "LLMPIPE_HOME", value: normalized.llmpipeHome)
                 Self.setOrRemove(&env, key: "LLMPIPE_MODEL", value: normalized.model)
                 Self.setOrRemove(&env, key: "LLMPIPE_CODEX_HOME", value: normalized.codexHome)
                 Self.setOrRemove(&env, key: "LLMPIPE_AGY_PROJECT", value: normalized.agyProject)
@@ -248,6 +267,8 @@ final class GatewayController: ObservableObject {
                 dict["EnvironmentVariables"] = env
                 dict["RunAtLoad"] = normalized.runAtLoad
                 dict["KeepAlive"] = normalized.runAtLoad
+                dict["StandardOutPath"] = updatedLogPath
+                dict["StandardErrorPath"] = updatedLogPath
             }
             config = normalized
             clearError()
@@ -299,6 +320,72 @@ final class GatewayController: ObservableObject {
 
     private struct ValidationError: Error {
         let message: String
+    }
+
+    private static func validateDataDir(_ raw: String) -> Result<String, ValidationError> {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return .success("")
+        }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        guard expanded.hasPrefix("/") else {
+            return .failure(ValidationError(message: "Data directory must be an absolute path (or start with ~/), e.g. /Volumes/SSD/llmpipe."))
+        }
+        let standardized = (expanded as NSString).standardizingPath
+        let homeDir = (NSHomeDirectory() as NSString).standardizingPath
+        let forbidden: Set<String> = [
+            "/",
+            homeDir,
+            ((homeDir as NSString).appendingPathComponent(".codex") as NSString).standardizingPath,
+            ((homeDir as NSString).appendingPathComponent(".claude") as NSString).standardizingPath,
+            ((homeDir as NSString).appendingPathComponent("Desktop") as NSString).standardizingPath,
+            ((homeDir as NSString).appendingPathComponent("Documents") as NSString).standardizingPath,
+            ((homeDir as NSString).appendingPathComponent("Downloads") as NSString).standardizingPath,
+        ]
+        if forbidden.contains(standardized) {
+            return .failure(ValidationError(message: "Data directory cannot be /, your home directory, ~/.codex, ~/.claude, Desktop, Documents, or Downloads."))
+        }
+        return .success(standardized)
+    }
+
+    func chooseDataDir(initialPath: String? = nil, onSelect: ((String) -> Void)? = nil) {
+        let panel = NSOpenPanel()
+        panel.title = "Choose LLMPipe Data Directory"
+        panel.message = "Select a folder (for example on an external drive) for llmpipe state, caches, and logs."
+        panel.prompt = "Select"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+
+        let rawStart = (initialPath?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? initialPath!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : config.effectiveDataDir
+        let expandedStart = (rawStart as NSString).expandingTildeInPath
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: expandedStart, isDirectory: &isDir), isDir.boolValue {
+            panel.directoryURL = URL(fileURLWithPath: expandedStart)
+        } else {
+            let parent = (expandedStart as NSString).deletingLastPathComponent
+            if FileManager.default.fileExists(atPath: parent) {
+                panel.directoryURL = URL(fileURLWithPath: parent)
+            }
+        }
+
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK, let url = panel.url {
+            switch Self.validateDataDir(url.path) {
+            case .success(let validated):
+                clearError()
+                if let onSelect {
+                    onSelect(validated)
+                } else {
+                    config.llmpipeHome = validated
+                }
+            case .failure(let validationError):
+                setCommandError(validationError.message)
+            }
+        }
     }
 
     private static func validateCodexHome(_ raw: String) -> Result<String, ValidationError> {
@@ -449,8 +536,14 @@ final class GatewayController: ObservableObject {
         busyMessage = "Uninstalling llmpipe..."
         clearError()
 
+        let effectiveRoot = config.effectiveDataDir
+        var extraEnv: [String: String] = [:]
+        if case .success(let customHome) = Self.validateDataDir(config.llmpipeHome), !customHome.isEmpty {
+            extraEnv["LLMPIPE_HOME"] = customHome
+        }
+
         if let binPath = findLLMPipeBinary(syncBundled: false) {
-            let result = await Self.runProcess(executable: binPath, arguments: ["uninstall"])
+            let result = await Self.runProcess(executable: binPath, arguments: ["uninstall"], extraEnv: extraEnv)
             if result.exitCode != 0 {
                 isBusy = false
                 busyMessage = nil
@@ -466,13 +559,14 @@ final class GatewayController: ObservableObject {
         let fm = FileManager.default
         let home = NSHomeDirectory()
         try? fm.removeItem(atPath: installedBinPath)
-        try? fm.removeItem(atPath: "\(home)/.llmpipe/codex")
-        try? fm.removeItem(atPath: "\(home)/.llmpipe/cwd")
-        try? fm.removeItem(atPath: "\(home)/.llmpipe/codex-framing.md")
         try? fm.removeItem(atPath: "\(home)/.gemini/config/agents/llmpipe.md")
-        let llmpipeDir = "\(home)/.llmpipe"
-        if let contents = try? fm.contentsOfDirectory(atPath: llmpipeDir), contents.isEmpty {
-            try? fm.removeItem(atPath: llmpipeDir)
+        if case .success(let safeRoot) = Self.validateDataDir(effectiveRoot), !safeRoot.isEmpty {
+            try? fm.removeItem(atPath: "\(safeRoot)/codex")
+            try? fm.removeItem(atPath: "\(safeRoot)/cwd")
+            try? fm.removeItem(atPath: "\(safeRoot)/codex-framing.md")
+            if let contents = try? fm.contentsOfDirectory(atPath: safeRoot), contents.isEmpty {
+                try? fm.removeItem(atPath: safeRoot)
+            }
         }
 
         if canManageLoginItem && SMAppService.mainApp.status == .enabled {
@@ -517,6 +611,15 @@ final class GatewayController: ObservableObject {
     // MARK: - Terminal & Utility Actions
 
     func installInTerminal() {
+        let validatedHome: String
+        switch Self.validateDataDir(config.llmpipeHome) {
+        case .success(let resolved):
+            validatedHome = resolved
+        case .failure(let validationError):
+            setCommandError(validationError.message)
+            return
+        }
+
         let binPath: String
         do {
             if let synced = try syncBundledBinaryIfNeeded() {
@@ -533,6 +636,12 @@ final class GatewayController: ObservableObject {
         }
 
         let quotedBin = Self.shellQuote(binPath)
+        let installLine: String
+        if validatedHome.isEmpty {
+            installLine = "\(quotedBin) install"
+        } else {
+            installLine = "LLMPIPE_HOME=\(Self.shellQuote(validatedHome)) \(quotedBin) install"
+        }
         let cmd = """
         if [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
           echo "Run \\`claude setup-token\\` in another terminal and paste the token here."
@@ -540,7 +649,7 @@ final class GatewayController: ObservableObject {
           echo
           export CLAUDE_CODE_OAUTH_TOKEN
         fi
-        \(quotedBin) install
+        \(installLine)
         """
         launchInTerminal(command: cmd)
     }
@@ -759,13 +868,21 @@ final class GatewayController: ObservableObject {
 
     /// Runs a subprocess while draining stdout and stderr concurrently before waiting
     /// for exit so a child filling either OS pipe buffer can never deadlock.
-    private nonisolated static func runProcess(executable: String, arguments: [String]) async -> CommandResult {
+    private nonisolated static func runProcess(
+        executable: String,
+        arguments: [String],
+        extraEnv: [String: String] = [:]
+    ) async -> CommandResult {
         await Task.detached(priority: .userInitiated) {
-            runProcessSync(executable: executable, arguments: arguments)
+            runProcessSync(executable: executable, arguments: arguments, extraEnv: extraEnv)
         }.value
     }
 
-    private nonisolated static func runProcessSync(executable: String, arguments: [String]) -> CommandResult {
+    private nonisolated static func runProcessSync(
+        executable: String,
+        arguments: [String],
+        extraEnv: [String: String] = [:]
+    ) -> CommandResult {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
@@ -775,6 +892,9 @@ final class GatewayController: ObservableObject {
         let home = NSHomeDirectory()
         let extraPath = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
         env["PATH"] = env["PATH"].map { "\($0):\(extraPath)" } ?? extraPath
+        for (k, v) in extraEnv {
+            env[k] = v
+        }
         process.environment = env
 
         let outPipe = Pipe()

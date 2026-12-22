@@ -67,7 +67,6 @@ pub struct State {
 fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_else(|| "serve".into());
     let port = env_port();
-    let cwd = work_dir();
     let r = match cmd.as_str() {
         "serve" => return serve(),
         "install" => service::install(port),
@@ -75,8 +74,8 @@ fn main() {
         "start" => service::start(),
         "stop" => service::stop(),
         "restart" => service::stop().and_then(|_| service::start()),
-        "status" => return service::status(port, &cwd),
-        "clean" => service::clean(&cwd),
+        "status" => return service::status(port, &work_dir()),
+        "clean" => service::clean(&work_dir()),
         "reset" => service::reset(),
         "-h" | "--help" | "help" => return usage(),
         other => Err(format!("unknown command: {other}")),
@@ -103,12 +102,14 @@ fn usage() {
 
 endpoints: /v1/chat/completions  /v1/models  /status  /healthz
 
-env: LLMPIPE_PORT LLMPIPE_MAX_CONCURRENT LLMPIPE_TOKEN LLMPIPE_CWD
+env: LLMPIPE_HOME LLMPIPE_PORT LLMPIPE_MAX_CONCURRENT LLMPIPE_TOKEN LLMPIPE_CWD
      LLMPIPE_TIMEOUT_SECS LLMPIPE_MODEL LLMPIPE_KEEP_SESSIONS_SECS
      LLMPIPE_CODEX_HOME LLMPIPE_AGY_PROJECT
+     LLMPIPE_HOME sets the root data directory (default ~/.llmpipe, can point
+     to an external drive such as /Volumes/SSD/llmpipe)
      CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`; the spawned CLI
-     runs with its own config dir, ~/.llmpipe/claude, and no other login)
-     `codex/` models run with an isolated CODEX_HOME (~/.llmpipe/codex by
+     runs with its own config dir, <LLMPIPE_HOME>/claude, and no other login)
+     `codex/` models run with an isolated CODEX_HOME (<LLMPIPE_HOME>/codex by
      default, override with LLMPIPE_CODEX_HOME)
      `agy/` models run under --project llmpipe (override with LLMPIPE_AGY_PROJECT)"
     );
@@ -124,7 +125,9 @@ env: LLMPIPE_PORT LLMPIPE_MAX_CONCURRENT LLMPIPE_TOKEN LLMPIPE_CWD
 /// daemon is not using.
 fn work_dir() -> String {
     let cwd = std::env::var("LLMPIPE_CWD")
-        .unwrap_or_else(|_| format!("{}/.llmpipe/cwd", std::env::var("HOME").unwrap_or_default()));
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| format!("{}/cwd", service::data_dir()));
     std::fs::create_dir_all(&cwd).expect("create work dir");
     std::fs::canonicalize(&cwd).map(|p| p.to_string_lossy().into_owned()).unwrap_or(cwd)
 }

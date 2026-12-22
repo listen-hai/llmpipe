@@ -10,8 +10,46 @@ const AUTH_TOKEN: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 fn home() -> String {
     std::env::var("HOME").expect("HOME")
 }
+
+fn resolve_path(raw: &str, user_home: &str) -> String {
+    let expanded = expand_home(raw, user_home);
+    if expanded.is_absolute() {
+        expanded.to_string_lossy().into_owned()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(expanded).to_string_lossy().into_owned()
+    } else {
+        expanded.to_string_lossy().into_owned()
+    }
+}
+
+fn resolve_data_dir(raw: Option<&str>, user_home: &str) -> String {
+    match raw.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => resolve_path(v, user_home),
+        None => format!("{user_home}/.llmpipe"),
+    }
+}
+
+/// Root data directory from `LLMPIPE_HOME` (expands `~` and resolves relative
+/// paths against `current_dir`), defaulting to `{HOME}/.llmpipe`.
+pub fn data_dir() -> String {
+    let user_home = std::env::var("HOME").unwrap_or_default();
+    resolve_data_dir(env_var("LLMPIPE_HOME").as_deref(), &user_home)
+}
+
+fn effective_data_dir_for(user_home: &str) -> String {
+    let raw = env_var("LLMPIPE_HOME").or_else(|| unit_env_value("LLMPIPE_HOME"));
+    resolve_data_dir(raw.as_deref(), user_home)
+}
+
+/// Effective root data directory for maintenance commands: prefers `LLMPIPE_HOME`
+/// from the environment, else from the installed service unit, else `{HOME}/.llmpipe`.
+fn effective_data_dir() -> String {
+    let user_home = std::env::var("HOME").unwrap_or_default();
+    effective_data_dir_for(&user_home)
+}
+
 fn log_path() -> String {
-    format!("{}/.llmpipe/llmpipe.log", home())
+    format!("{}/llmpipe.log", effective_data_dir())
 }
 /// The supervisor needs the absolute path of the binary it should run.
 fn exe() -> String {
@@ -54,6 +92,9 @@ fn inherited_path() -> String {
 /// token instead of the user's keychain login.
 fn env_block(port: u16) -> String {
     let mut out = sys::env_line("LLMPIPE_PORT", &port.to_string());
+    if env_var("LLMPIPE_HOME").is_some() {
+        out.push_str(&sys::env_line("LLMPIPE_HOME", &data_dir()));
+    }
     for k in [
         "LLMPIPE_TOKEN",
         "LLMPIPE_MAX_CONCURRENT",
@@ -76,7 +117,7 @@ fn env_block(port: u16) -> String {
 /// launchd: a LaunchAgent plist, driven with `launchctl`.
 #[cfg(target_os = "macos")]
 mod sys {
-    use super::{exe, home, log_path, run};
+    use super::{exe, home, run};
 
     pub const NAME: &str = "launchd";
     pub const HINT: &str = "";
@@ -100,9 +141,27 @@ mod sys {
     pub fn has_key(unit: &str, k: &str) -> bool {
         unit.contains(&key(k))
     }
+    pub fn parse_env_value(unit: &str, k: &str) -> Option<String> {
+        let needle = key(k);
+        let idx = unit.find(&needle)?;
+        let rest = unit[idx + needle.len()..].trim_start();
+        let after_open = rest.strip_prefix("<string>")?;
+        let end = after_open.find("</string>")?;
+        let raw = &after_open[..end];
+        if raw.is_empty() {
+            return None;
+        }
+        Some(
+            raw.replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&apos;", "'")
+                .replace("&amp;", "&"),
+        )
+    }
 
     /// KeepAlive restarts on crash; RunAtLoad starts it now and at login.
-    pub fn unit(env: &str) -> String {
+    pub fn unit(env: &str, log: &str) -> String {
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -120,7 +179,7 @@ mod sys {
 </plist>
 "#,
             exe = xml(&exe()),
-            log = xml(&log_path())
+            log = xml(log)
         )
     }
 
@@ -174,7 +233,7 @@ mod sys {
 /// systemd: a user unit, driven with `systemctl --user`.
 #[cfg(target_os = "linux")]
 mod sys {
-    use super::{exe, home, log_path, run};
+    use super::{exe, home, run};
 
     pub const NAME: &str = "systemd";
     pub const HINT: &str = "\nuser units stop at logout unless: loginctl enable-linger $USER";
@@ -198,13 +257,35 @@ mod sys {
     pub fn has_key(unit: &str, k: &str) -> bool {
         unit.contains(&key(k))
     }
+    pub fn parse_env_value(unit: &str, k: &str) -> Option<String> {
+        let prefix = key(k);
+        for line in unit.lines() {
+            let trimmed = line.trim();
+            let Some(rest) = trimmed.strip_prefix(&prefix) else { continue };
+            let mut out = String::new();
+            let mut chars = rest.chars();
+            while let Some(c) = chars.next() {
+                if c == '"' {
+                    return (!out.is_empty()).then_some(out);
+                }
+                if c == '\\' {
+                    if let Some(next) = chars.next() {
+                        out.push(next);
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+        }
+        None
+    }
 
     /// Restart=always is KeepAlive; WantedBy=default.target is RunAtLoad.
-    pub fn unit(env: &str) -> String {
+    pub fn unit(env: &str, log: &str) -> String {
         format!(
             "[Unit]\nDescription=llmpipe gateway\n\n[Service]\nExecStart={exe} serve\n{env}Restart=always\nRestartSec=1\nStandardOutput=append:{log}\nStandardError=append:{log}\n\n[Install]\nWantedBy=default.target\n",
             exe = exe(),
-            log = log_path()
+            log = log
         )
     }
 
@@ -250,11 +331,14 @@ pub fn install(port: u16) -> Result<(), String> {
     // The unit inherits this shell's PATH, so if `claude` is not findable now
     // the daemon would start, exit, and be restarted forever.
     run("claude", &["--version"]).map_err(|e| format!("`claude` not runnable: {e}"))?;
+    let root = data_dir();
+    validate_data_dir(&root, &home())?;
+    let log = format!("{root}/llmpipe.log");
     let unit_path = sys::unit_path();
     if let Some(dir) = std::path::Path::new(&unit_path).parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    std::fs::create_dir_all(format!("{}/.llmpipe", home())).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
 
     // The unit holds the token in plain text, so it is the owner's alone; the
     // supervisor reads it as the user (systemd) or as root (launchd).
@@ -268,13 +352,13 @@ pub fn install(port: u16) -> Result<(), String> {
             .mode(0o600)
             .open(&unit_path)
             .map_err(|e| e.to_string())?;
-        f.write_all(sys::unit(&env_block(port)).as_bytes()).map_err(|e| e.to_string())?;
+        f.write_all(sys::unit(&env_block(port), &log).as_bytes()).map_err(|e| e.to_string())?;
         // create() leaves an existing file's mode alone.
         std::fs::set_permissions(&unit_path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).map_err(|e| e.to_string())?;
     }
 
     sys::register()?;
-    println!("registered with {} on port {port}\nunit: {unit_path}\nlog: {}{}", sys::NAME, log_path(), sys::HINT);
+    println!("registered with {} on port {port}\nunit: {unit_path}\nlog: {log}{}", sys::NAME, sys::HINT);
     Ok(())
 }
 
@@ -325,6 +409,34 @@ fn expand_home(path: &str, user_home: &str) -> std::path::PathBuf {
     }
 }
 
+/// Rejects empty, `/`, `$HOME`, personal CLI config dirs, and common user
+/// folders so `install`, `reset`, and `uninstall` can never target them.
+pub(crate) fn validate_data_dir(dir: &str, user_home: &str) -> Result<(), String> {
+    let trimmed = dir.trim();
+    if trimmed.is_empty() {
+        return Err("LLMPIPE_HOME cannot be empty".into());
+    }
+    let resolved = normalize_path(&expand_home(trimmed, user_home));
+    if resolved == normalize_path(std::path::Path::new("/")) {
+        return Err(format!("refusing unsafe LLMPIPE_HOME: {dir}"));
+    }
+    if !user_home.is_empty() {
+        let home_path = std::path::Path::new(user_home);
+        let forbidden = [
+            home_path.to_path_buf(),
+            home_path.join(".codex"),
+            home_path.join(".claude"),
+            home_path.join("Desktop"),
+            home_path.join("Documents"),
+            home_path.join("Downloads"),
+        ];
+        if forbidden.iter().any(|f| resolved == normalize_path(f)) {
+            return Err(format!("refusing unsafe LLMPIPE_HOME: {dir}"));
+        }
+    }
+    Ok(())
+}
+
 /// Guard against touching the user's personal `~/.codex` if `LLMPIPE_CODEX_HOME`
 /// was pointed at it.
 pub(crate) fn is_personal_codex_home(codex_home: &str, user_home: &str) -> bool {
@@ -333,16 +445,36 @@ pub(crate) fn is_personal_codex_home(codex_home: &str, user_home: &str) -> bool 
     normalize_path(&expanded) == normalize_path(&personal)
 }
 
-/// True only when `path` resolves strictly inside `{user_home}/.llmpipe/`.
-/// Prevents `uninstall` and `reset` from recursively deleting arbitrary custom
-/// directories such as `$HOME`, `/tmp`, or `~/.codex`.
-pub(crate) fn is_managed_llmpipe_dir(path: &str, user_home: &str) -> bool {
+/// True only when `root_dir` is a valid data dir and `path` resolves strictly
+/// inside it.
+pub(crate) fn is_managed_under(path: &str, root_dir: &str, user_home: &str) -> bool {
+    if validate_data_dir(root_dir, user_home).is_err() {
+        return false;
+    }
     let resolved = normalize_path(&expand_home(path, user_home));
-    let root = normalize_path(&std::path::Path::new(user_home).join(".llmpipe"));
+    let root = normalize_path(&expand_home(root_dir, user_home));
     resolved.starts_with(&root) && resolved != root
 }
 
+/// True only when `path` resolves strictly inside the effective data dir.
+/// Prevents `uninstall`, `reset`, and startup sweeps from recursively deleting
+/// arbitrary custom directories such as `$HOME`, `/tmp`, or `~/.codex`.
+pub(crate) fn is_managed_llmpipe_dir(path: &str, user_home: &str) -> bool {
+    let root = effective_data_dir_for(user_home);
+    is_managed_under(path, &root, user_home)
+}
+
 pub fn uninstall() -> Result<(), String> {
+    // Resolve paths from the unit before unregistering and deleting it.
+    let h = home();
+    let root = effective_data_dir();
+    validate_data_dir(&root, &h)?;
+    let codex_home = match env_var("LLMPIPE_CODEX_HOME").or_else(|| unit_env_value("LLMPIPE_CODEX_HOME")) {
+        Some(v) => resolve_path(&v, &h),
+        None => format!("{root}/codex"),
+    };
+    let log_file = format!("{root}/llmpipe.log");
+
     sys::unregister();
     match std::fs::remove_file(sys::unit_path()) {
         Ok(_) => println!("unregistered from {}", sys::NAME),
@@ -354,13 +486,11 @@ pub fn uninstall() -> Result<(), String> {
     // daemon. The log is removed rather than emptied — safe here, unlike in
     // `clean`, because the daemon holding the descriptor is already gone. Say
     // what went, so it is not a silent deletion, and only what actually went.
-    let h = home();
-    let dir = crate::session::config_dir();
-    if std::fs::remove_dir_all(&dir).is_ok() {
-        println!("removed {dir}");
+    let claude_dir = format!("{root}/claude");
+    if std::fs::remove_dir_all(&claude_dir).is_ok() {
+        println!("removed {claude_dir}");
     }
-    let codex_home = crate::codex::home();
-    if is_managed_llmpipe_dir(&codex_home, &h) {
+    if is_managed_under(&codex_home, &root, &h) {
         if std::fs::remove_dir_all(&codex_home).is_ok() {
             println!("removed {codex_home}");
         }
@@ -373,13 +503,13 @@ pub fn uninstall() -> Result<(), String> {
                 println!("removed {}", p.display());
             }
         }
-        println!("left custom codex home {codex_home} intact (outside ~/.llmpipe/)");
+        println!("left custom codex home {codex_home} intact (outside {root}/)");
     }
-    let framing = format!("{h}/.llmpipe/codex-framing.md");
+    let framing = format!("{root}/codex-framing.md");
     if std::fs::remove_file(&framing).is_ok() {
         println!("removed {framing}");
     }
-    let cwd = format!("{h}/.llmpipe/cwd");
+    let cwd = format!("{root}/cwd");
     if std::fs::remove_dir_all(&cwd).is_ok() {
         println!("removed {cwd}");
     }
@@ -387,11 +517,10 @@ pub fn uninstall() -> Result<(), String> {
     if std::fs::remove_file(&agy_agent).is_ok() {
         println!("removed {agy_agent}");
     }
-    let (bytes, _) = log_size();
-    if std::fs::remove_file(log_path()).is_ok() {
+    let bytes = std::fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0);
+    if std::fs::remove_file(&log_file).is_ok() {
         println!("removed the log ({})", human(bytes));
     }
-    let root = format!("{h}/.llmpipe");
     if std::fs::remove_dir(&root).is_ok() {
         println!("removed {root}");
     }
@@ -459,22 +588,28 @@ fn clear_dir(path: &std::path::Path) -> Result<bool, String> {
 /// `llmpipe reset` — clear all session transcripts, codex rollouts, cwd, and
 /// truncate the log while preserving logins, the service unit, and the binary.
 pub fn reset() -> Result<(), String> {
+    let h = home();
+    let root = effective_data_dir();
+    validate_data_dir(&root, &h)?;
+    let codex_home = match env_var("LLMPIPE_CODEX_HOME").or_else(|| unit_env_value("LLMPIPE_CODEX_HOME")) {
+        Some(v) => resolve_path(&v, &h),
+        None => format!("{root}/codex"),
+    };
+
     let was_running = sys::running();
     if was_running {
         sys::stop()?;
     }
-    let h = home();
     let mut errors: Vec<String> = Vec::new();
 
-    let claude_projects = std::path::Path::new(&crate::session::config_dir()).join("projects");
+    let claude_projects = std::path::Path::new(&root).join("claude").join("projects");
     match clear_dir(&claude_projects) {
         Ok(true) => println!("cleared {}", claude_projects.display()),
         Ok(false) => {}
         Err(e) => errors.push(e),
     }
 
-    let codex_home = crate::codex::home();
-    if is_managed_llmpipe_dir(&codex_home, &h) {
+    if is_managed_under(&codex_home, &root, &h) {
         let codex_sessions = std::path::Path::new(&codex_home).join("sessions");
         match clear_dir(&codex_sessions) {
             Ok(true) => println!("cleared {}", codex_sessions.display()),
@@ -482,10 +617,10 @@ pub fn reset() -> Result<(), String> {
             Err(e) => errors.push(e),
         }
     } else {
-        println!("skipped {codex_home}/sessions (outside ~/.llmpipe/)");
+        println!("skipped {codex_home}/sessions (outside {root}/)");
     }
 
-    let cwd = std::path::PathBuf::from(format!("{h}/.llmpipe/cwd"));
+    let cwd = std::path::Path::new(&root).join("cwd");
     match clear_dir(&cwd) {
         Ok(true) => {
             if let Err(e) = std::fs::create_dir_all(&cwd) {
@@ -540,6 +675,11 @@ pub fn status(port: u16, cwd: &str) {
 
 fn unit_has(k: &str) -> bool {
     std::fs::read_to_string(sys::unit_path()).is_ok_and(|u| sys::has_key(&u, k))
+}
+
+fn unit_env_value(k: &str) -> Option<String> {
+    let unit = std::fs::read_to_string(sys::unit_path()).ok()?;
+    sys::parse_env_value(&unit, k)
 }
 
 /// How the spawned CLI authenticates. It runs under its own config dir with no
@@ -628,16 +768,59 @@ mod units {
     #[test]
     fn managed_llmpipe_dir_only_allows_strict_children() {
         let user_home = "/Users/example";
-        assert!(is_managed_llmpipe_dir("/Users/example/.llmpipe/codex", user_home));
-        assert!(is_managed_llmpipe_dir("~/.llmpipe/codex", user_home));
-        assert!(is_managed_llmpipe_dir("/Users/example/.llmpipe/custom/codex", user_home));
-        assert!(!is_managed_llmpipe_dir("/Users/example/.llmpipe", user_home));
-        assert!(!is_managed_llmpipe_dir("/Users/example/.llmpipe/../.codex", user_home));
-        assert!(!is_managed_llmpipe_dir("/Users/example", user_home));
-        assert!(!is_managed_llmpipe_dir("~", user_home));
-        assert!(!is_managed_llmpipe_dir("/tmp", user_home));
-        assert!(!is_managed_llmpipe_dir("/Users/example/.codex", user_home));
-        assert!(!is_managed_llmpipe_dir("~/.codex", user_home));
-        assert!(!is_managed_llmpipe_dir("/Users/example/.llmpipe-other/codex", user_home));
+        let root = "/Users/example/.llmpipe";
+        assert!(is_managed_under("/Users/example/.llmpipe/codex", root, user_home));
+        assert!(is_managed_under("~/.llmpipe/codex", root, user_home));
+        assert!(is_managed_under("/Users/example/.llmpipe/custom/codex", root, user_home));
+        assert!(!is_managed_under("/Users/example/.llmpipe", root, user_home));
+        assert!(!is_managed_under("/Users/example/.llmpipe/../.codex", root, user_home));
+        assert!(!is_managed_under("/Users/example", root, user_home));
+        assert!(!is_managed_under("~", root, user_home));
+        assert!(!is_managed_under("/tmp", root, user_home));
+        assert!(!is_managed_under("/Users/example/.codex", root, user_home));
+        assert!(!is_managed_under("~/.codex", root, user_home));
+        assert!(!is_managed_under("/Users/example/.llmpipe-other/codex", root, user_home));
+        assert!(is_managed_under("/Volumes/SSD/llmpipe/codex", "/Volumes/SSD/llmpipe", user_home));
+        assert!(!is_managed_under("/Volumes/SSD/llmpipe", "/Volumes/SSD/llmpipe", user_home));
+        assert!(!is_managed_under("/Users/example/.llmpipe/codex", "/Users/example", user_home));
+    }
+
+    #[test]
+    fn validate_data_dir_rejects_unsafe_and_accepts_custom() {
+        let user_home = "/Users/example";
+        assert!(validate_data_dir("", user_home).is_err());
+        assert!(validate_data_dir("   ", user_home).is_err());
+        assert!(validate_data_dir("/", user_home).is_err());
+        assert!(validate_data_dir("/Users/example", user_home).is_err());
+        assert!(validate_data_dir("~", user_home).is_err());
+        assert!(validate_data_dir("~/.codex", user_home).is_err());
+        assert!(validate_data_dir("/Users/example/.codex/", user_home).is_err());
+        assert!(validate_data_dir("~/.claude", user_home).is_err());
+        assert!(validate_data_dir("~/Desktop", user_home).is_err());
+        assert!(validate_data_dir("~/Documents", user_home).is_err());
+        assert!(validate_data_dir("~/Downloads", user_home).is_err());
+
+        assert!(validate_data_dir("~/.llmpipe", user_home).is_ok());
+        assert!(validate_data_dir("/Users/example/.llmpipe", user_home).is_ok());
+        assert!(validate_data_dir("/Volumes/SSD/llmpipe", user_home).is_ok());
+    }
+
+    #[test]
+    fn parse_env_value_reads_written_and_formatted_units() {
+        let line = sys::env_line("LLMPIPE_HOME", "/Volumes/My SSD & Co/llmpipe");
+        assert_eq!(
+            sys::parse_env_value(&line, "LLMPIPE_HOME").as_deref(),
+            Some("/Volumes/My SSD & Co/llmpipe")
+        );
+        assert_eq!(sys::parse_env_value(&line, "LLMPIPE_CODEX_HOME"), None);
+
+        #[cfg(target_os = "macos")]
+        {
+            let multiline = "\t\t<key>LLMPIPE_HOME</key>\n\t\t<string>/Volumes/SSD/llmpipe</string>\n";
+            assert_eq!(
+                sys::parse_env_value(multiline, "LLMPIPE_HOME").as_deref(),
+                Some("/Volumes/SSD/llmpipe")
+            );
+        }
     }
 }

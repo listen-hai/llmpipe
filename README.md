@@ -147,6 +147,7 @@ Subcommands: `install` `uninstall` `start` `stop` `restart` `status` `clean`
 
 | Variable | Default | Description |
 | --- | --- | --- |
+| `LLMPIPE_HOME` | `~/.llmpipe` | Root data directory for `claude/`, `codex/`, `cwd/`, and `llmpipe.log` (can point to an external drive such as `/Volumes/SSD/llmpipe`; best set at install time) |
 | `LLMPIPE_PORT` | `42069` | Localhost HTTP bind port |
 | `LLMPIPE_MAX_CONCURRENT` | `4` | Max concurrent requests per backend (isolated so one busy backend cannot starve others) |
 | `LLMPIPE_TOKEN` | *(unset)* | Optional Bearer auth token for `/v1/*` and `/status` |

@@ -3,6 +3,7 @@ import SwiftUI
 
 struct MenuContentView: View {
     @ObservedObject var controller: GatewayController
+    @Environment(\.openWindow) private var openWindow
 
     @State private var showingSettings: Bool = false
     @State private var pendingAction: PendingDestructiveAction?
@@ -234,32 +235,16 @@ struct MenuContentView: View {
     }
 
     private var notInstalledView: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                Text("Data Dir")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .frame(width: 56, alignment: .leading)
-                TextField("~/.llmpipe", text: $controller.config.llmpipeHome)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.caption)
-                Button("Choose…") {
-                    controller.chooseDataDir()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-
-            Button {
-                controller.installInTerminal()
-            } label: {
-                Text("Install Gateway")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.regular)
-            .disabled(controller.isBusy)
+        Button {
+            openWindow(id: "setup-wizard")
+            NSApp.activate(ignoringOtherApps: true)
+        } label: {
+            Text("Open Setup…")
+                .frame(maxWidth: .infinity)
         }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.regular)
+        .disabled(controller.isBusy)
     }
 
     private var installedOverviewView: some View {

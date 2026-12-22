@@ -313,7 +313,7 @@ final class GatewayController: ObservableObject {
         }
     }
 
-    private struct ValidationError: Error {
+    struct ValidationError: Error {
         let message: String
     }
 
@@ -328,7 +328,7 @@ final class GatewayController: ObservableObject {
         return standardizedPath == legacyDefault
     }
 
-    private static func validateDataDir(_ raw: String) -> Result<String, ValidationError> {
+    static func validateDataDir(_ raw: String) -> Result<String, ValidationError> {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             return .success("")
@@ -622,6 +622,112 @@ final class GatewayController: ObservableObject {
         return succeeded
     }
 
+    // MARK: - Headless Setup & CLI Detection
+
+    nonisolated static func detectInstalledCLIs() -> (claude: Bool, codex: Bool, agy: Bool) {
+        let fm = FileManager.default
+        let home = NSHomeDirectory()
+        var dirs = [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "\(home)/.local/bin",
+            "/usr/bin",
+        ]
+        if let envPath = ProcessInfo.processInfo.environment["PATH"] {
+            for component in envPath.split(separator: ":") {
+                let dir = String(component)
+                if !dir.isEmpty && !dirs.contains(dir) {
+                    dirs.append(dir)
+                }
+            }
+        }
+
+        func isInstalled(_ name: String) -> Bool {
+            dirs.contains { dir in
+                fm.isExecutableFile(atPath: "\(dir)/\(name)")
+            }
+        }
+
+        return (
+            claude: isInstalled("claude"),
+            codex: isInstalled("codex"),
+            agy: isInstalled("agy")
+        )
+    }
+
+    /// Installs and starts the gateway headlessly without launching Terminal.
+    /// Returns `nil` on success, or a concise error message on failure.
+    /// Never logs or prints `claudeToken`.
+    func installHeadless(port: Int, dataDir: String, claudeToken: String) async -> String? {
+        guard (1...65535).contains(port) else {
+            return "Port must be between 1 and 65535."
+        }
+
+        let validatedHome: String
+        switch Self.validateDataDir(dataDir) {
+        case .success(let resolved):
+            validatedHome = resolved
+        case .failure(let validationError):
+            return validationError.message
+        }
+
+        let trimmedToken = claudeToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedToken.isEmpty else {
+            return "Paste your Claude OAuth token to continue."
+        }
+
+        let binPath: String
+        do {
+            if let synced = try syncBundledBinaryIfNeeded() {
+                binPath = synced
+            } else if let existing = findLLMPipeBinary(syncBundled: false) {
+                binPath = existing
+            } else {
+                return "Bundled llmpipe binary not found."
+            }
+        } catch {
+            return "Failed to prepare llmpipe binary: \(error.localizedDescription)"
+        }
+
+        isBusy = true
+        busyMessage = "Installing gateway..."
+        clearError()
+
+        var extraEnv: [String: String] = [
+            "LLMPIPE_PORT": String(port),
+            "CLAUDE_CODE_OAUTH_TOKEN": trimmedToken,
+        ]
+        if !validatedHome.isEmpty {
+            extraEnv["LLMPIPE_HOME"] = validatedHome
+        }
+
+        let result = await Self.runProcess(
+            executable: binPath,
+            arguments: ["install"],
+            extraEnv: extraEnv
+        )
+
+        isBusy = false
+        busyMessage = nil
+
+        guard result.exitCode == 0 else {
+            let raw = result.combinedOutput.replacingOccurrences(of: trimmedToken, with: "[redacted]")
+            let firstLine = raw
+                .split(whereSeparator: \.isNewline)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .first { !$0.isEmpty }
+            return firstLine ?? "Installation failed (exit \(result.exitCode))."
+        }
+
+        try? await Task.sleep(for: .milliseconds(400))
+        await refreshStatus()
+        if !isRunning {
+            try? await Task.sleep(for: .milliseconds(600))
+            await refreshStatus()
+        }
+        return nil
+    }
+
     // MARK: - Terminal & Utility Actions
 
     func installInTerminal() {
@@ -668,13 +774,22 @@ final class GatewayController: ObservableObject {
         launchInTerminal(command: cmd)
     }
 
-    func loginProvider(_ provider: BackendProvider) {
+    func loginProvider(_ provider: BackendProvider, dataDir: String? = nil) {
         let cmd: String
         switch provider {
         case .claude:
             cmd = "claude setup-token"
         case .codex:
-            let codexHome = currentStatus?.codex.home ?? config.effectiveCodexHome
+            let codexHome: String
+            if let dataDir {
+                let trimmed = dataDir.trimmingCharacters(in: .whitespacesAndNewlines)
+                let root = trimmed.isEmpty
+                    ? "\(NSHomeDirectory())/.llmpipe"
+                    : (trimmed as NSString).expandingTildeInPath
+                codexHome = "\(root)/codex"
+            } else {
+                codexHome = currentStatus?.codex.home ?? config.effectiveCodexHome
+            }
             cmd = "CODEX_HOME=\(Self.shellQuote(codexHome)) codex login"
         case .agy:
             cmd = "agy login"

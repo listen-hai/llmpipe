@@ -1,8 +1,20 @@
+import AppKit
 import SwiftUI
 
 @main
 struct LLMPipeBarApp: App {
     @StateObject private var controller = GatewayController()
+
+    init() {
+        if let id = Bundle.main.bundleIdentifier {
+            let pid = ProcessInfo.processInfo.processIdentifier
+            let others = NSRunningApplication.runningApplications(withBundleIdentifier: id)
+                .filter { $0.processIdentifier != pid }
+            if !others.isEmpty {
+                exit(0)
+            }
+        }
+    }
 
     var body: some Scene {
         MenuBarExtra {

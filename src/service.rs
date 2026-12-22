@@ -6,6 +6,7 @@
 use std::process::Command;
 
 const AUTH_TOKEN: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+const ROOT_MARKER: &str = ".llmpipe-root";
 
 fn home() -> String {
     std::env::var("HOME").expect("HOME")
@@ -46,6 +47,39 @@ fn effective_data_dir_for(user_home: &str) -> String {
 fn effective_data_dir() -> String {
     let user_home = std::env::var("HOME").unwrap_or_default();
     effective_data_dir_for(&user_home)
+}
+
+/// Unit-first root resolution for destructive maintenance (`uninstall`, `reset`).
+/// When the installed service unit specifies `LLMPIPE_HOME`, use it and reject
+/// any conflicting shell `LLMPIPE_HOME` so a stray env var cannot redirect cleanup.
+fn resolve_maintenance_data_dir(
+    env_home: Option<&str>,
+    unit_home: Option<&str>,
+    user_home: &str,
+) -> Result<String, String> {
+    if let Some(unit_raw) = unit_home.map(str::trim).filter(|v| !v.is_empty()) {
+        let unit_resolved = resolve_data_dir(Some(unit_raw), user_home);
+        if let Some(env_raw) = env_home.map(str::trim).filter(|v| !v.is_empty()) {
+            let env_resolved = resolve_data_dir(Some(env_raw), user_home);
+            if normalize_path(std::path::Path::new(&env_resolved))
+                != normalize_path(std::path::Path::new(&unit_resolved))
+            {
+                return Err(format!(
+                    "LLMPIPE_HOME env ({env_resolved}) differs from installed service unit ({unit_resolved}); unset LLMPIPE_HOME or match the installed path"
+                ));
+            }
+        }
+        return Ok(unit_resolved);
+    }
+    Ok(resolve_data_dir(env_home, user_home))
+}
+
+fn maintenance_data_dir(user_home: &str) -> Result<String, String> {
+    resolve_maintenance_data_dir(
+        env_var("LLMPIPE_HOME").as_deref(),
+        unit_env_value("LLMPIPE_HOME").as_deref(),
+        user_home,
+    )
 }
 
 fn log_path() -> String {
@@ -332,13 +366,15 @@ pub fn install(port: u16) -> Result<(), String> {
     // the daemon would start, exit, and be restarted forever.
     run("claude", &["--version"]).map_err(|e| format!("`claude` not runnable: {e}"))?;
     let root = data_dir();
-    validate_data_dir(&root, &home())?;
+    ensure_safe_install_dir(&root, &home())?;
     let log = format!("{root}/llmpipe.log");
     let unit_path = sys::unit_path();
     if let Some(dir) = std::path::Path::new(&unit_path).parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    std::fs::write(std::path::Path::new(&root).join(ROOT_MARKER), "llmpipe\n")
+        .map_err(|e| e.to_string())?;
 
     // The unit holds the token in plain text, so it is the owner's alone; the
     // supervisor reads it as the user (systemd) or as root (launchd).
@@ -437,6 +473,49 @@ pub(crate) fn validate_data_dir(dir: &str, user_home: &str) -> Result<(), String
     Ok(())
 }
 
+/// True when `dir` is an owned llmpipe data root: either it contains
+/// `.llmpipe-root` or it is the legacy default `{user_home}/.llmpipe`.
+pub(crate) fn is_owned_data_dir(dir: &str, user_home: &str) -> bool {
+    let trimmed = dir.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let expanded = expand_home(trimmed, user_home);
+    if expanded.join(ROOT_MARKER).exists() {
+        return true;
+    }
+    if !user_home.is_empty() {
+        let legacy_default = std::path::Path::new(user_home).join(".llmpipe");
+        if normalize_path(&expanded) == normalize_path(&legacy_default) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates `dir` for `install`: rejects forbidden system/user folders and any
+/// existing non-empty directory that is not already an owned llmpipe data root.
+pub(crate) fn ensure_safe_install_dir(dir: &str, user_home: &str) -> Result<(), String> {
+    validate_data_dir(dir, user_home)?;
+    let expanded = expand_home(dir.trim(), user_home);
+    if !expanded.exists() {
+        return Ok(());
+    }
+    if !expanded.is_dir() {
+        return Err(format!("LLMPIPE_HOME exists and is not a directory: {dir}"));
+    }
+    if is_owned_data_dir(dir, user_home) {
+        return Ok(());
+    }
+    let mut entries = std::fs::read_dir(&expanded).map_err(|e| e.to_string())?;
+    if entries.next().is_some() {
+        return Err(format!(
+            "refusing to install into non-empty directory without {ROOT_MARKER}: {dir} — choose an empty or new folder (e.g. /Volumes/SSD/llmpipe instead of /Volumes/SSD)"
+        ));
+    }
+    Ok(())
+}
+
 /// Guard against touching the user's personal `~/.codex` if `LLMPIPE_CODEX_HOME`
 /// was pointed at it.
 pub(crate) fn is_personal_codex_home(codex_home: &str, user_home: &str) -> bool {
@@ -467,9 +546,10 @@ pub(crate) fn is_managed_llmpipe_dir(path: &str, user_home: &str) -> bool {
 pub fn uninstall() -> Result<(), String> {
     // Resolve paths from the unit before unregistering and deleting it.
     let h = home();
-    let root = effective_data_dir();
+    let root = maintenance_data_dir(&h)?;
     validate_data_dir(&root, &h)?;
-    let codex_home = match env_var("LLMPIPE_CODEX_HOME").or_else(|| unit_env_value("LLMPIPE_CODEX_HOME")) {
+    let owned = is_owned_data_dir(&root, &h);
+    let codex_home = match unit_env_value("LLMPIPE_CODEX_HOME").or_else(|| env_var("LLMPIPE_CODEX_HOME")) {
         Some(v) => resolve_path(&v, &h),
         None => format!("{root}/codex"),
     };
@@ -486,32 +566,36 @@ pub fn uninstall() -> Result<(), String> {
     // daemon. The log is removed rather than emptied — safe here, unlike in
     // `clean`, because the daemon holding the descriptor is already gone. Say
     // what went, so it is not a silent deletion, and only what actually went.
-    let claude_dir = format!("{root}/claude");
-    if std::fs::remove_dir_all(&claude_dir).is_ok() {
-        println!("removed {claude_dir}");
-    }
-    if is_managed_under(&codex_home, &root, &h) {
-        if std::fs::remove_dir_all(&codex_home).is_ok() {
-            println!("removed {codex_home}");
+    if owned {
+        let claude_dir = format!("{root}/claude");
+        if std::fs::remove_dir_all(&claude_dir).is_ok() {
+            println!("removed {claude_dir}");
         }
-    } else if is_personal_codex_home(&codex_home, &h) {
-        println!("skipped {codex_home} (personal codex home)");
-    } else {
-        for name in ["llmpipe-framing.md", "llmpipe-catalog.json"] {
-            let p = std::path::Path::new(&codex_home).join(name);
-            if std::fs::remove_file(&p).is_ok() {
-                println!("removed {}", p.display());
+        if is_managed_under(&codex_home, &root, &h) {
+            if std::fs::remove_dir_all(&codex_home).is_ok() {
+                println!("removed {codex_home}");
             }
+        } else if is_personal_codex_home(&codex_home, &h) {
+            println!("skipped {codex_home} (personal codex home)");
+        } else {
+            for name in ["llmpipe-framing.md", "llmpipe-catalog.json"] {
+                let p = std::path::Path::new(&codex_home).join(name);
+                if std::fs::remove_file(&p).is_ok() {
+                    println!("removed {}", p.display());
+                }
+            }
+            println!("left custom codex home {codex_home} intact (outside {root}/)");
         }
-        println!("left custom codex home {codex_home} intact (outside {root}/)");
-    }
-    let framing = format!("{root}/codex-framing.md");
-    if std::fs::remove_file(&framing).is_ok() {
-        println!("removed {framing}");
-    }
-    let cwd = format!("{root}/cwd");
-    if std::fs::remove_dir_all(&cwd).is_ok() {
-        println!("removed {cwd}");
+        let framing = format!("{root}/codex-framing.md");
+        if std::fs::remove_file(&framing).is_ok() {
+            println!("removed {framing}");
+        }
+        let cwd = format!("{root}/cwd");
+        if std::fs::remove_dir_all(&cwd).is_ok() {
+            println!("removed {cwd}");
+        }
+    } else {
+        println!("skipped recursive cleanup under {root} (missing {ROOT_MARKER})");
     }
     let agy_agent = format!("{h}/.gemini/config/agents/llmpipe.md");
     if std::fs::remove_file(&agy_agent).is_ok() {
@@ -521,8 +605,14 @@ pub fn uninstall() -> Result<(), String> {
     if std::fs::remove_file(&log_file).is_ok() {
         println!("removed the log ({})", human(bytes));
     }
-    if std::fs::remove_dir(&root).is_ok() {
-        println!("removed {root}");
+    if owned {
+        let marker = format!("{root}/{ROOT_MARKER}");
+        let _ = std::fs::remove_file(&marker);
+        let ds_store = format!("{root}/.DS_Store");
+        let _ = std::fs::remove_file(&ds_store);
+        if std::fs::remove_dir(&root).is_ok() {
+            println!("removed {root}");
+        }
     }
     Ok(())
 }
@@ -561,12 +651,15 @@ pub fn stop() -> Result<(), String> {
 /// into an inode with no name and every later line is lost — verified, the
 /// file never comes back and the writes vanish silently. Writing an empty file
 /// keeps the descriptor valid.
-pub fn truncate_log() -> Result<u64, String> {
-    let path = log_path();
-    let Ok(meta) = std::fs::metadata(&path) else { return Ok(0) };
+fn truncate_log_at(path: &str) -> Result<u64, String> {
+    let Ok(meta) = std::fs::metadata(path) else { return Ok(0) };
     let before = meta.len();
-    std::fs::write(&path, "").map_err(|e| e.to_string())?;
+    std::fs::write(path, "").map_err(|e| e.to_string())?;
     Ok(before)
+}
+
+pub fn truncate_log() -> Result<u64, String> {
+    truncate_log_at(&log_path())
 }
 
 /// Bytes and lines, for `status`.
@@ -589,9 +682,10 @@ fn clear_dir(path: &std::path::Path) -> Result<bool, String> {
 /// truncate the log while preserving logins, the service unit, and the binary.
 pub fn reset() -> Result<(), String> {
     let h = home();
-    let root = effective_data_dir();
+    let root = maintenance_data_dir(&h)?;
     validate_data_dir(&root, &h)?;
-    let codex_home = match env_var("LLMPIPE_CODEX_HOME").or_else(|| unit_env_value("LLMPIPE_CODEX_HOME")) {
+    let owned = is_owned_data_dir(&root, &h);
+    let codex_home = match unit_env_value("LLMPIPE_CODEX_HOME").or_else(|| env_var("LLMPIPE_CODEX_HOME")) {
         Some(v) => resolve_path(&v, &h),
         None => format!("{root}/codex"),
     };
@@ -602,38 +696,42 @@ pub fn reset() -> Result<(), String> {
     }
     let mut errors: Vec<String> = Vec::new();
 
-    let claude_projects = std::path::Path::new(&root).join("claude").join("projects");
-    match clear_dir(&claude_projects) {
-        Ok(true) => println!("cleared {}", claude_projects.display()),
-        Ok(false) => {}
-        Err(e) => errors.push(e),
-    }
+    if owned {
+        let claude_projects = std::path::Path::new(&root).join("claude").join("projects");
+        match clear_dir(&claude_projects) {
+            Ok(true) => println!("cleared {}", claude_projects.display()),
+            Ok(false) => {}
+            Err(e) => errors.push(e),
+        }
 
-    if is_managed_under(&codex_home, &root, &h) {
-        let codex_sessions = std::path::Path::new(&codex_home).join("sessions");
-        match clear_dir(&codex_sessions) {
-            Ok(true) => println!("cleared {}", codex_sessions.display()),
+        if is_managed_under(&codex_home, &root, &h) {
+            let codex_sessions = std::path::Path::new(&codex_home).join("sessions");
+            match clear_dir(&codex_sessions) {
+                Ok(true) => println!("cleared {}", codex_sessions.display()),
+                Ok(false) => {}
+                Err(e) => errors.push(e),
+            }
+        } else {
+            println!("skipped {codex_home}/sessions (outside {root}/)");
+        }
+
+        let cwd = std::path::Path::new(&root).join("cwd");
+        match clear_dir(&cwd) {
+            Ok(true) => {
+                if let Err(e) = std::fs::create_dir_all(&cwd) {
+                    errors.push(format!("failed to recreate {}: {e}", cwd.display()));
+                } else {
+                    println!("cleared {}", cwd.display());
+                }
+            }
             Ok(false) => {}
             Err(e) => errors.push(e),
         }
     } else {
-        println!("skipped {codex_home}/sessions (outside {root}/)");
+        println!("skipped recursive cleanup under {root} (missing {ROOT_MARKER})");
     }
 
-    let cwd = std::path::Path::new(&root).join("cwd");
-    match clear_dir(&cwd) {
-        Ok(true) => {
-            if let Err(e) = std::fs::create_dir_all(&cwd) {
-                errors.push(format!("failed to recreate {}: {e}", cwd.display()));
-            } else {
-                println!("cleared {}", cwd.display());
-            }
-        }
-        Ok(false) => {}
-        Err(e) => errors.push(e),
-    }
-
-    match truncate_log() {
+    match truncate_log_at(&format!("{root}/llmpipe.log")) {
         Ok(freed) => println!("log: freed {}", human(freed)),
         Err(e) => errors.push(e),
     }
@@ -822,5 +920,78 @@ mod units {
                 Some("/Volumes/SSD/llmpipe")
             );
         }
+    }
+
+    #[test]
+    fn ensure_safe_install_dir_enforces_root_marker() {
+        let base = std::env::temp_dir().join(format!("llmpipe-marker-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let fake_home = base.join("home");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        let fake_home_str = fake_home.to_string_lossy().to_string();
+
+        // Non-existent directory is allowed.
+        let fresh = base.join("fresh");
+        assert!(ensure_safe_install_dir(&fresh.to_string_lossy(), &fake_home_str).is_ok());
+
+        // Empty existing directory is allowed.
+        let empty = base.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(ensure_safe_install_dir(&empty.to_string_lossy(), &fake_home_str).is_ok());
+
+        // Non-empty directory without .llmpipe-root is rejected.
+        let unowned = base.join("unowned");
+        std::fs::create_dir_all(&unowned).unwrap();
+        std::fs::write(unowned.join("important.txt"), "keep").unwrap();
+        assert!(ensure_safe_install_dir(&unowned.to_string_lossy(), &fake_home_str).is_err());
+        assert!(!is_owned_data_dir(&unowned.to_string_lossy(), &fake_home_str));
+
+        // Non-empty directory WITH .llmpipe-root is accepted.
+        std::fs::write(unowned.join(ROOT_MARKER), "llmpipe\n").unwrap();
+        assert!(ensure_safe_install_dir(&unowned.to_string_lossy(), &fake_home_str).is_ok());
+        assert!(is_owned_data_dir(&unowned.to_string_lossy(), &fake_home_str));
+
+        // Legacy default {HOME}/.llmpipe is accepted even if non-empty without marker.
+        let legacy = fake_home.join(".llmpipe");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("llmpipe.log"), "old log").unwrap();
+        assert!(ensure_safe_install_dir(&legacy.to_string_lossy(), &fake_home_str).is_ok());
+        assert!(is_owned_data_dir(&legacy.to_string_lossy(), &fake_home_str));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_maintenance_data_dir_prefers_unit_and_rejects_mismatch() {
+        let user_home = "/Users/example";
+        assert_eq!(
+            resolve_maintenance_data_dir(None, Some("/Volumes/SSD/llmpipe"), user_home).unwrap(),
+            "/Volumes/SSD/llmpipe"
+        );
+        assert_eq!(
+            resolve_maintenance_data_dir(
+                Some("/Volumes/SSD/llmpipe/"),
+                Some("/Volumes/SSD/llmpipe"),
+                user_home
+            )
+            .unwrap(),
+            "/Volumes/SSD/llmpipe"
+        );
+        assert!(
+            resolve_maintenance_data_dir(
+                Some("/Volumes/Other/llmpipe"),
+                Some("/Volumes/SSD/llmpipe"),
+                user_home
+            )
+            .is_err()
+        );
+        assert_eq!(
+            resolve_maintenance_data_dir(Some("/Volumes/SSD/llmpipe"), None, user_home).unwrap(),
+            "/Volumes/SSD/llmpipe"
+        );
+        assert_eq!(
+            resolve_maintenance_data_dir(None, None, user_home).unwrap(),
+            "/Users/example/.llmpipe"
+        );
     }
 }

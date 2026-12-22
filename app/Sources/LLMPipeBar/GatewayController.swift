@@ -211,7 +211,8 @@ final class GatewayController: ObservableObject {
     }
 
     /// Saves updated settings into `dev.llmpipe.gateway.plist`, preserving
-    /// `CLAUDE_CODE_OAUTH_TOKEN`, `PATH`, and all other unmanaged keys untouched,
+    /// `CLAUDE_CODE_OAUTH_TOKEN`, `PATH`, `LLMPIPE_MODEL`, `LLMPIPE_CODEX_HOME`,
+    /// `LLMPIPE_AGY_PROJECT`, and all other unmanaged keys untouched,
     /// while maintaining `0600` file permissions atomically.
     /// If restarting the gateway fails after writing, restores the previous plist.
     func saveConfigAndRestart(_ updated: GatewayConfig) async {
@@ -220,7 +221,7 @@ final class GatewayController: ObservableObject {
             return
         }
         guard GatewayConfig.maxConcurrentRange.contains(updated.maxConcurrent) else {
-            setCommandError("Max concurrent must be between \(GatewayConfig.maxConcurrentRange.lowerBound) and \(GatewayConfig.maxConcurrentRange.upperBound).")
+            setCommandError("Concurrency must be between \(GatewayConfig.maxConcurrentRange.lowerBound) and \(GatewayConfig.maxConcurrentRange.upperBound).")
             return
         }
         guard updated.timeoutSecs >= 1 else {
@@ -236,13 +237,6 @@ final class GatewayController: ObservableObject {
             setCommandError(validationError.message)
             return
         }
-        switch Self.validateCodexHome(updated.codexHome) {
-        case .success(let resolvedCodexHome):
-            normalized.codexHome = resolvedCodexHome
-        case .failure(let validationError):
-            setCommandError(validationError.message)
-            return
-        }
 
         let previousPlistData = FileManager.default.contents(atPath: plistPath)
 
@@ -251,6 +245,10 @@ final class GatewayController: ObservableObject {
                 atPath: normalized.effectiveDataDir,
                 withIntermediateDirectories: true
             )
+            let markerPath = "\(normalized.effectiveDataDir)/.llmpipe-root"
+            if !FileManager.default.fileExists(atPath: markerPath) {
+                try "llmpipe\n".write(toFile: markerPath, atomically: true, encoding: .utf8)
+            }
             let updatedLogPath = "\(normalized.effectiveDataDir)/llmpipe.log"
             try writeUpdatedPlist { dict in
                 var env = dict["EnvironmentVariables"] as? [String: Any] ?? [:]
@@ -259,9 +257,6 @@ final class GatewayController: ObservableObject {
                 env["LLMPIPE_TIMEOUT_SECS"] = String(normalized.timeoutSecs)
 
                 Self.setOrRemove(&env, key: "LLMPIPE_HOME", value: normalized.llmpipeHome)
-                Self.setOrRemove(&env, key: "LLMPIPE_MODEL", value: normalized.model)
-                Self.setOrRemove(&env, key: "LLMPIPE_CODEX_HOME", value: normalized.codexHome)
-                Self.setOrRemove(&env, key: "LLMPIPE_AGY_PROJECT", value: normalized.agyProject)
                 Self.setOrRemove(&env, key: "LLMPIPE_TOKEN", value: normalized.token)
 
                 dict["EnvironmentVariables"] = env
@@ -322,6 +317,17 @@ final class GatewayController: ObservableObject {
         let message: String
     }
 
+    private static func isOwnedDataDir(_ standardizedPath: String) -> Bool {
+        let fm = FileManager.default
+        let marker = (standardizedPath as NSString).appendingPathComponent(".llmpipe-root")
+        if fm.fileExists(atPath: marker) {
+            return true
+        }
+        let homeDir = (NSHomeDirectory() as NSString).standardizingPath
+        let legacyDefault = ((homeDir as NSString).appendingPathComponent(".llmpipe") as NSString).standardizingPath
+        return standardizedPath == legacyDefault
+    }
+
     private static func validateDataDir(_ raw: String) -> Result<String, ValidationError> {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
@@ -344,6 +350,20 @@ final class GatewayController: ObservableObject {
         ]
         if forbidden.contains(standardized) {
             return .failure(ValidationError(message: "Data directory cannot be /, your home directory, ~/.codex, ~/.claude, Desktop, Documents, or Downloads."))
+        }
+
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: standardized, isDirectory: &isDir) {
+            if !isDir.boolValue {
+                return .failure(ValidationError(message: "Choose an empty folder or an existing LLMPipe data directory."))
+            }
+            if !isOwnedDataDir(standardized) {
+                let contents = (try? fm.contentsOfDirectory(atPath: standardized)) ?? []
+                if !contents.isEmpty {
+                    return .failure(ValidationError(message: "Choose an empty folder or an existing LLMPipe data directory."))
+                }
+            }
         }
         return .success(standardized)
     }
@@ -386,24 +406,6 @@ final class GatewayController: ObservableObject {
                 setCommandError(validationError.message)
             }
         }
-    }
-
-    private static func validateCodexHome(_ raw: String) -> Result<String, ValidationError> {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            return .success("")
-        }
-        let expanded = (trimmed as NSString).expandingTildeInPath
-        guard expanded.hasPrefix("/") else {
-            return .failure(ValidationError(message: "Codex home must be an absolute path (or start with ~/), e.g. ~/.llmpipe/codex."))
-        }
-        let standardized = (expanded as NSString).standardizingPath
-        let homeDir = (NSHomeDirectory() as NSString).standardizingPath
-        let personalCodex = ((homeDir as NSString).appendingPathComponent(".codex") as NSString).standardizingPath
-        if standardized == "/" || standardized == homeDir || standardized == personalCodex {
-            return .failure(ValidationError(message: "Codex home cannot be /, your home directory, or your personal ~/.codex directory."))
-        }
-        return .success(standardized)
     }
 
     private static func setOrRemove(_ env: inout [String: Any], key: String, value: String) {
@@ -531,16 +533,22 @@ final class GatewayController: ObservableObject {
         }
     }
 
+    private func configuredDataDirEnv() -> [String: String] {
+        let trimmed = config.llmpipeHome.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [:] }
+        if case .success(let resolved) = Self.validateDataDir(trimmed), !resolved.isEmpty {
+            return ["LLMPIPE_HOME": resolved]
+        }
+        return [:]
+    }
+
     func uninstallGateway() async {
         isBusy = true
         busyMessage = "Uninstalling llmpipe..."
         clearError()
 
-        let effectiveRoot = config.effectiveDataDir
-        var extraEnv: [String: String] = [:]
-        if case .success(let customHome) = Self.validateDataDir(config.llmpipeHome), !customHome.isEmpty {
-            extraEnv["LLMPIPE_HOME"] = customHome
-        }
+        let effectiveRoot = (config.effectiveDataDir as NSString).standardizingPath
+        let extraEnv = configuredDataDirEnv()
 
         if let binPath = findLLMPipeBinary(syncBundled: false) {
             let result = await Self.runProcess(executable: binPath, arguments: ["uninstall"], extraEnv: extraEnv)
@@ -555,15 +563,19 @@ final class GatewayController: ObservableObject {
             }
         }
 
-        // Remove installed binary and any residual state.
+        // Remove installed binary and any residual state only inside an owned data root.
         let fm = FileManager.default
         let home = NSHomeDirectory()
         try? fm.removeItem(atPath: installedBinPath)
         try? fm.removeItem(atPath: "\(home)/.gemini/config/agents/llmpipe.md")
-        if case .success(let safeRoot) = Self.validateDataDir(effectiveRoot), !safeRoot.isEmpty {
+        if case .success(let safeRoot) = Self.validateDataDir(effectiveRoot),
+           !safeRoot.isEmpty,
+           Self.isOwnedDataDir(safeRoot) {
             try? fm.removeItem(atPath: "\(safeRoot)/codex")
             try? fm.removeItem(atPath: "\(safeRoot)/cwd")
             try? fm.removeItem(atPath: "\(safeRoot)/codex-framing.md")
+            try? fm.removeItem(atPath: "\(safeRoot)/.llmpipe-root")
+            try? fm.removeItem(atPath: "\(safeRoot)/.DS_Store")
             if let contents = try? fm.contentsOfDirectory(atPath: safeRoot), contents.isEmpty {
                 try? fm.removeItem(atPath: safeRoot)
             }
@@ -589,7 +601,11 @@ final class GatewayController: ObservableObject {
         busyMessage = busyLabel
         clearError()
 
-        let result = await Self.runProcess(executable: bin, arguments: [subcommand])
+        let result = await Self.runProcess(
+            executable: bin,
+            arguments: [subcommand],
+            extraEnv: configuredDataDirEnv()
+        )
 
         isBusy = false
         busyMessage = nil

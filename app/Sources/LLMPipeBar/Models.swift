@@ -358,7 +358,7 @@ enum BackendProvider: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .claude: return "Claude"
         case .codex: return "Codex"
-        case .agy: return "Agy (Gemini)"
+        case .agy: return "Agy"
         }
     }
 }

@@ -240,16 +240,22 @@ struct MenuContentView: View {
     }
 
     private var notInstalledView: some View {
-        Button {
-            openWindow(id: "setup-wizard")
-            NSApp.activate(ignoringOtherApps: true)
-        } label: {
-            Text("Open Setup…")
-                .frame(maxWidth: .infinity)
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Not set up")
+                .font(.caption)
+                .foregroundColor(.secondary)
+
+            Button {
+                openWindow(id: "setup-wizard")
+                NSApp.activate(ignoringOtherApps: true)
+            } label: {
+                Text("Start Setup…")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.regular)
+            .disabled(controller.isBusy)
         }
-        .buttonStyle(.borderedProminent)
-        .controlSize(.regular)
-        .disabled(controller.isBusy)
     }
 
     private var installedOverviewView: some View {
@@ -393,7 +399,7 @@ struct MenuContentView: View {
     private func providerTrailingView(provider: BackendProvider, status: BackendStatus?) -> some View {
         if let status {
             if !status.installed {
-                Text("Not installed")
+                Text("Not set up")
                     .font(.caption)
                     .foregroundColor(.secondary)
             } else if !status.loggedIn {

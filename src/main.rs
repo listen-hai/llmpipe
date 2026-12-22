@@ -54,6 +54,8 @@ pub struct State {
     /// A hung CLI would otherwise hold its slot forever; four of them wedge the
     /// gateway until every client gives up.
     pub timeout: std::time::Duration,
+    /// Whether the `claude` backend is enabled (`false` when `LLMPIPE_SKIP_CLAUDE=1`).
+    pub claude_enabled: bool,
     /// Isolated codex environment for `codex/` models; `None` (codex not runnable) makes them 501s.
     pub codex: Option<codex::CodexEnv>,
     /// Environment for `agy/` models; `None` (agy not runnable) makes them 501s.
@@ -141,7 +143,12 @@ async fn serve() {
     let port = env_port();
     let cwd = work_dir();
 
-    check_cli_version().await;
+    let claude_enabled = !service::skip_claude();
+    if claude_enabled {
+        check_cli_version().await;
+    } else {
+        println!("claude backend disabled ({}=1)", service::SKIP_CLAUDE);
+    }
     // Optional: without codex or agy the gateway still serves claude.
     let codex = codex::probe().await;
     if let Some(ref c) = codex {
@@ -151,7 +158,9 @@ async fn serve() {
     if let Some(ref a) = agy {
         println!("agy project: {}", a.project);
     }
-    println!("claude config dir: {}", session::config_dir());
+    if claude_enabled {
+        println!("claude config dir: {}", session::config_dir());
+    }
     println!("auth: {}", service::auth_status(false));
 
     // One request leaves one transcript, and they are the session index rather
@@ -185,6 +194,7 @@ async fn serve() {
         timeout: std::time::Duration::from_secs(
             std::env::var("LLMPIPE_TIMEOUT_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(600),
         ),
+        claude_enabled,
         codex,
         agy,
         claude_quota: std::sync::Mutex::new(None),

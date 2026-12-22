@@ -15,7 +15,12 @@ struct SetupWizardView: View {
     @State private var dataDir: String = ""
     @State private var portText: String = String(GatewayConfig.defaultPort)
     @State private var claudeToken: String = ""
+
     @State private var detectedCLIs: (claude: Bool, codex: Bool, agy: Bool) = (false, false, false)
+    @State private var selectClaude: Bool = false
+    @State private var selectCodex: Bool = false
+    @State private var selectAgy: Bool = false
+    @State private var codexSignedIn: Bool = false
 
     @State private var step1Error: String?
     @State private var installError: String?
@@ -23,13 +28,45 @@ struct SetupWizardView: View {
     @State private var copiedURL: Bool = false
     @State private var copiedResetTask: Task<Void, Never>?
 
-    private static let labelWidth: CGFloat = 80
+    private static let labelWidth: CGFloat = 68
+
+    private var hasAnyDetectedCLI: Bool {
+        detectedCLIs.claude || detectedCLIs.codex || detectedCLIs.agy
+    }
+
+    private var hasAnySelectedBackend: Bool {
+        selectClaude || selectCodex || selectAgy
+    }
+
+    private var effectiveDataDirPath: String {
+        let trimmed = dataDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return "\(NSHomeDirectory())/.llmpipe"
+        }
+        return ((trimmed as NSString).expandingTildeInPath as NSString).standardizingPath
+    }
+
+    private var displayDataDir: String {
+        let path = effectiveDataDirPath
+        let home = (NSHomeDirectory() as NSString).standardizingPath
+        if path == home {
+            return "~"
+        }
+        if path.hasPrefix(home + "/") {
+            return "~" + path.dropFirst(home.count)
+        }
+        return path
+    }
+
+    private var isExternalVolume: Bool {
+        effectiveDataDirPath.hasPrefix("/Volumes/")
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             stepDots
-                .padding(.top, 16)
-                .padding(.bottom, 12)
+                .padding(.top, 14)
+                .padding(.bottom, 10)
 
             Group {
                 switch step {
@@ -42,24 +79,30 @@ struct SetupWizardView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .padding(.horizontal, 28)
+            .padding(.horizontal, 24)
 
             Divider()
 
             footerBar
                 .padding(.horizontal, 20)
-                .padding(.vertical, 12)
+                .padding(.vertical, 10)
         }
-        .frame(width: 440, height: 340)
+        .frame(width: 460, height: 380)
         .onAppear {
             dataDir = controller.config.llmpipeHome
             portText = String(controller.config.port)
-            detectedCLIs = GatewayController.detectInstalledCLIs()
+            scanCLIs(autoSelectAllFound: true)
+            refreshCodexSignIn()
             NSApp.activate(ignoringOtherApps: true)
         }
         .onChange(of: step) { nextStep in
             if nextStep == .connect {
-                detectedCLIs = GatewayController.detectInstalledCLIs()
+                refreshCodexSignIn()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if step == .connect && selectCodex {
+                refreshCodexSignIn()
             }
         }
         .onDisappear {
@@ -79,23 +122,59 @@ struct SetupWizardView: View {
         }
     }
 
-    // MARK: - Step 1: Configure
+    // MARK: - Step 1: Detect & Choose
 
     private var configureStep: some View {
-        VStack(spacing: 18) {
-            Spacer(minLength: 0)
-
-            VStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
                 Image(nsImage: NSApp.applicationIconImage)
                     .resizable()
                     .interpolation(.high)
-                    .frame(width: 48, height: 48)
+                    .frame(width: 40, height: 40)
 
                 Text("Set up LLMPipe")
                     .font(.title3.weight(.semibold))
+
+                Spacer()
+
+                Button("Re-scan") {
+                    scanCLIs(autoSelectAllFound: false)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
 
-            VStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 8) {
+                backendChoiceRow(
+                    title: "Claude",
+                    cliName: "claude",
+                    found: detectedCLIs.claude,
+                    isSelected: $selectClaude
+                )
+                backendChoiceRow(
+                    title: "Codex",
+                    cliName: "codex",
+                    found: detectedCLIs.codex,
+                    isSelected: $selectCodex
+                )
+                backendChoiceRow(
+                    title: "Agy",
+                    cliName: "agy",
+                    found: detectedCLIs.agy,
+                    isSelected: $selectAgy
+                )
+
+                if !hasAnyDetectedCLI {
+                    Text("Install at least one CLI (claude, codex, or agy) to continue.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .padding(.top, 2)
+                }
+            }
+
+            Divider()
+
+            VStack(spacing: 8) {
                 HStack(spacing: 8) {
                     Text("Data Dir")
                         .font(.callout)
@@ -139,17 +218,68 @@ struct SetupWizardView: View {
         }
     }
 
-    // MARK: - Step 2: Connect
+    private func backendChoiceRow(
+        title: String,
+        cliName: String,
+        found: Bool,
+        isSelected: Binding<Bool>
+    ) -> some View {
+        HStack(spacing: 8) {
+            Toggle(isOn: isSelected) {
+                HStack(spacing: 6) {
+                    Text(title)
+                        .font(.callout.weight(.medium))
+                    Text("\(cliName) CLI")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            }
+            .toggleStyle(.checkbox)
+            .disabled(!found)
+
+            Spacer()
+
+            foundBadge(found: found)
+        }
+    }
+
+    // MARK: - Step 2: Connect Selected Backends
+
+    private var selectedBackends: [BackendProvider] {
+        var list: [BackendProvider] = []
+        if selectClaude { list.append(.claude) }
+        if selectCodex { list.append(.codex) }
+        if selectAgy { list.append(.agy) }
+        return list
+    }
 
     private var connectStep: some View {
         VStack(alignment: .leading, spacing: 12) {
             Spacer(minLength: 0)
 
+            ForEach(Array(selectedBackends.enumerated()), id: \.element.id) { index, backend in
+                if index > 0 {
+                    Divider()
+                }
+                connectRow(for: backend)
+            }
+
+            if let installError {
+                inlineErrorView(installError)
+            }
+
+            Spacer(minLength: 0)
+        }
+    }
+
+    @ViewBuilder
+    private func connectRow(for backend: BackendProvider) -> some View {
+        switch backend {
+        case .claude:
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Text("Claude")
                         .font(.callout.weight(.medium))
-                    statusBadge(installed: detectedCLIs.claude)
                     Spacer()
                     Button("Get Token") {
                         controller.loginProvider(.claude)
@@ -165,62 +295,66 @@ struct SetupWizardView: View {
                     }
             }
 
-            Divider()
-
+        case .codex:
             HStack(spacing: 8) {
                 Text("Codex")
                     .font(.callout.weight(.medium))
-                Text("Optional")
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
-                statusBadge(installed: detectedCLIs.codex)
+
+                if codexSignedIn {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption)
+                        Text("Signed in")
+                            .font(.caption2.weight(.medium))
+                    }
+                    .foregroundColor(.green)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.green.opacity(0.14))
+                    .clipShape(Capsule())
+                }
+
                 Spacer()
+
+                if !codexSignedIn {
+                    Button("Check") {
+                        refreshCodexSignIn()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
                 Button("Sign in") {
                     controller.loginProvider(.codex, dataDir: dataDir)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(!detectedCLIs.codex)
             }
 
-            Divider()
-
+        case .agy:
             HStack(spacing: 8) {
                 Text("Agy")
                     .font(.callout.weight(.medium))
-                Text("Optional")
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
-                statusBadge(installed: detectedCLIs.agy)
                 Spacer()
                 Button("Sign in") {
                     controller.loginProvider(.agy)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(!detectedCLIs.agy)
             }
-
-            if let installError {
-                inlineErrorView(installError)
-            }
-
-            Spacer(minLength: 0)
         }
     }
 
-    // MARK: - Step 3: Ready
+    // MARK: - Step 3: Ready & Good to Know
 
     private var readyStep: some View {
-        VStack(spacing: 16) {
-            Spacer(minLength: 0)
-
-            VStack(spacing: 10) {
+        VStack(spacing: 12) {
+            VStack(spacing: 8) {
                 Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 36))
+                    .font(.system(size: 32))
                     .foregroundColor(.green)
 
-                Text("LLMPipe is running")
+                Text("LLMPipe is ready")
                     .font(.title3.weight(.semibold))
             }
 
@@ -237,18 +371,62 @@ struct SetupWizardView: View {
                 .controlSize(.small)
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.vertical, 6)
             .background(Color.secondary.opacity(0.1))
             .clipShape(Capsule())
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Good to know")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.secondary)
+
+                noteRow(
+                    symbol: "lock.shield",
+                    text: "127.0.0.1 only — stays local for personal subscription use; do not expose publicly."
+                )
+                noteRow(
+                    symbol: "bell",
+                    text: "Uses your own 5h / weekly subscription limits; alerts fire at 20% and 5%."
+                )
+                noteRow(
+                    symbol: "folder",
+                    text: "State stays isolated in \(displayDataDir) (never touches ~/.claude or ~/.codex); Agy uses --project llmpipe."
+                )
+                if isExternalVolume {
+                    noteRow(
+                        symbol: "externaldrive",
+                        text: "Stop LLMPipe before ejecting your external drive."
+                    )
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+            .background(Color.secondary.opacity(0.07))
+            .cornerRadius(8)
 
             Toggle("Launch at Login", isOn: Binding(
                 get: { controller.launchBarAtLogin },
                 set: { controller.setLaunchBarAtLogin($0) }
             ))
             .toggleStyle(.switch)
+            .controlSize(.small)
             .disabled(!controller.canManageLoginItem)
 
             Spacer(minLength: 0)
+        }
+    }
+
+    private func noteRow(symbol: String, text: String) -> some View {
+        HStack(alignment: .top, spacing: 7) {
+            Image(systemName: symbol)
+                .font(.caption2)
+                .foregroundColor(.secondary)
+                .frame(width: 14, alignment: .center)
+                .padding(.top, 2)
+            Text(text)
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -274,6 +452,7 @@ struct SetupWizardView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
+                .disabled(!hasAnySelectedBackend)
 
             case .connect:
                 if isInstalling {
@@ -281,7 +460,7 @@ struct SetupWizardView: View {
                         .controlSize(.small)
                 }
 
-                Button("Install & Start") {
+                Button("Connect & Start") {
                     runInstall()
                 }
                 .buttonStyle(.borderedProminent)
@@ -289,7 +468,7 @@ struct SetupWizardView: View {
                 .disabled(
                     isInstalling
                         || controller.isBusy
-                        || claudeToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || (selectClaude && claudeToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 )
 
             case .ready:
@@ -304,13 +483,13 @@ struct SetupWizardView: View {
 
     // MARK: - Subviews & Actions
 
-    private func statusBadge(installed: Bool) -> some View {
-        Text(installed ? "Installed" : "Not found")
+    private func foundBadge(found: Bool) -> some View {
+        Text(found ? "Found" : "Not found")
             .font(.caption2.weight(.medium))
-            .foregroundColor(installed ? .green : .secondary)
+            .foregroundColor(found ? .green : .secondary)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
-            .background((installed ? Color.green : Color.secondary).opacity(0.14))
+            .background((found ? Color.green : Color.secondary).opacity(0.14))
             .clipShape(Capsule())
     }
 
@@ -333,6 +512,26 @@ struct SetupWizardView: View {
         .cornerRadius(6)
     }
 
+    private func scanCLIs(autoSelectAllFound: Bool) {
+        let previous = detectedCLIs
+        let detected = GatewayController.detectInstalledCLIs()
+        detectedCLIs = detected
+
+        if autoSelectAllFound {
+            selectClaude = detected.claude
+            selectCodex = detected.codex
+            selectAgy = detected.agy
+        } else {
+            if !detected.claude { selectClaude = false } else if !previous.claude { selectClaude = true }
+            if !detected.codex { selectCodex = false } else if !previous.codex { selectCodex = true }
+            if !detected.agy { selectAgy = false } else if !previous.agy { selectAgy = true }
+        }
+    }
+
+    private func refreshCodexSignIn() {
+        codexSignedIn = GatewayController.isCodexSignedIn(dataDir: dataDir)
+    }
+
     private func validatedPort() -> Int? {
         guard let port = Int(portText.trimmingCharacters(in: .whitespacesAndNewlines)),
               (1...65535).contains(port) else {
@@ -342,6 +541,10 @@ struct SetupWizardView: View {
     }
 
     private func advanceFromConfigure() {
+        guard hasAnySelectedBackend else {
+            step1Error = "Select at least one backend to continue."
+            return
+        }
         guard validatedPort() != nil else {
             step1Error = "Port must be between 1 and 65535."
             return
@@ -350,6 +553,7 @@ struct SetupWizardView: View {
         case .success(let resolved):
             dataDir = resolved
             step1Error = nil
+            refreshCodexSignIn()
             step = .connect
         case .failure(let error):
             step1Error = error.message
@@ -363,13 +567,15 @@ struct SetupWizardView: View {
         }
         installError = nil
         isInstalling = true
-        let token = claudeToken
+        let token = selectClaude ? claudeToken : ""
+        let enableClaude = selectClaude
 
         Task {
             let error = await controller.installHeadless(
                 port: port,
                 dataDir: dataDir,
-                claudeToken: token
+                claudeToken: token,
+                enableClaude: enableClaude
             )
             isInstalling = false
             if let error {

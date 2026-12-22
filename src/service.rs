@@ -6,7 +6,16 @@
 use std::process::Command;
 
 const AUTH_TOKEN: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+pub const SKIP_CLAUDE: &str = "LLMPIPE_SKIP_CLAUDE";
 const ROOT_MARKER: &str = ".llmpipe-root";
+
+pub fn skip_claude_val(v: Option<&str>) -> bool {
+    v.map(str::trim) == Some("1")
+}
+
+pub fn skip_claude() -> bool {
+    skip_claude_val(env_var(SKIP_CLAUDE).as_deref())
+}
 
 fn home() -> String {
     std::env::var("HOME").expect("HOME")
@@ -138,6 +147,7 @@ fn env_block(port: u16) -> String {
         "LLMPIPE_KEEP_SESSIONS_SECS",
         "LLMPIPE_CODEX_HOME",
         "LLMPIPE_AGY_PROJECT",
+        SKIP_CLAUDE,
         AUTH_TOKEN,
     ] {
         if let Some(v) = env_var(k) {
@@ -353,18 +363,50 @@ fn registered() -> bool {
     std::path::Path::new(&sys::unit_path()).exists()
 }
 
-pub fn install(port: u16) -> Result<(), String> {
+fn validate_install_backends(
+    has_auth_token: bool,
+    skip_claude: bool,
+    claude_ok: impl FnOnce() -> Result<(), String>,
+    codex_ok: impl FnOnce() -> bool,
+    agy_ok: impl FnOnce() -> bool,
+) -> Result<(), String> {
+    if skip_claude {
+        if codex_ok() || agy_ok() {
+            return Ok(());
+        }
+        return Err(format!(
+            "{SKIP_CLAUDE}=1 is set, but neither `codex` nor `agy` is runnable"
+        ));
+    }
     // The daemon's claude has no login of its own, so a unit without the token
     // registers a service that fails every request — and the supervisor keeps
     // it failing. Refuse instead. This also protects an existing token: install
     // rewrites the unit from the shell, so a re-install without the variable
     // would silently drop the only copy.
-    if env_var(AUTH_TOKEN).is_none() {
+    if !has_auth_token {
         return Err(format!("{AUTH_TOKEN} not set — run `claude setup-token`, then `{AUTH_TOKEN}=<token> llmpipe install`"));
     }
     // The unit inherits this shell's PATH, so if `claude` is not findable now
     // the daemon would start, exit, and be restarted forever.
-    run("claude", &["--version"]).map_err(|e| format!("`claude` not runnable: {e}"))?;
+    claude_ok().map_err(|e| format!("`claude` not runnable: {e}"))?;
+    Ok(())
+}
+
+fn start_auth_check(has_auth_token: bool, skip_claude: bool) -> Result<(), String> {
+    if !has_auth_token && !skip_claude {
+        return Err(format!("the service file has no {AUTH_TOKEN}; run `llmpipe install` again with it"));
+    }
+    Ok(())
+}
+
+pub fn install(port: u16) -> Result<(), String> {
+    validate_install_backends(
+        env_var(AUTH_TOKEN).is_some(),
+        skip_claude(),
+        || run("claude", &["--version"]),
+        || run("codex", &["--version"]).is_ok(),
+        || run("agy", &["--version"]).is_ok(),
+    )?;
     let root = data_dir();
     ensure_safe_install_dir(&root, &home())?;
     let log = format!("{root}/llmpipe.log");
@@ -624,9 +666,8 @@ pub fn start() -> Result<(), String> {
     // A unit written before the token existed would start a daemon that fails
     // every request; only a re-install can fix it, so say so here rather than
     // in the log.
-    if !unit_has(AUTH_TOKEN) {
-        return Err(format!("the service file has no {AUTH_TOKEN}; run `llmpipe install` again with it"));
-    }
+    let skip = skip_claude_val(unit_env_value(SKIP_CLAUDE).as_deref());
+    start_auth_check(unit_has(AUTH_TOKEN), skip)?;
     if sys::running() {
         println!("already running");
         return Ok(());
@@ -786,6 +827,14 @@ fn unit_env_value(k: &str) -> Option<String> {
 /// not verified: llmpipe never uses the value, and a revoked or expired token
 /// looks the same here until a request fails.
 pub fn auth_status(daemon: bool) -> String {
+    let skipped = if daemon {
+        skip_claude_val(unit_env_value(SKIP_CLAUDE).as_deref())
+    } else {
+        skip_claude()
+    };
+    if skipped {
+        return format!("claude disabled ({SKIP_CLAUDE}=1)");
+    }
     let present = if daemon { unit_has(AUTH_TOKEN) } else { env_var(AUTH_TOKEN).is_some() };
     if present {
         format!("static token ({AUTH_TOKEN}{})", if daemon { " in the service file" } else { "" })
@@ -993,5 +1042,34 @@ mod units {
             resolve_maintenance_data_dir(None, None, user_home).unwrap(),
             "/Users/example/.llmpipe"
         );
+    }
+
+    #[test]
+    fn skip_claude_logic_enforces_token_by_default_and_allows_codex_or_agy_when_skipped() {
+        assert!(!skip_claude_val(None));
+        assert!(!skip_claude_val(Some("")));
+        assert!(!skip_claude_val(Some("0")));
+        assert!(!skip_claude_val(Some("true")));
+        assert!(skip_claude_val(Some("1")));
+        assert!(skip_claude_val(Some(" 1 ")));
+
+        // Default (not skipping Claude): requires AUTH_TOKEN and runnable claude.
+        assert!(validate_install_backends(false, false, || Ok(()), || true, || true).is_err());
+        assert!(validate_install_backends(true, false, || Err("missing".into()), || true, || true).is_err());
+        assert!(validate_install_backends(true, false, || Ok(()), || false, || false).is_ok());
+
+        // Skipping Claude: succeeds without AUTH_TOKEN or claude when codex or agy is runnable.
+        assert!(validate_install_backends(false, true, || Err("missing".into()), || true, || false).is_ok());
+        assert!(validate_install_backends(false, true, || Err("missing".into()), || false, || true).is_ok());
+        assert!(validate_install_backends(false, true, || Err("missing".into()), || false, || false).is_err());
+
+        // Start check: requires AUTH_TOKEN unless LLMPIPE_SKIP_CLAUDE=1 is in the unit.
+        assert!(start_auth_check(false, false).is_err());
+        assert!(start_auth_check(true, false).is_ok());
+        assert!(start_auth_check(false, true).is_ok());
+
+        // Unit env round-trip for LLMPIPE_SKIP_CLAUDE.
+        let line = sys::env_line(SKIP_CLAUDE, "1");
+        assert!(skip_claude_val(sys::parse_env_value(&line, SKIP_CLAUDE).as_deref()));
     }
 }

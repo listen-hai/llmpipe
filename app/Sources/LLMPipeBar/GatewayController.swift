@@ -711,10 +711,24 @@ final class GatewayController: ObservableObject {
         )
     }
 
+    nonisolated static func isCodexSignedIn(dataDir: String) -> Bool {
+        let trimmed = dataDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        let root = trimmed.isEmpty
+            ? "\(NSHomeDirectory())/.llmpipe"
+            : (trimmed as NSString).expandingTildeInPath
+        let authPath = "\((root as NSString).standardizingPath)/codex/auth.json"
+        return FileManager.default.fileExists(atPath: authPath)
+    }
+
     /// Installs and starts the gateway headlessly without launching Terminal.
     /// Returns `nil` on success, or a concise error message on failure.
     /// Never logs or prints `claudeToken`.
-    func installHeadless(port: Int, dataDir: String, claudeToken: String) async -> String? {
+    func installHeadless(
+        port: Int,
+        dataDir: String,
+        claudeToken: String,
+        enableClaude: Bool = true
+    ) async -> String? {
         guard (1...65535).contains(port) else {
             return "Port must be between 1 and 65535."
         }
@@ -728,7 +742,7 @@ final class GatewayController: ObservableObject {
         }
 
         let trimmedToken = claudeToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedToken.isEmpty else {
+        if enableClaude && trimmedToken.isEmpty {
             return "Paste your Claude OAuth token to continue."
         }
 
@@ -746,13 +760,20 @@ final class GatewayController: ObservableObject {
         }
 
         isBusy = true
-        busyMessage = "Installing gateway..."
+        busyMessage = "Setting up gateway..."
         clearError()
 
         var extraEnv: [String: String] = [
             "LLMPIPE_PORT": String(port),
-            "CLAUDE_CODE_OAUTH_TOKEN": trimmedToken,
         ]
+        var unsetEnv: [String] = []
+        if enableClaude {
+            extraEnv["CLAUDE_CODE_OAUTH_TOKEN"] = trimmedToken
+            unsetEnv.append("LLMPIPE_SKIP_CLAUDE")
+        } else {
+            extraEnv["LLMPIPE_SKIP_CLAUDE"] = "1"
+            unsetEnv.append("CLAUDE_CODE_OAUTH_TOKEN")
+        }
         if !validatedHome.isEmpty {
             extraEnv["LLMPIPE_HOME"] = validatedHome
         }
@@ -760,19 +781,22 @@ final class GatewayController: ObservableObject {
         let result = await Self.runProcess(
             executable: binPath,
             arguments: ["install"],
-            extraEnv: extraEnv
+            extraEnv: extraEnv,
+            unsetEnv: unsetEnv
         )
 
         isBusy = false
         busyMessage = nil
 
         guard result.exitCode == 0 else {
-            let raw = result.combinedOutput.replacingOccurrences(of: trimmedToken, with: "[redacted]")
+            let raw = trimmedToken.isEmpty
+                ? result.combinedOutput
+                : result.combinedOutput.replacingOccurrences(of: trimmedToken, with: "[redacted]")
             let firstLine = raw
                 .split(whereSeparator: \.isNewline)
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .first { !$0.isEmpty }
-            return firstLine ?? "Installation failed (exit \(result.exitCode))."
+            return firstLine ?? "Setup failed (exit \(result.exitCode))."
         }
 
         try? await Task.sleep(for: .milliseconds(400))
@@ -1056,17 +1080,19 @@ final class GatewayController: ObservableObject {
     private nonisolated static func runProcess(
         executable: String,
         arguments: [String],
-        extraEnv: [String: String] = [:]
+        extraEnv: [String: String] = [:],
+        unsetEnv: [String] = []
     ) async -> CommandResult {
         await Task.detached(priority: .userInitiated) {
-            runProcessSync(executable: executable, arguments: arguments, extraEnv: extraEnv)
+            runProcessSync(executable: executable, arguments: arguments, extraEnv: extraEnv, unsetEnv: unsetEnv)
         }.value
     }
 
     private nonisolated static func runProcessSync(
         executable: String,
         arguments: [String],
-        extraEnv: [String: String] = [:]
+        extraEnv: [String: String] = [:],
+        unsetEnv: [String] = []
     ) -> CommandResult {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
@@ -1077,6 +1103,9 @@ final class GatewayController: ObservableObject {
         let home = NSHomeDirectory()
         let extraPath = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
         env["PATH"] = env["PATH"].map { "\($0):\(extraPath)" } ?? extraPath
+        for key in unsetEnv {
+            env.removeValue(forKey: key)
+        }
         for (k, v) in extraEnv {
             env[k] = v
         }

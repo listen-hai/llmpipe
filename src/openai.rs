@@ -131,10 +131,14 @@ pub async fn models(St(state): St<Arc<State>>, headers: HeaderMap) -> Response {
     if let Some(e) = authorized(&state, &headers) {
         return e;
     }
-    let mut data: Vec<Value> = MODELS
-        .iter()
-        .map(|(id, _)| model_entry(id, DEFAULT_CLAUDE_CONTEXT, &["text", "image", "file"]))
-        .collect();
+    let mut data: Vec<Value> = if state.claude_enabled {
+        MODELS
+            .iter()
+            .map(|(id, _)| model_entry(id, DEFAULT_CLAUDE_CONTEXT, &["text", "image", "file"]))
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     if let Some(codex) = &state.codex {
         if codex.models.is_empty() {
@@ -188,10 +192,12 @@ pub async fn status(St(state): St<Arc<State>>, headers: HeaderMap) -> Response {
 
     let in_use = |b: Backend| state.max_concurrent.saturating_sub(state.slots.available(b));
 
-    let claude_logged_in = std::env::var("CLAUDE_CODE_OAUTH_TOKEN")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .is_some();
+    let claude_installed = state.claude_enabled;
+    let claude_logged_in = claude_installed
+        && std::env::var("CLAUDE_CODE_OAUTH_TOKEN")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .is_some();
     let claude_quota = state.claude_quota.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
     let (codex_installed, codex_logged_in, codex_home, codex_quota) = match &state.codex {
@@ -234,7 +240,7 @@ pub async fn status(St(state): St<Arc<State>>, headers: HeaderMap) -> Response {
         "max_concurrent": state.max_concurrent,
         "backends": {
             "claude": {
-                "installed": true,
+                "installed": claude_installed,
                 "logged_in": claude_logged_in,
                 "in_use": in_use(Backend::Claude),
                 "max_concurrent": state.max_concurrent,
@@ -319,6 +325,9 @@ pub async fn chat(
     let declared: Vec<String> = tools.iter().filter_map(tool_name).collect();
     let requested_model = resolve_model(body.get("model").and_then(Value::as_str), default_model());
     let (backend, model) = match route::route(requested_model) {
+        Ok((Backend::Claude, _)) if !state.claude_enabled => {
+            return err(StatusCode::NOT_IMPLEMENTED, "claude is disabled", "backend_unavailable")
+        }
         Ok((Backend::Claude, m)) => (Backend::Claude, map_model(m)),
         Ok((Backend::Codex, _)) if state.codex.is_none() => {
             return err(StatusCode::NOT_IMPLEMENTED, "codex is not installed", "backend_unavailable")

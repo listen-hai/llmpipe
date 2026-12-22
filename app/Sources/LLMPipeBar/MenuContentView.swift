@@ -235,11 +235,6 @@ struct MenuContentView: View {
 
     private var notInstalledView: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Local OpenAI-compatible gateway for Claude, Codex, and Agy.")
-                .font(.caption)
-                .foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
             HStack(spacing: 6) {
                 Text("Data Dir")
                     .font(.caption)

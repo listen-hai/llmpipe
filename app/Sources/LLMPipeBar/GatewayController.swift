@@ -370,8 +370,6 @@ final class GatewayController: ObservableObject {
 
     func chooseDataDir(initialPath: String? = nil, onSelect: ((String) -> Void)? = nil) {
         let panel = NSOpenPanel()
-        panel.title = "Choose LLMPipe Data Directory"
-        panel.message = "Select a folder (for example on an external drive) for llmpipe state, caches, and logs."
         panel.prompt = "Select"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true

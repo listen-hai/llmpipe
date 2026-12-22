@@ -44,6 +44,7 @@ cp "$RUST_BIN" "$RESOURCES_DIR/llmpipe"
 chmod +x "$RESOURCES_DIR/llmpipe"
 
 cp "$REPO_ROOT/LICENSE" "$RESOURCES_DIR/LICENSE"
+cp "$REPO_ROOT/app/Resources/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
 
 cat > "$CONTENTS_DIR/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -54,6 +55,8 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
   <string>en</string>
   <key>CFBundleExecutable</key>
   <string>LLMPipeBar</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
   <string>dev.llmpipe.menubar</string>
   <key>CFBundleInfoDictionaryVersion</key>

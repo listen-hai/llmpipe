@@ -8,6 +8,13 @@ use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Child;
 
+/// Discovered model metadata advertised by `/v1/models`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelInfo {
+    pub id: String,
+    pub context_length: Option<u64>,
+}
+
 /// One thing a CLI said, in the terms the OpenAI layer needs.
 #[derive(Debug, PartialEq)]
 pub enum Out {

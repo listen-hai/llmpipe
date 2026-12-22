@@ -155,9 +155,14 @@ struct MenuContentView: View {
     private var headerDotColor: Color {
         switch controller.connectionState {
         case .running(let status):
-            let installed = [status.claude, status.codex, status.agy].filter(\.installed)
-            let needsLogin = !installed.isEmpty && installed.contains { !$0.loggedIn }
-            return needsLogin ? .orange : .green
+            switch status.worstQuotaSeverity {
+            case .critical: return .red
+            case .low: return .orange
+            case .normal:
+                let installed = [status.claude, status.codex, status.agy].filter(\.installed)
+                let needsLogin = !installed.isEmpty && installed.contains { !$0.loggedIn }
+                return needsLogin ? .orange : .green
+            }
         case .unauthorized:
             return .orange
         case .stopped, .notInstalled:
@@ -293,6 +298,10 @@ struct MenuContentView: View {
                 .controlSize(.small)
             }
 
+            if let entries = controller.currentStatus?.lowQuotaEntries(threshold: 10), !entries.isEmpty {
+                lowQuotaBanner(entries: entries)
+            }
+
             Divider()
 
             // Providers list (flat rows separated by dividers)
@@ -304,6 +313,29 @@ struct MenuContentView: View {
                 providerRow(provider: .agy, status: controller.currentStatus?.agy)
             }
         }
+    }
+
+    private func lowQuotaBanner(entries: [LowQuotaEntry]) -> some View {
+        let isCritical = entries.contains { $0.severity == .critical }
+        let tint: Color = isCritical ? .red : .orange
+        let summary = entries
+            .map { "\($0.provider.displayName) \(Int(floor($0.remainingPercent)))%" }
+            .joined(separator: ", ")
+        return HStack(spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.caption2)
+                .foregroundColor(tint)
+            Text(verbatim: "Low quota: \(summary)")
+                .font(.caption)
+                .foregroundColor(.primary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(tint.opacity(0.12))
+        .cornerRadius(6)
     }
 
     private func providerRow(provider: BackendProvider, status: BackendStatus?) -> some View {
@@ -345,7 +377,7 @@ struct MenuContentView: View {
                                     Spacer()
                                     Text(verbatim: quotaSummaryText(for: group))
                                         .font(.system(.caption2, design: .monospaced))
-                                        .foregroundColor(.secondary)
+                                        .foregroundColor(quotaTextColor(for: group.severity))
                                 }
                                 quotaBarView(for: group)
                             }
@@ -374,7 +406,7 @@ struct MenuContentView: View {
                 if quota.groups.count == 1, let group = quota.groups.first {
                     Text(verbatim: quotaSummaryText(for: group))
                         .font(.system(.caption, design: .monospaced))
-                        .foregroundColor(.secondary)
+                        .foregroundColor(quotaTextColor(for: group.severity))
                 }
             } else {
                 Text("Ready")
@@ -419,13 +451,28 @@ struct MenuContentView: View {
     private func providerDotColor(for status: BackendStatus?) -> Color {
         guard let status else { return .gray.opacity(0.6) }
         if !status.installed { return .gray.opacity(0.6) }
-        return status.loggedIn ? .green : .orange
+        guard status.loggedIn else { return .orange }
+        switch status.quotaSeverity {
+        case .critical: return .red
+        case .low: return .orange
+        case .normal: return .green
+        }
     }
 
     private func quotaColor(for percent: Double) -> Color {
-        if percent <= 15 { return .red }
-        if percent <= 40 { return .orange }
-        return .green
+        switch QuotaSeverity.from(remainingPercent: percent) {
+        case .critical: return .red
+        case .low: return .orange
+        case .normal: return .green
+        }
+    }
+
+    private func quotaTextColor(for severity: QuotaSeverity) -> Color {
+        switch severity {
+        case .critical: return .red
+        case .low: return .orange
+        case .normal: return .secondary
+        }
     }
 
     // MARK: - Settings
@@ -500,6 +547,12 @@ struct MenuContentView: View {
                 ))
                 .font(.caption)
                 .disabled(!controller.canManageLoginItem)
+
+                Toggle("Low Quota Alerts", isOn: Binding(
+                    get: { controller.lowQuotaAlertsEnabled },
+                    set: { controller.setLowQuotaAlertsEnabled($0) }
+                ))
+                .font(.caption)
             }
 
             Button {

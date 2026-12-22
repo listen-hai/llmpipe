@@ -95,6 +95,35 @@ fn is_loopback_host(h: &str) -> bool {
     matches!(name.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1")
 }
 
+const DEFAULT_CLAUDE_CONTEXT: u64 = 200_000;
+const DEFAULT_CODEX_CONTEXT: u64 = 272_000;
+const DEFAULT_AGY_CONTEXT: u64 = 1_000_000;
+
+fn model_entry(id: &str, context_length: u64, input_modalities: &[&str]) -> Value {
+    json!({
+        "id": id,
+        "object": "model",
+        "owned_by": "llmpipe",
+        "context_length": context_length,
+        "supported_parameters": ["tools", "tool_choice", "stream", "reasoning_effort"],
+        "architecture": {
+            "input_modalities": input_modalities,
+        },
+        "pricing": {
+            "prompt": "0",
+            "completion": "0",
+        },
+    })
+}
+
+fn default_agy_context(id: &str) -> u64 {
+    if id.contains("claude") {
+        DEFAULT_CLAUDE_CONTEXT
+    } else {
+        DEFAULT_AGY_CONTEXT
+    }
+}
+
 pub async fn models(St(state): St<Arc<State>>, headers: HeaderMap) -> Response {
     // supported_parameters is deliberately short and honest: temperature, top_p,
     // seed, n and logprobs have no CLI equivalent, so we advertise their absence
@@ -102,20 +131,52 @@ pub async fn models(St(state): St<Arc<State>>, headers: HeaderMap) -> Response {
     if let Some(e) = authorized(&state, &headers) {
         return e;
     }
-    let codex = if state.codex.is_some() { CODEX_MODELS } else { &[] };
-    let agy = if state.agy.is_some() { AGY_MODELS } else { &[] };
-    let ids = MODELS
+    let mut data: Vec<Value> = MODELS
         .iter()
-        .map(|(id, _)| *id)
-        .chain(codex.iter().copied())
-        .chain(agy.iter().copied());
+        .map(|(id, _)| model_entry(id, DEFAULT_CLAUDE_CONTEXT, &["text", "image", "file"]))
+        .collect();
+
+    if let Some(codex) = &state.codex {
+        if codex.models.is_empty() {
+            data.extend(
+                CODEX_MODELS
+                    .iter()
+                    .map(|id| model_entry(id, DEFAULT_CODEX_CONTEXT, &["text", "image", "file"])),
+            );
+        } else {
+            data.extend(codex.models.iter().map(|m| {
+                model_entry(
+                    &m.id,
+                    m.context_length.unwrap_or(DEFAULT_CODEX_CONTEXT),
+                    &["text", "image", "file"],
+                )
+            }));
+        }
+    }
+
+    if let Some(agy) = &state.agy {
+        if agy.models.is_empty() {
+            data.extend(
+                AGY_MODELS
+                    .iter()
+                    .map(|id| model_entry(id, default_agy_context(id), &["text", "file"])),
+            );
+        } else {
+            data.extend(agy.models.iter().map(|m| {
+                model_entry(
+                    &m.id,
+                    m.context_length.unwrap_or_else(|| default_agy_context(&m.id)),
+                    &["text", "file"],
+                )
+            }));
+        }
+    }
+
     Json(json!({
         "object": "list",
-        "data": ids.map(|id| json!({
-            "id": id, "object": "model", "owned_by": "llmpipe",
-            "supported_parameters": ["tools", "tool_choice", "stream", "reasoning_effort"],
-        })).collect::<Vec<_>>()
-    })).into_response()
+        "data": data,
+    }))
+    .into_response()
 }
 
 const AGY_QUOTA_TTL: std::time::Duration = std::time::Duration::from_secs(60);
@@ -718,7 +779,13 @@ async fn collect(
     // normal reply.
     if !ended {
         let m = last_words(errs).await;
-        return with_quota(err(StatusCode::BAD_GATEWAY, &m, classify(&m)), quota);
+        let code = classify(&m);
+        let status = if code == "rate_limit_exceeded" {
+            StatusCode::TOO_MANY_REQUESTS
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+        return with_quota(err(status, &m, code), quota);
     }
 
     let mut sent = sentinel::Sentinel::default();
@@ -767,6 +834,22 @@ fn with_quota(mut r: Response, quota: Option<String>) -> Response {
     r
 }
 
+fn has_http_429(m: &str) -> bool {
+    let bytes = m.as_bytes();
+    let mut i = 0;
+    while let Some(pos) = m[i..].find("429") {
+        let start = i + pos;
+        let end = start + 3;
+        let before_ok = start == 0 || !bytes[start - 1].is_ascii_digit();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_digit();
+        if before_ok && after_ok {
+            return true;
+        }
+        i = start + 1;
+    }
+    false
+}
+
 /// Order matters: a context overflow says "limit" too, and misreading it as a
 /// rate limit makes the client retry a request that can never fit.
 fn classify(msg: &str) -> &'static str {
@@ -776,8 +859,14 @@ fn classify(msg: &str) -> &'static str {
     } else if m.contains("auth") || m.contains("login") || m.contains("credential") {
         "invalid_api_key"
     } else if m.contains("rate limit")
+        || m.contains("rate_limit")
         || m.contains("quota")
         || m.contains("usage limit")
+        || m.contains("usage_limit_reached")
+        || m.contains("resource_exhausted")
+        || m.contains("too many requests")
+        || m.contains("limit reached")
+        || has_http_429(&m)
         // The CLI's own wording when a subscription window is exhausted.
         || (m.contains("limit") && (m.contains("resets") || m.contains("upgrade")))
     {
@@ -812,8 +901,37 @@ mod tests {
 
     #[test]
     fn quota_error_classified() {
-        assert_eq!(classify("You've hit your limit · resets at 5pm"), "rate_limit_exceeded");
+        for m in [
+            "You've hit your limit · resets at 5pm",
+            "usage_limit_reached: please try again later",
+            "quota_exceeded for model",
+            "rate_limit_error from upstream",
+            "HTTP 429 Too Many Requests",
+            "status=429",
+            "RESOURCE_EXHAUSTED: Gemini quota depleted",
+            "Weekly limit reached",
+            "too many requests, slow down",
+        ] {
+            assert_eq!(classify(m), "rate_limit_exceeded", "{m}");
+        }
         assert_eq!(classify("Prompt is too long"), "context_length_exceeded");
+        assert_eq!(classify("request req_14290 failed"), "upstream_error");
+    }
+
+    #[test]
+    fn model_entry_has_openrouter_metadata() {
+        let entry = model_entry("codex/gpt-6.2-sol", 500_000, &["text", "image", "file"]);
+        assert_eq!(entry["id"], "codex/gpt-6.2-sol");
+        assert_eq!(entry["object"], "model");
+        assert_eq!(entry["owned_by"], "llmpipe");
+        assert_eq!(entry["context_length"], 500_000);
+        assert_eq!(entry["supported_parameters"], json!(["tools", "tool_choice", "stream", "reasoning_effort"]));
+        assert_eq!(entry["architecture"]["input_modalities"], json!(["text", "image", "file"]));
+        assert_eq!(entry["pricing"], json!({"prompt": "0", "completion": "0"}));
+
+        let agy_entry = model_entry("agy/gemini-4-neon-high", default_agy_context("agy/gemini-4-neon-high"), &["text", "file"]);
+        assert_eq!(agy_entry["context_length"], 1_000_000);
+        assert_eq!(agy_entry["architecture"]["input_modalities"], json!(["text", "file"]));
     }
 
     /// A context overflow that says "limit" must not be retryable — the client

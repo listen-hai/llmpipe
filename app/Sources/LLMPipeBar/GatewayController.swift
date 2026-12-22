@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 import Foundation
 import ServiceManagement
+import UserNotifications
 
 @MainActor
 final class GatewayController: ObservableObject {
@@ -14,6 +15,9 @@ final class GatewayController: ObservableObject {
     @Published var lastUpdated: Date?
     @Published var launchBarAtLogin: Bool = false
     @Published var canManageLoginItem: Bool = false
+    @Published var lowQuotaAlertsEnabled: Bool = true
+
+    private static let lowQuotaAlertsKey = "llmpipe.lowQuotaAlertsEnabled"
 
     private let plistPath: String
     private let installedBinPath: String
@@ -22,6 +26,12 @@ final class GatewayController: ObservableObject {
     private var toastTask: Task<Void, Never>?
     private var pollGeneration: UInt64 = 0
     private var isPollError: Bool = false
+    private var quotaAlertTracker = QuotaAlertTracker()
+    private var didRequestNotificationAuth: Bool = false
+
+    private var canUseNotifications: Bool {
+        Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
+    }
 
     private var logPath: String {
         "\(config.effectiveDataDir)/llmpipe.log"
@@ -38,8 +48,16 @@ final class GatewayController: ObservableObject {
         self.session = URLSession(configuration: sessionConfig)
 
         self.canManageLoginItem = Bundle.main.bundleURL.pathExtension == "app"
+        if UserDefaults.standard.object(forKey: Self.lowQuotaAlertsKey) == nil {
+            self.lowQuotaAlertsEnabled = true
+        } else {
+            self.lowQuotaAlertsEnabled = UserDefaults.standard.bool(forKey: Self.lowQuotaAlertsKey)
+        }
         reloadLoginItemStatus()
         loadConfig()
+        if lowQuotaAlertsEnabled {
+            requestNotificationAuthorizationIfNeeded()
+        }
         startPolling()
     }
 
@@ -60,6 +78,43 @@ final class GatewayController: ObservableObject {
     var currentStatus: GatewayStatus? {
         if case .running(let status) = connectionState { return status }
         return nil
+    }
+
+    var worstQuotaSeverity: QuotaSeverity {
+        currentStatus?.worstQuotaSeverity ?? .normal
+    }
+
+    func setLowQuotaAlertsEnabled(_ enabled: Bool) {
+        lowQuotaAlertsEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.lowQuotaAlertsKey)
+        if enabled {
+            requestNotificationAuthorizationIfNeeded()
+        }
+    }
+
+    private func requestNotificationAuthorizationIfNeeded() {
+        guard canUseNotifications, !didRequestNotificationAuth else { return }
+        didRequestNotificationAuth = true
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
+
+    private func handleQuotaAlerts(for status: GatewayStatus) {
+        let alerts = quotaAlertTracker.evaluate(status: status)
+        guard lowQuotaAlertsEnabled, canUseNotifications, !alerts.isEmpty else { return }
+        requestNotificationAuthorizationIfNeeded()
+        let center = UNUserNotificationCenter.current()
+        for alert in alerts {
+            let content = UNMutableNotificationContent()
+            content.title = alert.title
+            content.body = alert.body
+            content.sound = .default
+            let request = UNNotificationRequest(
+                identifier: "\(alert.id).\(Int(Date().timeIntervalSince1970))",
+                content: content,
+                trigger: nil
+            )
+            center.add(request) { _ in }
+        }
     }
 
     var activePort: Int {
@@ -161,6 +216,7 @@ final class GatewayController: ObservableObject {
                 let status = try GatewayStatus.parse(from: data)
                 connectionState = .running(status)
                 clearPollErrorOnly()
+                handleQuotaAlerts(for: status)
             } else if http.statusCode == 401 || http.statusCode == 403 {
                 connectionState = .unauthorized
                 setPollError("Gateway rejected Bearer token (HTTP \(http.statusCode)).")

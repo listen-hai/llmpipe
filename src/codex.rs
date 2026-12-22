@@ -8,7 +8,7 @@
 //! reasoning is refused and the process killed, so a feature a future version
 //! adds or re-enables fails closed instead of acting.
 
-use crate::backend::{Out, Proc};
+use crate::backend::{ModelInfo, Out, Proc};
 use crate::session::ThreadCache;
 use serde_json::{json, Value};
 use std::io::{Read, Seek, SeekFrom};
@@ -24,6 +24,7 @@ pub struct CodexEnv {
     pub home: String,
     pub framing: String,
     pub catalog: Option<String>,
+    pub models: Vec<ModelInfo>,
     pub sessions: Arc<ThreadCache>,
 }
 
@@ -85,6 +86,47 @@ const TRIM: &[&str] = &[
     "features.multi_agent_v2.root_agent_usage_hint_text=\"\"",
     "features.multi_agent_v2.multi_agent_mode_hint_text=\"\"",
 ];
+
+/// Extract advertised model entries (`codex/<slug>`, `context_window`) from
+/// `codex debug models` JSON. Skips hidden or non-API entries and deduplicates
+/// by id while preserving order.
+pub fn parse_models(raw: &str) -> Vec<ModelInfo> {
+    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(models) = v.get("models").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for m in models {
+        if m.get("visibility").and_then(Value::as_str) == Some("hide") {
+            continue;
+        }
+        if m.get("supported_in_api").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        let Some(slug) = m
+            .get("slug")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace))
+        else {
+            continue;
+        };
+        let id = if slug.starts_with("codex/") {
+            slug.to_string()
+        } else {
+            format!("codex/{slug}")
+        };
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let context_length = m.get("context_window").and_then(Value::as_u64);
+        out.push(ModelInfo { id, context_length });
+    }
+    out
+}
 
 /// Strip built-in tool metadata from `codex debug models` JSON so codex does
 /// not inject agent tool definitions into every prompt.
@@ -173,10 +215,11 @@ pub async fn probe() -> Option<CodexEnv> {
             return None;
         }
     }
-    let catalog = match run_probe_cmd(&home, &["debug", "models"]).await {
+    let (catalog, models) = match run_probe_cmd(&home, &["debug", "models"]).await {
         Ok(o) if o.status.success() => {
             let raw = String::from_utf8_lossy(&o.stdout);
-            match trim_catalog(&raw) {
+            let models = parse_models(&raw);
+            let catalog = match trim_catalog(&raw) {
                 Some(trimmed) => {
                     let path = format!("{home}/llmpipe-catalog.json");
                     match std::fs::write(&path, trimmed) {
@@ -191,21 +234,22 @@ pub async fn probe() -> Option<CodexEnv> {
                     eprintln!("warning: cannot parse `codex debug models` output; continuing without trimmed catalog");
                     None
                 }
-            }
+            };
+            (catalog, models)
         }
         Ok(o) => {
             eprintln!(
                 "warning: `codex debug models` failed: {}; continuing without trimmed catalog",
                 String::from_utf8_lossy(&o.stderr).trim()
             );
-            None
+            (None, Vec::new())
         }
         Err(e) => {
             eprintln!("warning: `codex debug models` failed ({e}); continuing without trimmed catalog");
-            None
+            (None, Vec::new())
         }
     };
-    Some(CodexEnv { home, framing, catalog, sessions: Arc::new(ThreadCache::new()) })
+    Some(CodexEnv { home, framing, catalog, models, sessions: Arc::new(ThreadCache::new()) })
 }
 
 /// Spawn `codex`, resuming an idle cached thread when a prefix matches or
@@ -612,5 +656,31 @@ not valid json truncated prefix
         assert_eq!(resolve_home(Some("~/my-codex".into()), "/Users/alice/.llmpipe", "/Users/alice"), "/Users/alice/my-codex");
         assert_eq!(resolve_home(Some("~".into()), "/Users/alice/.llmpipe", "/Users/alice"), "/Users/alice");
         assert_eq!(resolve_home(Some("/opt/codex".into()), "/Users/alice/.llmpipe", "/Users/alice"), "/opt/codex");
+    }
+
+    #[test]
+    fn parse_models_extracts_slug_and_context_window() {
+        let raw = r#"{
+            "models": [
+                {"slug": "gpt-6.2-sol", "context_window": 500000, "visibility": "list", "supported_in_api": true},
+                {"slug": "gpt-6-astra", "context_window": 272000, "visibility": "list", "supported_in_api": true},
+                {"slug": "gpt-6.2-sol", "context_window": 100000, "visibility": "list"},
+                {"slug": "codex-auto-review", "context_window": 272000, "visibility": "hide", "supported_in_api": true},
+                {"slug": "internal-only", "context_window": 128000, "visibility": "list", "supported_in_api": false},
+                {"slug": "gpt-no-window"},
+                {"slug": ""},
+                {"slug": "bad slug"}
+            ]
+        }"#;
+        assert_eq!(
+            parse_models(raw),
+            vec![
+                ModelInfo { id: "codex/gpt-6.2-sol".into(), context_length: Some(500_000) },
+                ModelInfo { id: "codex/gpt-6-astra".into(), context_length: Some(272_000) },
+                ModelInfo { id: "codex/gpt-no-window".into(), context_length: None },
+            ]
+        );
+        assert!(parse_models("not json").is_empty());
+        assert!(parse_models(r#"{"models":[]}"#).is_empty());
     }
 }

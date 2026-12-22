@@ -2,12 +2,32 @@ import Foundation
 
 // MARK: - Quota & Status Models
 
+enum QuotaSeverity: Int, Comparable, Equatable, Sendable {
+    case normal = 0
+    case low = 1       // <= 20%
+    case critical = 2  // <= 5%
+
+    static func < (lhs: QuotaSeverity, rhs: QuotaSeverity) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+
+    static func from(remainingPercent: Double) -> QuotaSeverity {
+        if remainingPercent <= 5 { return .critical }
+        if remainingPercent <= 20 { return .low }
+        return .normal
+    }
+}
+
 struct QuotaWindow: Equatable, Sendable {
     let remainingPercent: Double
     let resetsAt: String?
 
     var clampedPercent: Double {
         min(max(remainingPercent, 0), 100)
+    }
+
+    var severity: QuotaSeverity {
+        QuotaSeverity.from(remainingPercent: clampedPercent)
     }
 }
 
@@ -20,6 +40,14 @@ struct QuotaGroup: Equatable, Sendable, Identifiable {
     var isEmpty: Bool {
         fiveHour == nil && weekly == nil
     }
+
+    var minRemainingPercent: Double? {
+        [fiveHour?.clampedPercent, weekly?.clampedPercent].compactMap { $0 }.min()
+    }
+
+    var severity: QuotaSeverity {
+        minRemainingPercent.map(QuotaSeverity.from(remainingPercent:)) ?? .normal
+    }
 }
 
 struct BackendQuota: Equatable, Sendable {
@@ -28,6 +56,10 @@ struct BackendQuota: Equatable, Sendable {
 
     var isEmpty: Bool {
         groups.allSatisfy(\.isEmpty)
+    }
+
+    var minRemainingPercent: Double? {
+        groups.compactMap(\.minRemainingPercent).min()
     }
 }
 
@@ -39,6 +71,26 @@ struct BackendStatus: Equatable, Sendable {
     let home: String?
     let project: String?
     let quota: BackendQuota?
+
+    var activeMinRemainingPercent: Double? {
+        guard installed, loggedIn else { return nil }
+        return quota?.minRemainingPercent
+    }
+
+    var quotaSeverity: QuotaSeverity {
+        activeMinRemainingPercent.map(QuotaSeverity.from(remainingPercent:)) ?? .normal
+    }
+}
+
+struct LowQuotaEntry: Equatable, Sendable, Identifiable {
+    let provider: BackendProvider
+    let remainingPercent: Double
+
+    var id: String { provider.id }
+
+    var severity: QuotaSeverity {
+        QuotaSeverity.from(remainingPercent: remainingPercent)
+    }
 }
 
 struct GatewayStatus: Equatable, Sendable {
@@ -47,6 +99,21 @@ struct GatewayStatus: Equatable, Sendable {
     let claude: BackendStatus
     let codex: BackendStatus
     let agy: BackendStatus
+
+    var providerStatuses: [(BackendProvider, BackendStatus)] {
+        [(.claude, claude), (.codex, codex), (.agy, agy)]
+    }
+
+    var worstQuotaSeverity: QuotaSeverity {
+        providerStatuses.map(\.1.quotaSeverity).max() ?? .normal
+    }
+
+    func lowQuotaEntries(threshold: Double = 10) -> [LowQuotaEntry] {
+        providerStatuses.compactMap { provider, status in
+            guard let pct = status.activeMinRemainingPercent, pct <= threshold else { return nil }
+            return LowQuotaEntry(provider: provider, remainingPercent: pct)
+        }
+    }
 
     static func parse(from data: Data) throws -> GatewayStatus {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -360,5 +427,88 @@ enum BackendProvider: String, CaseIterable, Identifiable, Sendable {
         case .codex: return "Codex"
         case .agy: return "Agy"
         }
+    }
+}
+
+// MARK: - Low-Quota Alert State Machine
+
+struct QuotaAlert: Equatable, Sendable {
+    let id: String
+    let title: String
+    let body: String
+    let severity: QuotaSeverity
+}
+
+/// Tracks per-window quota threshold crossings with hysteresis:
+/// fires once when dropping to <= 20% (low) or <= 5% (critical), and
+/// resets only after remaining rises above 25%.
+struct QuotaAlertTracker: Sendable {
+    private var levels: [String: QuotaSeverity] = [:]
+
+    mutating func evaluate(status: GatewayStatus) -> [QuotaAlert] {
+        var alerts: [QuotaAlert] = []
+        for (provider, backend) in status.providerStatuses {
+            guard backend.installed, backend.loggedIn, let quota = backend.quota else { continue }
+            for group in quota.groups {
+                let subject: String
+                if let title = group.title, !title.isEmpty {
+                    subject = "\(provider.displayName) \(title)"
+                } else {
+                    subject = provider.displayName
+                }
+                if let fiveHour = group.fiveHour {
+                    let key = "\(provider.rawValue):\(group.id):5h"
+                    if let alert = checkWindow(key: key, subject: subject, windowLabel: "5h", percent: fiveHour.clampedPercent) {
+                        alerts.append(alert)
+                    }
+                }
+                if let weekly = group.weekly {
+                    let key = "\(provider.rawValue):\(group.id):weekly"
+                    if let alert = checkWindow(key: key, subject: subject, windowLabel: "weekly", percent: weekly.clampedPercent) {
+                        alerts.append(alert)
+                    }
+                }
+            }
+        }
+        return alerts
+    }
+
+    private mutating func checkWindow(
+        key: String,
+        subject: String,
+        windowLabel: String,
+        percent: Double
+    ) -> QuotaAlert? {
+        if percent > 25 {
+            levels[key] = .normal
+            return nil
+        }
+
+        let previous = levels[key] ?? .normal
+        let rounded = Int(floor(percent))
+
+        if percent <= 5 {
+            guard previous < .critical else { return nil }
+            levels[key] = .critical
+            return QuotaAlert(
+                id: "\(key):critical",
+                title: "LLMPipe Quota Critical",
+                body: "\(subject) \(windowLabel) quota critical (\(rounded)% remaining)",
+                severity: .critical
+            )
+        }
+
+        if percent <= 20 {
+            guard previous < .low else { return nil }
+            levels[key] = .low
+            return QuotaAlert(
+                id: "\(key):low",
+                title: "LLMPipe Quota Low",
+                body: "\(subject) \(windowLabel) quota low (\(rounded)% remaining)",
+                severity: .low
+            )
+        }
+
+        return nil
     }
 }

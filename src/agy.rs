@@ -7,7 +7,7 @@
 //! unexpected top-level event returns `Out::Refused` so the process group is
 //! killed immediately.
 
-use crate::backend::{Out, Proc};
+use crate::backend::{ModelInfo, Out, Proc};
 use crate::session::ThreadCache;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -21,6 +21,7 @@ use tokio::process::Command;
 pub struct AgyEnv {
     pub agent: String,
     pub project: String,
+    pub models: Vec<ModelInfo>,
     pub sessions: Arc<ThreadCache>,
 }
 
@@ -115,7 +116,31 @@ async fn run_probe_cmd(args: &[&str]) -> std::io::Result<Output> {
     }
 }
 
-/// Write the no-tool agent definition and verify `agy --version` succeeds.
+/// Parse tab-separated `agy models` output (`<slug>\t<display name>`) into
+/// `agy/<slug>` entries, skipping blank or non-slug status lines and
+/// deduplicating while preserving order.
+pub fn parse_models(raw: &str) -> Vec<ModelInfo> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in raw.lines() {
+        let slug = line.trim().split('\t').next().unwrap_or("").trim();
+        if slug.is_empty() || slug.chars().any(char::is_whitespace) {
+            continue;
+        }
+        let id = if slug.starts_with("agy/") {
+            slug.to_string()
+        } else {
+            format!("agy/{slug}")
+        };
+        if seen.insert(id.clone()) {
+            out.push(ModelInfo { id, context_length: None });
+        }
+    }
+    out
+}
+
+/// Write the no-tool agent definition, verify `agy --version`, and discover
+/// available models via `agy models`.
 pub async fn probe() -> Option<AgyEnv> {
     let home = std::env::var("HOME").ok().filter(|h| !h.is_empty());
     let Some(home) = home else {
@@ -135,24 +160,39 @@ pub async fn probe() -> Option<AgyEnv> {
     match run_probe_cmd(&["--version"]).await {
         Ok(o) if o.status.success() => {
             println!("agy {}", String::from_utf8_lossy(&o.stdout).trim());
-            Some(AgyEnv {
-                agent: AGENT_NAME.into(),
-                project: project(),
-                sessions: Arc::new(ThreadCache::new()),
-            })
         }
         Ok(o) => {
             eprintln!(
                 "`agy --version` failed: {}; agy/ models disabled",
                 String::from_utf8_lossy(&o.stderr).trim()
             );
-            None
+            return None;
         }
         Err(e) => {
             println!("agy not runnable ({e}); agy/ models disabled");
-            None
+            return None;
         }
     }
+    let models = match run_probe_cmd(&["models"]).await {
+        Ok(o) if o.status.success() => parse_models(&String::from_utf8_lossy(&o.stdout)),
+        Ok(o) => {
+            eprintln!(
+                "warning: `agy models` failed: {}; using default agy model list",
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+            Vec::new()
+        }
+        Err(e) => {
+            eprintln!("warning: `agy models` failed ({e}); using default agy model list");
+            Vec::new()
+        }
+    };
+    Some(AgyEnv {
+        agent: AGENT_NAME.into(),
+        project: project(),
+        models,
+        sessions: Arc::new(ThreadCache::new()),
+    })
 }
 
 /// Spawn `agy`, resuming an idle cached conversation when a prefix matches or
@@ -446,5 +486,27 @@ Claude and GPT models\tFive Hour Limit Remaining\tdisabled\t
         assert_eq!(too_big.kind(), std::io::ErrorKind::InvalidInput);
         let has_nul = validate_prompt("hi\0there").unwrap_err();
         assert_eq!(has_nul.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn parse_models_extracts_tab_separated_slugs() {
+        let raw = "\
+Fetching available models...
+gemini-4-neon-high\tGemini Neon (High)
+gemini-4-carbon-medium\tGemini Carbon (Medium)
+gemini-4-neon-high\tDuplicate
+claude-opus-5-5-high\tClaude Opus 5.5 (High)
+
+";
+        assert_eq!(
+            parse_models(raw),
+            vec![
+                ModelInfo { id: "agy/gemini-4-neon-high".into(), context_length: None },
+                ModelInfo { id: "agy/gemini-4-carbon-medium".into(), context_length: None },
+                ModelInfo { id: "agy/claude-opus-5-5-high".into(), context_length: None },
+            ]
+        );
+        assert!(parse_models("").is_empty());
+        assert!(parse_models("Fetching available models...\n").is_empty());
     }
 }

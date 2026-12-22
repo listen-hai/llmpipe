@@ -64,9 +64,41 @@ struct LLMPipeBarApp: App {
             openWindow(id: "setup-wizard")
         }
         return HStack(spacing: 3) {
-            Image(systemName: controller.isRunning ? "bolt.horizontal.circle.fill" : "bolt.horizontal.circle")
-                .symbolRenderingMode(.hierarchical)
-                .accessibilityLabel(controller.isRunning ? "LLMPipe Running" : "LLMPipe Stopped")
+            if controller.isRunning, let tinted = tintedMenuBarImage(for: controller.worstQuotaSeverity) {
+                Image(nsImage: tinted)
+                    .accessibilityLabel(menuBarAccessibilityLabel)
+            } else {
+                Image(systemName: controller.isRunning ? "bolt.horizontal.circle.fill" : "bolt.horizontal.circle")
+                    .symbolRenderingMode(.hierarchical)
+                    .accessibilityLabel(menuBarAccessibilityLabel)
+            }
         }
+    }
+
+    private var menuBarAccessibilityLabel: String {
+        guard controller.isRunning else { return "LLMPipe Stopped" }
+        switch controller.worstQuotaSeverity {
+        case .critical: return "LLMPipe Running, Critical Quota"
+        case .low: return "LLMPipe Running, Low Quota"
+        case .normal: return "LLMPipe Running"
+        }
+    }
+
+    private func tintedMenuBarImage(for severity: QuotaSeverity) -> NSImage? {
+        let color: NSColor
+        switch severity {
+        case .critical: color = .systemRed
+        case .low: color = .systemOrange
+        case .normal: return nil
+        }
+        let config = NSImage.SymbolConfiguration(paletteColors: [color])
+        guard let image = NSImage(
+            systemSymbolName: "bolt.horizontal.circle.fill",
+            accessibilityDescription: menuBarAccessibilityLabel
+        )?.withSymbolConfiguration(config) else {
+            return nil
+        }
+        image.isTemplate = false
+        return image
     }
 }

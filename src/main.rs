@@ -142,6 +142,11 @@ fn env_port() -> u16 {
 
 #[tokio::main]
 async fn serve() {
+    service::rotate_log_if_needed(
+        std::path::Path::new(&service::log_path()),
+        service::MAX_LOG_BYTES,
+    );
+
     let port = env_port();
     let cwd = work_dir();
 

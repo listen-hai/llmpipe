@@ -381,25 +381,36 @@ pub async fn chat(
         return err(StatusCode::SERVICE_UNAVAILABLE, "shutting down", "unavailable");
     };
     let started = std::time::Instant::now();
+    let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let prepared = match crate::multimodal::prepare(messages, backend).await {
         Ok(p) => p,
-        Err((m, code)) => return err(StatusCode::BAD_REQUEST, &m, code),
+        Err((m, code)) => {
+            log_request(requested_model, streaming, StatusCode::BAD_REQUEST.as_u16(), started.elapsed(), None, Some(code));
+            return err(StatusCode::BAD_REQUEST, &m, code);
+        }
     };
-    let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
     let (mut child, prompt) = match backend.spawn(model, messages, &prepared, &tools, effort, &state) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+            log_request(requested_model, streaming, StatusCode::BAD_REQUEST.as_u16(), started.elapsed(), None, Some("context_length_exceeded"));
             return err(StatusCode::BAD_REQUEST, &e.to_string(), "context_length_exceeded");
         }
-        Err(e) => return err(StatusCode::BAD_GATEWAY, &format!("spawn failed: {e}"), "spawn_failed"),
+        Err(e) => {
+            log_request(requested_model, streaming, StatusCode::BAD_GATEWAY.as_u16(), started.elapsed(), None, Some("spawn_failed"));
+            return err(StatusCode::BAD_GATEWAY, &format!("spawn failed: {e}"), "spawn_failed");
+        }
     };
     let remaining = state.timeout.saturating_sub(started.elapsed());
     match tokio::time::timeout(remaining, backend::feed(&mut child.child, &prompt)).await {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => return err(StatusCode::BAD_GATEWAY, &format!("write failed: {e}"), "write_failed"),
+        Ok(Err(e)) => {
+            log_request(requested_model, streaming, StatusCode::BAD_GATEWAY.as_u16(), started.elapsed(), None, Some("write_failed"));
+            return err(StatusCode::BAD_GATEWAY, &format!("write failed: {e}"), "write_failed");
+        }
         Err(_) => {
             let m = format!("timed out after {}s", state.timeout.as_secs());
+            log_request(requested_model, streaming, StatusCode::GATEWAY_TIMEOUT.as_u16(), started.elapsed(), None, Some("timeout"));
             return err(StatusCode::GATEWAY_TIMEOUT, &m, "timeout");
         }
     }
@@ -547,6 +558,64 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
+fn utc_hms() -> String {
+    let secs = now() % 86_400;
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    format!("{h:02}:{m:02}:{s:02}Z")
+}
+
+fn extract_usage(u: Option<&Value>) -> Option<(u64, u64)> {
+    let u = u?;
+    Some((
+        u.get("prompt_tokens").and_then(Value::as_u64)?,
+        u.get("completion_tokens").and_then(Value::as_u64)?,
+    ))
+}
+
+static REQUEST_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Emit one compact metadata-only line per `/v1/chat/completions` request
+/// (never prompts, responses, or tokens) and periodically check log rotation.
+fn log_request(
+    model: &str,
+    streaming: bool,
+    status: u16,
+    elapsed: std::time::Duration,
+    usage: Option<(u64, u64)>,
+    err_code: Option<&str>,
+) {
+    let mut line = format!(
+        "[{}] {} stream={} status={} ms={}",
+        utc_hms(),
+        model,
+        streaming,
+        status,
+        elapsed.as_millis()
+    );
+    if let Some((prompt, completion)) = usage {
+        line.push_str(&format!(" in={prompt} out={completion}"));
+    }
+    if let Some(code) = err_code {
+        line.push_str(&format!(" err={code}"));
+    }
+    println!("{line}");
+
+    let n = REQUEST_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n.is_multiple_of(64) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(|| {
+                let path = crate::service::log_path();
+                crate::service::rotate_log_if_needed(
+                    std::path::Path::new(&path),
+                    crate::service::MAX_LOG_BYTES,
+                );
+            });
+        }
+    }
+}
+
 fn response_id() -> String {
     format!("chatcmpl-{}", uuid::Uuid::new_v4().simple())
 }
@@ -668,7 +737,8 @@ fn stream(
         let mut delivered_content = String::new();
         let mut delivered_tool_calls: Vec<Value> = Vec::new();
         let mut ended = false;
-        let mut failed = false;
+        let mut fail_code: Option<&'static str> = None;
+        let mut last_usage: Option<(u64, u64)> = None;
         let mut refused = None;
         let mut timed_out = false;
         let id = response_id();
@@ -708,21 +778,27 @@ fn stream(
                         }
                     }
                 }
-                // Surfaced so clients can back off.
+                // Record for GET /status and the desktop app without injecting a
+                // non-standard SSE event that breaks strict OpenAI SDK validators
+                // (e.g. Vercel AI SDK / ChatWise).
                 Out::Quota(q) => {
                     record_claude_quota(&state, &q);
-                    yield Ok(Event::default().event("llmpipe.quota").data(q));
                 }
                 // Clients need prompt_tokens to see the context growing and
                 // decide when to compact; without it they never do.
-                Out::Usage(u) => yield Ok(Event::default().data(json!({
-                    "id": id,
-                    "object": "chat.completion.chunk",
-                    "created": now(),
-                    "model": model,
-                    "choices": [],
-                    "usage": u,
-                }).to_string())),
+                Out::Usage(u) => {
+                    if let Some(pair) = extract_usage(Some(&u)) {
+                        last_usage = Some(pair);
+                    }
+                    yield Ok(Event::default().data(json!({
+                        "id": id,
+                        "object": "chat.completion.chunk",
+                        "created": now(),
+                        "model": model,
+                        "choices": [],
+                        "usage": u,
+                    }).to_string()));
+                }
                 // A terminal event ends the read: a command the CLI backgrounded
                 // can hold stdout open long after the turn is over.
                 Out::Done => {
@@ -731,8 +807,9 @@ fn stream(
                 }
                 Out::Failed(m) => {
                     ended = true;
-                    failed = true;
-                    yield Ok(Event::default().data(sse_err(&m, classify(&m))));
+                    let code = classify(&m);
+                    fail_code = Some(code);
+                    yield Ok(Event::default().data(sse_err(&m, code)));
                     break;
                 }
                 Out::Refused(kind) => {
@@ -745,15 +822,22 @@ fn stream(
         // Only clean completions flush remaining text, commit the session, and
         // emit a finish_reason chunk; error paths emit their error and [DONE].
         if let Some(kind) = refused {
+            log_request(&model, true, StatusCode::BAD_GATEWAY.as_u16(), rd.started.elapsed(), last_usage, Some("agent_action_refused"));
             yield Ok(Event::default().data(sse_err(&refusal(&kind), "agent_action_refused")));
         } else if timed_out {
+            log_request(&model, true, StatusCode::GATEWAY_TIMEOUT.as_u16(), rd.started.elapsed(), last_usage, Some("timeout"));
             let m = format!("timed out after {}s", rd.deadline.as_secs());
             yield Ok(Event::default().data(sse_err(&m, "timeout")));
-        } else if failed {
+        } else if let Some(code) = fail_code {
+            let status = if code == "rate_limit_exceeded" { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::BAD_GATEWAY };
+            log_request(&model, true, status.as_u16(), rd.started.elapsed(), last_usage, Some(code));
             // Error event already emitted above.
         } else if !ended {
             let m = last_words(errs).await;
-            yield Ok(Event::default().data(sse_err(&m, classify(&m))));
+            let code = classify(&m);
+            let status = if code == "rate_limit_exceeded" { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::BAD_GATEWAY };
+            log_request(&model, true, status.as_u16(), rd.started.elapsed(), last_usage, Some(code));
+            yield Ok(Event::default().data(sse_err(&m, code)));
         } else {
             if let Some(sentinel::Event::Text(t)) = sent.finish() {
                 delivered_content.push_str(&t);
@@ -762,6 +846,7 @@ fn stream(
             let assistant_msg = build_assistant_message(&delivered_content, &delivered_tool_calls);
             child.commit_session(assistant_msg.as_ref());
             let finish = if calls > 0 { "tool_calls" } else { "stop" };
+            log_request(&model, true, StatusCode::OK.as_u16(), rd.started.elapsed(), last_usage, None);
             yield Ok(Event::default().data(chunk(&id, &model, json!({}), Some(finish))));
         }
         yield Ok(Event::default().data("[DONE]"));
@@ -800,6 +885,7 @@ async fn collect(
             Step::Out(Out::Failed(m)) => { ended = true; cli_err = Some(m); break }
             Step::Out(Out::Refused(kind)) => {
                 child.kill();
+                log_request(&model, false, StatusCode::BAD_GATEWAY.as_u16(), rd.started.elapsed(), extract_usage(usage.as_ref()), Some("agent_action_refused"));
                 return with_quota(err(StatusCode::BAD_GATEWAY, &refusal(&kind), "agent_action_refused"), quota);
             }
             Step::TimedOut => { timed_out = true; break }
@@ -809,12 +895,14 @@ async fn collect(
     if let Some(m) = cli_err {
         let code = classify(&m);
         let status = if code == "rate_limit_exceeded" { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::BAD_GATEWAY };
+        log_request(&model, false, status.as_u16(), rd.started.elapsed(), extract_usage(usage.as_ref()), Some(code));
         return with_quota(err(status, &m, code), quota);
     }
     if timed_out {
         // Say who gave up. Blaming the CLI for a deadline we set sends the
         // client looking in the wrong place.
         let m = format!("timed out after {}s", rd.deadline.as_secs());
+        log_request(&model, false, StatusCode::GATEWAY_TIMEOUT.as_u16(), rd.started.elapsed(), extract_usage(usage.as_ref()), Some("timeout"));
         return with_quota(err(StatusCode::GATEWAY_TIMEOUT, &m, "timeout"), quota);
     }
     // No terminal event means the CLI died before answering. Both CLIs exit 0
@@ -829,6 +917,7 @@ async fn collect(
         } else {
             StatusCode::BAD_GATEWAY
         };
+        log_request(&model, false, status.as_u16(), rd.started.elapsed(), extract_usage(usage.as_ref()), Some(code));
         return with_quota(err(status, &m, code), quota);
     }
 
@@ -854,7 +943,9 @@ async fn collect(
         msg["tool_calls"] = json!(tool_calls);
         "tool_calls"
     };
+    let logged_usage = extract_usage(usage.as_ref());
     let usage = usage.unwrap_or_else(|| json!({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}));
+    log_request(&model, false, StatusCode::OK.as_u16(), rd.started.elapsed(), logged_usage, None);
     with_quota(Json(json!({
         "id": response_id(),
         "object": "chat.completion",

@@ -42,7 +42,7 @@ final class GatewayController: ObservableObject {
         Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
     }
 
-    private var logPath: String {
+    var logPath: String {
         "\(config.effectiveDataDir)/llmpipe.log"
     }
 
@@ -1097,6 +1097,63 @@ final class GatewayController: ObservableObject {
             let cmd = "tail -F \(Self.shellQuote(logPath))"
             launchInTerminal(command: cmd)
         }
+    }
+
+    func readLogTail(maxBytes: Int = 65_536, maxLines: Int = 200) -> (text: String, sizeBytes: UInt64) {
+        let path = logPath
+        let fm = FileManager.default
+        guard let attrs = try? fm.attributesOfItem(atPath: path),
+              let fileSize = attrs[.size] as? UInt64 else {
+            return ("", 0)
+        }
+        guard fileSize > 0, let handle = FileHandle(forReadingAtPath: path) else {
+            return ("", fileSize)
+        }
+        defer { try? handle.close() }
+
+        let truncatedStart = fileSize > UInt64(maxBytes)
+        if truncatedStart {
+            let offset = fileSize - UInt64(maxBytes)
+            try? handle.seek(toOffset: offset)
+        }
+        let data = (try? handle.readToEnd()) ?? Data()
+        var text = String(decoding: data, as: UTF8.self)
+        if truncatedStart, let firstNewline = text.firstIndex(of: "\n") {
+            text = String(text[text.index(after: firstNewline)...])
+        }
+        var lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        if lines.last == "" {
+            lines.removeLast()
+        }
+        let tail = lines.suffix(maxLines).joined(separator: "\n")
+        return (tail, fileSize)
+    }
+
+    func clearLog() {
+        let path = logPath
+        let fm = FileManager.default
+        if fm.fileExists(atPath: path) {
+            do {
+                let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
+                defer { try? handle.close() }
+                try handle.truncate(atOffset: 0)
+            } catch {
+                setCommandError("Failed to clear logs: \(error.localizedDescription)")
+                return
+            }
+        }
+        let backupPath = "\(path).1"
+        if fm.fileExists(atPath: backupPath) {
+            try? fm.removeItem(atPath: backupPath)
+        }
+        clearError()
+        showToast("Logs cleared ✓")
+    }
+
+    func copyLogText(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        showToast("Copied ✓")
     }
 
     /// Launches a command in Terminal.app via an ephemeral `0700` `.command` script,

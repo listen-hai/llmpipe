@@ -7,6 +7,7 @@ struct MainWindowView: View {
     private enum SidebarTab: String, CaseIterable, Identifiable {
         case overview
         case providers
+        case logs
         case settings
 
         var id: String { rawValue }
@@ -15,6 +16,7 @@ struct MainWindowView: View {
             switch self {
             case .overview: return "Overview"
             case .providers: return "Providers"
+            case .logs: return "Logs"
             case .settings: return "Settings"
             }
         }
@@ -23,6 +25,7 @@ struct MainWindowView: View {
             switch self {
             case .overview: return "gauge.medium"
             case .providers: return "cpu"
+            case .logs: return "doc.text"
             case .settings: return "gearshape"
             }
         }
@@ -79,6 +82,10 @@ struct MainWindowView: View {
 
     // Providers state
     @State private var claudeTokenDraft: String = ""
+
+    // Logs state
+    @State private var logText: String = ""
+    @State private var logSizeBytes: UInt64 = 0
 
     // Settings draft state
     @State private var portText: String = ""
@@ -143,6 +150,13 @@ struct MainWindowView: View {
             } else if tab == .providers {
                 controller.loadConfig()
                 Task { await controller.refreshProviderAuthStatus() }
+            }
+        }
+        .task(id: selectedTab) {
+            guard selectedTab == .logs else { return }
+            while !Task.isCancelled {
+                refreshLogs()
+                try? await Task.sleep(for: .seconds(2))
             }
         }
         .onChange(of: controller.config) { _ in
@@ -449,6 +463,8 @@ struct MainWindowView: View {
             overviewPane
         case .providers:
             providersPane
+        case .logs:
+            logsPane
         case .settings:
             settingsPane
         }
@@ -530,7 +546,7 @@ struct MainWindowView: View {
                             .disabled(controller.isBusy)
 
                             Button("Logs") {
-                                controller.openLog()
+                                selectedTab = .logs
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
@@ -1033,6 +1049,97 @@ struct MainWindowView: View {
             .padding(.vertical, 3)
             .background(bg)
             .clipShape(Capsule())
+    }
+
+    // MARK: - Logs Pane
+
+    private var logsPane: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Text("Logs")
+                    .font(.title3.weight(.semibold))
+
+                Text(verbatim: "\(Self.formatLogBytes(logSizeBytes)) · auto-rotates at 5 MB")
+                    .font(.caption2.weight(.medium))
+                    .monospacedDigit()
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.primary.opacity(0.06))
+                    .clipShape(Capsule())
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 6) {
+                    Button("Copy") {
+                        controller.copyLogText(logText)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(logText.isEmpty)
+
+                    Button("Clear") {
+                        controller.clearLog()
+                        refreshLogs()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(logText.isEmpty && logSizeBytes == 0)
+
+                    Button("Open File") {
+                        controller.openLog()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+
+            Group {
+                if logText.isEmpty {
+                    VStack(spacing: 6) {
+                        Text("No logs yet")
+                            .font(.callout)
+                            .foregroundColor(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        Text(verbatim: logText)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.primary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.primary.opacity(0.03))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .padding(22)
+    }
+
+    private func refreshLogs() {
+        let tail = controller.readLogTail()
+        logText = tail.text
+        logSizeBytes = tail.sizeBytes
+    }
+
+    private static func formatLogBytes(_ bytes: UInt64) -> String {
+        if bytes < 1024 {
+            return "\(bytes) B"
+        } else if bytes < 1_048_576 {
+            let kb = max(1, Int((Double(bytes) / 1024.0).rounded()))
+            return "\(kb) KB"
+        } else {
+            return String(format: "%.1f MB", Double(bytes) / 1_048_576.0)
+        }
     }
 
     // MARK: - Settings Pane

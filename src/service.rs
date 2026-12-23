@@ -7,6 +7,7 @@ use std::process::Command;
 
 const AUTH_TOKEN: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 pub const SKIP_CLAUDE: &str = "LLMPIPE_SKIP_CLAUDE";
+pub const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 const ROOT_MARKER: &str = ".llmpipe-root";
 
 pub fn skip_claude_val(v: Option<&str>) -> bool {
@@ -91,8 +92,32 @@ fn maintenance_data_dir(user_home: &str) -> Result<String, String> {
     )
 }
 
-fn log_path() -> String {
+pub fn log_path() -> String {
     format!("{}/llmpipe.log", effective_data_dir())
+}
+
+/// Rotates `path` in place when its size reaches `max_bytes`: copies to
+/// `{path}.1` (overwriting any previous backup so disk usage is capped at
+/// `2 * max_bytes`) and truncates the original inode to 0 bytes so the
+/// supervisor's open stdout/stderr descriptor keeps writing to it.
+pub fn rotate_log_if_needed(path: &std::path::Path, max_bytes: u64) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() < max_bytes {
+        return false;
+    }
+    let mut backup = path.as_os_str().to_os_string();
+    backup.push(".1");
+    let backup = std::path::PathBuf::from(backup);
+    if std::fs::copy(path, &backup).is_err() {
+        return false;
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .is_ok()
 }
 /// The supervisor needs the absolute path of the binary it should run.
 fn exe() -> String {
@@ -578,6 +603,7 @@ pub fn uninstall() -> Result<(), String> {
         None => format!("{root}/codex"),
     };
     let log_file = format!("{root}/llmpipe.log");
+    let log_backup = format!("{root}/llmpipe.log.1");
 
     sys::unregister();
     match std::fs::remove_file(sys::unit_path()) {
@@ -621,8 +647,11 @@ pub fn uninstall() -> Result<(), String> {
     if std::fs::remove_file(&agy_agent).is_ok() {
         println!("removed {agy_agent}");
     }
-    let bytes = std::fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0);
-    if std::fs::remove_file(&log_file).is_ok() {
+    let bytes = std::fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0)
+        + std::fs::metadata(&log_backup).map(|m| m.len()).unwrap_or(0);
+    let removed_main = std::fs::remove_file(&log_file).is_ok();
+    let removed_backup = std::fs::remove_file(&log_backup).is_ok();
+    if removed_main || removed_backup {
         println!("removed the log ({})", human(bytes));
     }
     if owned {
@@ -671,10 +700,23 @@ pub fn stop() -> Result<(), String> {
 /// file never comes back and the writes vanish silently. Writing an empty file
 /// keeps the descriptor valid.
 fn truncate_log_at(path: &str) -> Result<u64, String> {
-    let Ok(meta) = std::fs::metadata(path) else { return Ok(0) };
-    let before = meta.len();
-    std::fs::write(path, "").map_err(|e| e.to_string())?;
-    Ok(before)
+    let mut freed = 0u64;
+    if let Ok(meta) = std::fs::metadata(path) {
+        freed += meta.len();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .map_err(|e| e.to_string())?;
+    }
+    let backup = format!("{path}.1");
+    if let Ok(meta) = std::fs::metadata(&backup) {
+        let len = meta.len();
+        if std::fs::remove_file(&backup).is_ok() {
+            freed += len;
+        }
+    }
+    Ok(freed)
 }
 
 pub fn truncate_log() -> Result<u64, String> {
@@ -857,6 +899,43 @@ mod trimming {
         std::fs::remove_file(&p).ok();
         assert!(same, "rewriting replaced the file instead of emptying it");
         assert_eq!(after.len(), 0);
+    }
+
+    #[test]
+    fn rotate_log_if_needed_rotates_and_truncates_in_place() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = std::env::temp_dir().join(format!("llmpipe-rot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("llmpipe.log");
+        let backup = dir.join("llmpipe.log.1");
+
+        // Below threshold: no rotation.
+        std::fs::write(&log, "small").unwrap();
+        assert!(!rotate_log_if_needed(&log, 16));
+        assert!(!backup.exists());
+
+        // Reach threshold: copies to .1 and truncates original inode in place.
+        let first = "0123456789abcdef-first";
+        std::fs::write(&log, first).unwrap();
+        let ino_before = std::fs::metadata(&log).unwrap().ino();
+        assert!(rotate_log_if_needed(&log, 16));
+        let meta_after = std::fs::metadata(&log).unwrap();
+        assert_eq!(meta_after.len(), 0);
+        assert_eq!(meta_after.ino(), ino_before, "rotation must truncate in place");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), first);
+
+        // Second rotation overwrites .1 and keeps the same inode.
+        let second = "0123456789abcdef-second";
+        std::fs::write(&log, second).unwrap();
+        assert!(rotate_log_if_needed(&log, 16));
+        let meta_after_second = std::fs::metadata(&log).unwrap();
+        assert_eq!(meta_after_second.len(), 0);
+        assert_eq!(meta_after_second.ino(), ino_before, "second rotation must truncate in place");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), second);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

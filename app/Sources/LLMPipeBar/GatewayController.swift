@@ -786,16 +786,14 @@ final class GatewayController: ObservableObject {
             return firstLine ?? "Setup failed (exit \(result.exitCode))."
         }
 
-        try? await Task.sleep(for: .milliseconds(400))
-        await refreshStatus()
-        if !isRunning {
-            try? await Task.sleep(for: .milliseconds(600))
+        for _ in 0..<20 {
+            try? await Task.sleep(for: .milliseconds(500))
             await refreshStatus()
+            if isRunning {
+                return nil
+            }
         }
-        if !isRunning {
-            return "Gateway installed but did not start on port \(port); check Logs."
-        }
-        return nil
+        return "Gateway installed but did not start on port \(port); check Logs."
     }
 
     // MARK: - Terminal & Utility Actions
@@ -808,15 +806,34 @@ final class GatewayController: ObservableObject {
         case .codex:
             let codexHome: String
             if let dataDir {
-                let trimmed = dataDir.trimmingCharacters(in: .whitespacesAndNewlines)
-                let root = trimmed.isEmpty
-                    ? "\(NSHomeDirectory())/.llmpipe"
-                    : (trimmed as NSString).expandingTildeInPath
+                let root: String
+                switch Self.validateDataDir(dataDir) {
+                case .success(let validated):
+                    root = validated
+                case .failure(let err):
+                    setCommandError(err.message)
+                    return
+                }
+                let fm = FileManager.default
+                try? fm.createDirectory(
+                    atPath: root,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]
+                )
+                let marker = (root as NSString).appendingPathComponent(".llmpipe-root")
+                if !fm.fileExists(atPath: marker) {
+                    try? "llmpipe\n".write(toFile: marker, atomically: true, encoding: .utf8)
+                }
                 codexHome = "\(root)/codex"
             } else {
                 codexHome = currentStatus?.codex.home ?? "\(config.effectiveDataDir)/codex"
             }
-            cmd = "CODEX_HOME=\(Self.shellQuote(codexHome)) codex login"
+            try? FileManager.default.createDirectory(
+                atPath: codexHome,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            cmd = "mkdir -p \(Self.shellQuote(codexHome)) && CODEX_HOME=\(Self.shellQuote(codexHome)) codex login"
         case .agy:
             cmd = "agy login"
         }

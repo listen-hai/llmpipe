@@ -74,9 +74,9 @@ pub struct State {
     pub agy: Option<agy::AgyEnv>,
     /// Latest parsed quota JSON observed from `claude` responses.
     pub claude_quota: std::sync::Mutex<Option<serde_json::Value>>,
-    /// Cached `agy usage` output for `/status` (60s TTL).
-    pub agy_quota_cache: tokio::sync::Mutex<Option<(std::time::Instant, Option<serde_json::Value>)>>,
-    /// Serializes `agy usage` refreshes on cache miss (single-flight).
+    /// Cached `agy usage` output for `/status`, populated on demand (`?refresh=1`).
+    pub agy_quota_cache: tokio::sync::Mutex<Option<serde_json::Value>>,
+    /// Serializes on-demand `agy usage` refreshes.
     pub agy_quota_refresh: tokio::sync::Mutex<()>,
 }
 

@@ -8,7 +8,7 @@ use crate::backend::{self, Out};
 use crate::route::{self, Backend};
 use crate::{sentinel, State};
 use axum::{
-    extract::{Json, State as St},
+    extract::{Json, Query, State as St},
     http::{HeaderMap, StatusCode},
     response::{sse::{Event, Sse}, IntoResponse, Response},
 };
@@ -208,9 +208,13 @@ pub async fn models(St(state): St<Arc<State>>) -> Response {
     .into_response()
 }
 
-const AGY_QUOTA_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+#[derive(serde::Deserialize, Default)]
+pub struct StatusQuery {
+    refresh: Option<String>,
+}
 
-pub async fn status(St(state): St<Arc<State>>) -> Response {
+pub async fn status(St(state): St<Arc<State>>, Query(q): Query<StatusQuery>) -> Response {
+    let want_refresh = matches!(q.refresh.as_deref(), Some("1") | Some("true"));
     let in_use = |b: Backend| state.slots.limit(b).saturating_sub(state.slots.available(b));
 
     let claude_installed = state.claude_enabled;
@@ -235,40 +239,19 @@ pub async fn status(St(state): St<Arc<State>>) -> Response {
 
     let (agy_installed, agy_logged_in, agy_project, agy_quota) = match &state.agy {
         Some(a) => {
-            let cached = {
-                let cache = state.agy_quota_cache.lock().await;
-                match cache.as_ref() {
-                    Some((ts, val)) if ts.elapsed() < AGY_QUOTA_TTL => Some(val.clone()),
-                    _ => None,
+            let quota = if want_refresh {
+                let _refresh = state.agy_quota_refresh.lock().await;
+                // Never spawn `agy usage` while an `agy` chat turn is running
+                // (concurrent `agy` processes deadlock on its local store).
+                if let Ok(_permit) = state.slots.agy.try_acquire() {
+                    let fresh = crate::agy::fetch_usage().await;
+                    *state.agy_quota_cache.lock().await = fresh.clone();
+                    fresh
+                } else {
+                    state.agy_quota_cache.lock().await.clone()
                 }
-            };
-            let quota = match cached {
-                Some(val) => val,
-                None => {
-                    let _refresh = state.agy_quota_refresh.lock().await;
-                    let rechecked = {
-                        let cache = state.agy_quota_cache.lock().await;
-                        match cache.as_ref() {
-                            Some((ts, val)) if ts.elapsed() < AGY_QUOTA_TTL => Some(val.clone()),
-                            _ => None,
-                        }
-                    };
-                    match rechecked {
-                        Some(val) => val,
-                        None => {
-                            // Never spawn `agy usage` while an `agy` chat turn is running
-                            // (concurrent `agy` processes deadlock on its local store).
-                            if let Ok(_permit) = state.slots.agy.try_acquire() {
-                                let fresh = crate::agy::fetch_usage().await;
-                                *state.agy_quota_cache.lock().await =
-                                    Some((std::time::Instant::now(), fresh.clone()));
-                                fresh
-                            } else {
-                                state.agy_quota_cache.lock().await.as_ref().and_then(|(_, v)| v.clone())
-                            }
-                        }
-                    }
-                }
+            } else {
+                state.agy_quota_cache.lock().await.clone()
             };
             (true, quota.is_some(), Some(a.project.as_str()), quota)
         }

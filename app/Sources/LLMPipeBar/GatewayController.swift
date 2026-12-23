@@ -188,11 +188,11 @@ final class GatewayController: ObservableObject {
 
     func refreshNow() {
         Task {
-            await refreshStatus()
+            await refreshStatus(refreshQuotas: true)
         }
     }
 
-    func refreshStatus() async {
+    func refreshStatus(refreshQuotas: Bool = false) async {
         pollGeneration &+= 1
         let generation = pollGeneration
 
@@ -205,10 +205,17 @@ final class GatewayController: ObservableObject {
             return
         }
 
-        guard let url = config.statusURL else {
+        guard let baseURL = config.statusURL else {
             connectionState = .stopped
             lastUpdated = Date()
             return
+        }
+        let url: URL
+        if refreshQuotas, var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) {
+            comps.queryItems = [URLQueryItem(name: "refresh", value: "1")]
+            url = comps.url ?? baseURL
+        } else {
+            url = baseURL
         }
 
         var request = URLRequest(url: url)

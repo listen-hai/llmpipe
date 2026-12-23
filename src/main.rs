@@ -15,7 +15,11 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 
 /// Per-backend concurrency caps so a busy or wedged backend cannot starve the others.
+/// `agy` is capped at 1: concurrent `agy` CLI processes deadlock on its shared
+/// `~/.gemini/antigravity-cli` store (measured even with `--no-server`), so
+/// serializing them via a FIFO semaphore eliminates hangs cleanly.
 pub struct BackendSlots {
+    max: usize,
     pub claude: Arc<Semaphore>,
     pub codex: Arc<Semaphore>,
     pub agy: Arc<Semaphore>,
@@ -24,9 +28,17 @@ pub struct BackendSlots {
 impl BackendSlots {
     pub fn new(max: usize) -> Self {
         Self {
+            max,
             claude: Arc::new(Semaphore::new(max)),
             codex: Arc::new(Semaphore::new(max)),
-            agy: Arc::new(Semaphore::new(max)),
+            agy: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    pub fn limit(&self, b: route::Backend) -> usize {
+        match b {
+            route::Backend::Agy => 1,
+            route::Backend::Claude | route::Backend::Codex => self.max,
         }
     }
 

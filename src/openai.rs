@@ -211,7 +211,7 @@ pub async fn models(St(state): St<Arc<State>>) -> Response {
 const AGY_QUOTA_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub async fn status(St(state): St<Arc<State>>) -> Response {
-    let in_use = |b: Backend| state.max_concurrent.saturating_sub(state.slots.available(b));
+    let in_use = |b: Backend| state.slots.limit(b).saturating_sub(state.slots.available(b));
 
     let claude_installed = state.claude_enabled;
     let claude_logged_in = claude_installed
@@ -256,10 +256,16 @@ pub async fn status(St(state): St<Arc<State>>) -> Response {
                     match rechecked {
                         Some(val) => val,
                         None => {
-                            let fresh = crate::agy::fetch_usage().await;
-                            *state.agy_quota_cache.lock().await =
-                                Some((std::time::Instant::now(), fresh.clone()));
-                            fresh
+                            // Never spawn `agy usage` while an `agy` chat turn is running
+                            // (concurrent `agy` processes deadlock on its local store).
+                            if let Ok(_permit) = state.slots.agy.try_acquire() {
+                                let fresh = crate::agy::fetch_usage().await;
+                                *state.agy_quota_cache.lock().await =
+                                    Some((std::time::Instant::now(), fresh.clone()));
+                                fresh
+                            } else {
+                                state.agy_quota_cache.lock().await.as_ref().and_then(|(_, v)| v.clone())
+                            }
                         }
                     }
                 }
@@ -292,7 +298,7 @@ pub async fn status(St(state): St<Arc<State>>) -> Response {
                 "installed": agy_installed,
                 "logged_in": agy_logged_in,
                 "in_use": in_use(Backend::Agy),
-                "max_concurrent": state.max_concurrent,
+                "max_concurrent": state.slots.limit(Backend::Agy),
                 "project": agy_project,
                 "quota": agy_quota,
             },

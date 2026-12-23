@@ -758,8 +758,13 @@ final class GatewayController: ObservableObject {
         let effectiveDir = dataDir ?? config.llmpipeHome
         codexSignedIn = Self.isCodexSignedIn(dataDir: effectiveDir)
             || (currentStatus?.codex.loggedIn == true)
-        let agyOK = await checkAgySignedIn()
-        agySignedIn = agyOK || (currentStatus?.agy.loggedIn == true)
+        if isRunning {
+            // Avoid spawning `agy` while the gateway is running so we never
+            // collide with an active `agy` chat turn on its local store.
+            agySignedIn = currentStatus?.agy.loggedIn == true
+        } else {
+            agySignedIn = await checkAgySignedIn()
+        }
     }
 
     /// Installs and starts the gateway headlessly without launching Terminal.

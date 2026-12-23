@@ -990,6 +990,7 @@ fn has_http_429(m: &str) -> bool {
         "code: 429",
         "code=429",
         "error 429",
+        "error: 429",
         "429 too many",
     ];
     let bytes = lower.as_bytes();
@@ -1151,6 +1152,7 @@ mod tests {
             "code: 429",
             "code=429",
             "error 429 from upstream",
+            "API Error: 429 {\"type\":\"error\"}",
             "429 Too Many Requests",
         ] {
             assert!(has_http_429(pos), "expected true for `{pos}`");

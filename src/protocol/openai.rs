@@ -1,14 +1,14 @@
 //! OpenAI wire shapes over whichever CLI the model prefix names.
 //!
-//! Each backend reduces its CLI's output to `backend::Out`; everything here —
+//! Each backend reduces its CLI's output to `providers::Out`; everything here —
 //! timeout, stderr, tool-call assembly, quota, usage, error mapping — reads only
 //! that, so it is written once for every backend.
 
-use crate::backend::{self, Out};
-use crate::route::{self, Backend};
-use crate::{sentinel, State};
+use crate::protocol::{multimodal, sentinel};
+use crate::providers::{self, agy, codex, Backend, Out, Proc};
+use crate::State;
 use axum::{
-    extract::{Json, Query, State as St},
+    extract::{Json, State as St},
     http::{HeaderMap, StatusCode},
     response::{sse::{Event, Sse}, IntoResponse, Response},
 };
@@ -123,74 +123,54 @@ fn model_entry(id: &str, context_length: u64, input_modalities: &[&str]) -> Valu
     })
 }
 
-#[derive(serde::Deserialize, Default)]
-pub struct RefreshQuery {
-    refresh: Option<String>,
-}
-
-impl RefreshQuery {
-    fn want_refresh(&self) -> bool {
-        matches!(self.refresh.as_deref(), Some("1") | Some("true"))
-    }
-}
-
-/// On-demand refresh of discovered models across all enabled backends, serialized
-/// under `state.refresh_lock`. When `refresh_agy_quota` is true, acquires the
-/// single `agy` slot once to run `agy usage` and `agy models` back-to-back so
-/// two `agy` subprocesses never overlap.
-async fn refresh_models(state: &State, refresh_agy_quota: bool) -> Option<Value> {
+/// On-demand refresh of discovered models and `agy` quota across enabled
+/// backends, serialized under `state.refresh_lock`. Runs `codex` discovery and
+/// the `agy` refresh (`agy usage` + `agy models` under a single `agy` slot)
+/// concurrently.
+async fn refresh_models(state: &State) {
     let _guard = state.refresh_lock.lock().await;
 
-    if state.claude_enabled {
-        let claude_models = Backend::Claude
-            .spec()
-            .default_models
-            .iter()
-            .map(|id| backend::ModelInfo {
-                id: (*id).to_string(),
-                context_length: None,
-            })
-            .collect();
-        state.model_cache.set(Backend::Claude, claude_models).await;
-    }
-
-    if let Some(c) = &state.codex {
-        let (catalog, models) = crate::codex::discover_models(&c.home).await;
-        if let Some(cat) = catalog {
-            *c.catalog.write().unwrap_or_else(|e| e.into_inner()) = Some(cat);
-        }
-        if !models.is_empty() {
-            state.model_cache.set(Backend::Codex, models).await;
-        }
-    }
-
-    let mut agy_quota = None;
-    if state.agy.is_some() {
-        let agy_sem = state.slots.for_backend(Backend::Agy);
-        // Never spawn `agy` subprocesses while an `agy` chat turn is running
-        // (concurrent `agy` processes deadlock on its local store).
-        if let Ok(_permit) = agy_sem.try_acquire_owned() {
-            if refresh_agy_quota {
-                let fresh = crate::agy::fetch_usage().await;
-                *state.agy_quota_cache.lock().await = fresh.clone();
-                agy_quota = fresh;
+    let codex_fut = async {
+        if let Some(c) = &state.codex {
+            let (catalog, models) = codex::discover_models(&c.home).await;
+            if let Some(cat) = catalog {
+                *c.catalog.write().unwrap_or_else(|e| e.into_inner()) = Some(cat);
             }
-            let models = crate::agy::discover_models().await;
             if !models.is_empty() {
-                state.model_cache.set(Backend::Agy, models).await;
+                state
+                    .model_cache
+                    .set(Backend::Codex, c.cli_version.clone(), models)
+                    .await;
             }
-        } else if refresh_agy_quota {
-            agy_quota = state.agy_quota_cache.lock().await.clone();
         }
-    }
-    agy_quota
+    };
+
+    let agy_fut = async {
+        if let Some(a) = &state.agy {
+            let agy_sem = state.slots.for_backend(Backend::Agy);
+            // Never spawn `agy` subprocesses while an `agy` chat turn is running
+            // (concurrent `agy` processes deadlock on its local store).
+            if let Ok(_permit) = agy_sem.try_acquire_owned() {
+                if let Some(fresh) = agy::fetch_usage().await {
+                    *state.agy_quota_cache.lock().await = Some(fresh);
+                    a.logged_in.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                let models = agy::discover_models().await;
+                if !models.is_empty() {
+                    a.logged_in.store(true, std::sync::atomic::Ordering::Relaxed);
+                    state
+                        .model_cache
+                        .set(Backend::Agy, a.cli_version.clone(), models)
+                        .await;
+                }
+            }
+        }
+    };
+
+    tokio::join!(codex_fut, agy_fut);
 }
 
-pub async fn models(St(state): St<Arc<State>>, Query(q): Query<RefreshQuery>) -> Response {
-    if q.want_refresh() {
-        let _ = refresh_models(&state, false).await;
-    }
-
+pub async fn models(St(state): St<Arc<State>>) -> Response {
     // supported_parameters is deliberately short and honest: temperature, top_p,
     // seed, n and logprobs have no CLI equivalent, so we advertise their absence
     // instead of silently ignoring them.
@@ -228,13 +208,16 @@ pub async fn models(St(state): St<Arc<State>>, Query(q): Query<RefreshQuery>) ->
     .into_response()
 }
 
-pub async fn status(St(state): St<Arc<State>>, Query(q): Query<RefreshQuery>) -> Response {
-    let want_refresh = q.want_refresh();
-    let refreshed_agy_quota = if want_refresh {
-        refresh_models(&state, true).await
-    } else {
-        None
-    };
+pub async fn status(St(state): St<Arc<State>>) -> Response {
+    build_status(&state).await
+}
+
+pub async fn status_refresh(St(state): St<Arc<State>>) -> Response {
+    refresh_models(&state).await;
+    build_status(&state).await
+}
+
+async fn build_status(state: &State) -> Response {
     let in_use = |b: Backend| state.slots.limit(b).saturating_sub(state.slots.available(b));
 
     let claude_installed = state.claude_enabled;
@@ -248,23 +231,21 @@ pub async fn status(St(state): St<Arc<State>>, Query(q): Query<RefreshQuery>) ->
     let (codex_installed, codex_logged_in, codex_home, codex_quota) = match &state.codex {
         Some(c) => {
             let home = c.home.clone();
-            let quota = tokio::task::spawn_blocking(move || crate::codex::latest_rate_limits(&home))
+            let quota = tokio::task::spawn_blocking(move || codex::latest_rate_limits(&home))
                 .await
                 .ok()
                 .flatten();
-            (true, crate::codex::logged_in(&c.home), Some(c.home.as_str()), quota)
+            (true, codex::logged_in(&c.home), Some(c.home.as_str()), quota)
         }
         None => (false, false, None, None),
     };
 
     let (agy_installed, agy_logged_in, agy_project, agy_quota) = match &state.agy {
         Some(a) => {
-            let quota = if want_refresh {
-                refreshed_agy_quota
-            } else {
-                state.agy_quota_cache.lock().await.clone()
-            };
-            (true, quota.is_some(), Some(a.project.as_str()), quota)
+            let quota = state.agy_quota_cache.lock().await.clone();
+            let logged_in =
+                a.logged_in.load(std::sync::atomic::Ordering::Relaxed) || quota.is_some();
+            (true, logged_in, Some(a.project.as_str()), quota)
         }
         None => (false, false, None, None),
     };
@@ -277,14 +258,14 @@ pub async fn status(St(state): St<Arc<State>>, Query(q): Query<RefreshQuery>) ->
                 "installed": claude_installed,
                 "logged_in": claude_logged_in,
                 "in_use": in_use(Backend::Claude),
-                "max_concurrent": state.max_concurrent,
+                "max_concurrent": state.slots.limit(Backend::Claude),
                 "quota": claude_quota,
             },
             "codex": {
                 "installed": codex_installed,
                 "logged_in": codex_logged_in,
                 "in_use": in_use(Backend::Codex),
-                "max_concurrent": state.max_concurrent,
+                "max_concurrent": state.slots.limit(Backend::Codex),
                 "home": codex_home,
                 "quota": codex_quota,
             },
@@ -358,7 +339,7 @@ pub async fn chat(
     // plain text — the tool loop then just stops, with no error anywhere.
     let declared: Vec<String> = tools.iter().filter_map(tool_name).collect();
     let requested_model = resolve_model(body.get("model").and_then(Value::as_str), default_model());
-    let (backend, model) = match route::route(requested_model) {
+    let (backend, model) = match providers::route(requested_model) {
         Ok((Backend::Claude, _)) if !state.claude_enabled => {
             return err(StatusCode::NOT_IMPLEMENTED, "claude is disabled", "backend_unavailable")
         }
@@ -382,7 +363,7 @@ pub async fn chat(
     };
     let started = std::time::Instant::now();
     let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    let prepared = match crate::multimodal::prepare(messages, backend).await {
+    let prepared = match multimodal::prepare(messages, backend).await {
         Ok(p) => p,
         Err((m, code)) => {
             log_request(requested_model, streaming, StatusCode::BAD_REQUEST.as_u16(), started.elapsed(), None, Some(code));
@@ -402,7 +383,7 @@ pub async fn chat(
         }
     };
     let remaining = state.timeout.saturating_sub(started.elapsed());
-    match tokio::time::timeout(remaining, backend::feed(&mut child.child, &prompt)).await {
+    match tokio::time::timeout(remaining, providers::feed(&mut child.child, &prompt)).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
             log_request(requested_model, streaming, StatusCode::BAD_GATEWAY.as_u16(), started.elapsed(), None, Some("write_failed"));
@@ -634,7 +615,7 @@ struct Reader {
 }
 
 impl Reader {
-    async fn next(&mut self, child: &mut backend::Proc) -> Step {
+    async fn next(&mut self, child: &mut Proc) -> Step {
         loop {
             if let Some(o) = self.queue.pop_front() {
                 return Step::Out(o);
@@ -717,7 +698,7 @@ fn refusal(kind: &str) -> String {
 }
 
 fn stream(
-    mut child: backend::Proc,
+    mut child: Proc,
     mut rd: Reader,
     errs: tokio::task::JoinHandle<String>,
     permit: tokio::sync::OwnedSemaphorePermit,
@@ -850,7 +831,7 @@ fn stream(
 }
 
 async fn collect(
-    mut child: backend::Proc,
+    mut child: Proc,
     mut rd: Reader,
     errs: tokio::task::JoinHandle<String>,
     permit: tokio::sync::OwnedSemaphorePermit,
@@ -1261,11 +1242,11 @@ mod tests {
     #[test]
     fn default_model_routes_before_prefix_check() {
         let resolved = resolve_model(None, "codex/gpt-6.2-sol");
-        assert_eq!(route::route(resolved), Ok((Backend::Codex, "gpt-6.2-sol")));
+        assert_eq!(providers::route(resolved), Ok((Backend::Codex, "gpt-6.2-sol")));
         let empty = resolve_model(Some(""), "agy/gemini-4-carbon-low");
-        assert_eq!(route::route(empty), Ok((Backend::Agy, "gemini-4-carbon-low")));
+        assert_eq!(providers::route(empty), Ok((Backend::Agy, "gemini-4-carbon-low")));
         let explicit = resolve_model(Some("claude-sonnet-5"), "codex/gpt-6.2-sol");
-        assert_eq!(route::route(explicit), Ok((Backend::Claude, "claude-sonnet-5")));
+        assert_eq!(providers::route(explicit), Ok((Backend::Claude, "claude-sonnet-5")));
     }
 
     #[test]

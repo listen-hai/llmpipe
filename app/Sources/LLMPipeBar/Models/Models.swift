@@ -313,6 +313,10 @@ struct GatewayConfig: Equatable, Sendable {
     var statusURL: URL? {
         URL(string: "http://127.0.0.1:\(port)/status")
     }
+
+    var statusRefreshURL: URL? {
+        URL(string: "http://127.0.0.1:\(port)/status/refresh")
+    }
 }
 
 enum ConnectionState: Equatable, Sendable {
@@ -415,5 +419,34 @@ struct QuotaAlertTracker: Sendable {
         }
 
         return nil
+    }
+}
+
+// MARK: - Navigation
+
+enum SidebarTab: String, CaseIterable, Identifiable {
+    case overview
+    case providers
+    case logs
+    case settings
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .overview: return "Overview"
+        case .providers: return "Providers"
+        case .logs: return "Logs"
+        case .settings: return "Settings"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .overview: return "gauge.medium"
+        case .providers: return "cpu"
+        case .logs: return "doc.text"
+        case .settings: return "gearshape"
+        }
     }
 }

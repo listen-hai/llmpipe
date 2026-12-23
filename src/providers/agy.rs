@@ -7,12 +7,13 @@
 //! unexpected top-level event returns `Out::Refused` so the process group is
 //! killed immediately.
 
-use crate::backend::{run_probe_cmd, ModelCache, ModelInfo, Out, Proc};
-use crate::route::Backend;
+use crate::protocol::{multimodal, transcript};
+use crate::providers::{run_probe_cmd, Backend, ModelCache, ModelInfo, Out, Proc};
 use crate::session::ThreadCache;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
@@ -21,6 +22,8 @@ use tokio::process::Command;
 pub struct AgyEnv {
     pub agent: String,
     pub project: String,
+    pub cli_version: String,
+    pub logged_in: AtomicBool,
     pub sessions: Arc<ThreadCache>,
 }
 
@@ -72,7 +75,7 @@ fn agent_doc() -> String {
          ---\n\
          \n\
          {}\n",
-        crate::transcript::SYSTEM_PROMPT
+        transcript::SYSTEM_PROMPT
     )
 }
 
@@ -135,9 +138,11 @@ pub async fn probe(model_cache: &ModelCache) -> Option<AgyEnv> {
         eprintln!("cannot write {}: {e}; agy/ models disabled", agent_path.display());
         return None;
     }
-    match run_probe_cmd("agy", &[], &["--version"], Duration::from_secs(10)).await {
+    let cli_version = match run_probe_cmd("agy", &[], &["--version"], Duration::from_secs(10)).await {
         Ok(o) if o.status.success() => {
-            println!("agy {}", String::from_utf8_lossy(&o.stdout).trim());
+            let version = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            println!("agy {version}");
+            version
         }
         Ok(o) => {
             eprintln!(
@@ -150,16 +155,20 @@ pub async fn probe(model_cache: &ModelCache) -> Option<AgyEnv> {
             println!("agy not runnable ({e}); agy/ models disabled");
             return None;
         }
-    }
-    if model_cache.is_empty_for(Backend::Agy).await {
+    };
+    let mut logged_in = !model_cache.is_empty_for(Backend::Agy).await;
+    if !model_cache.is_fresh(Backend::Agy, &cli_version).await {
         let models = discover_models().await;
         if !models.is_empty() {
-            model_cache.set(Backend::Agy, models).await;
+            model_cache.set(Backend::Agy, cli_version.clone(), models).await;
+            logged_in = true;
         }
     }
     Some(AgyEnv {
         agent: AGENT_NAME.into(),
         project: project(),
+        cli_version,
+        logged_in: AtomicBool::new(logged_in),
         sessions: Arc::new(ThreadCache::new()),
     })
 }
@@ -169,7 +178,7 @@ pub async fn probe(model_cache: &ModelCache) -> Option<AgyEnv> {
 pub fn spawn(
     model: &str,
     raw_messages: &[Value],
-    prepared: &crate::multimodal::Prepared,
+    prepared: &multimodal::Prepared,
     tools: &[Value],
     effort: Option<&str>,
     env: &AgyEnv,
@@ -204,7 +213,7 @@ pub fn spawn(
         .kill_on_drop(true);
 
     // Prompt is already passed via `-p=`; returning an empty stdin payload lets
-    // `backend::feed` close stdin cleanly.
+    // `providers::feed` close stdin cleanly.
     Ok((Proc::new(cmd.spawn()?, Some(checkout.lease)), String::new()))
 }
 

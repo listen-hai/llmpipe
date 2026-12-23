@@ -1,25 +1,68 @@
 //! The seam between a CLI and the OpenAI layer. Each backend turns a request
-//! into a running process and its stdout lines into `Out`, and `openai.rs`
+//! into a running process and its stdout lines into `Out`, and `protocol::openai`
 //! reads only `Out`, so its stream and collect loops never learn which CLI is
 //! behind them.
 //!
 //! ## Adding a new provider
-//! 1. Add a variant to `route::Backend`, append it to `Backend::ALL`, and add
-//!    its `BackendSpec` entry in `Backend::spec()` below.
-//! 2. Register its `<prefix>/` routing entry in `src/route.rs`.
-//! 3. Add a backend module implementing `probe`, `spawn`, `parse`, and
-//!    `discover_models`, then wire it in `Backend::spawn` / `Backend::parse`
-//!    and `main.rs` / `openai.rs`.
+//! 1. Add a variant to `Backend`, append it to `Backend::ALL`,
+//!    and add its `BackendSpec` entry in `Backend::spec()` below.
+//! 2. Add `src/providers/<name>.rs` implementing `probe`, `spawn`, `parse`, and
+//!    `discover_models`, and declare `pub mod <name>;` below.
+//! 3. Wire it in `Backend::spawn` / `Backend::parse`, `src/main.rs`, and
+//!    `src/protocol/openai.rs`.
 
-use crate::{agy, cli, codex, route::Backend, State};
+pub mod agy;
+pub mod claude;
+pub mod codex;
+
+use crate::protocol::multimodal;
+use crate::State;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
+
+/// Which backend serves a request, OpenRouter-style: the `model` field is
+/// `<backend>/<model>`, so one endpoint fronts every subscription and a client
+/// switches provider by changing a string.
+///
+/// A bare name (`sonnet`, `claude-opus-5`, `opus[1m]`) is claude's, as it was
+/// before backends existed: every client configured against the old gateway
+/// keeps working unchanged.
+#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
+pub enum Backend {
+    Claude,
+    Codex,
+    Agy,
+}
+
+/// Split a requested model into the backend that serves it and the model name
+/// that backend's CLI receives.
+///
+/// An OpenRouter name like `anthropic/claude-opus-5` is refused rather than
+/// aliased: which subscription a request spends should be readable from the
+/// model string alone. The returned name is passed on as-is: the claude path
+/// still runs it through its alias table, and an empty name still means that
+/// backend's default. `Err` carries a message for the client — it becomes a 400
+/// naming the problem, never a silent fallback to some other backend.
+pub fn route(requested: &str) -> Result<(Backend, &str), String> {
+    let Some((prefix, model)) = requested.split_once('/') else {
+        return Ok((Backend::Claude, requested));
+    };
+    Backend::ALL
+        .iter()
+        .copied()
+        .find(|b| b.spec().id == prefix)
+        .map(|b| (b, model))
+        .ok_or_else(|| {
+            let known: Vec<_> = Backend::ALL.iter().map(|b| format!("{}/", b.spec().id)).collect();
+            format!("unknown backend `{prefix}/` in model `{requested}`; use one of {}", known.join(", "))
+        })
+}
 
 /// Discovered model metadata advertised by `/v1/models`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -93,24 +136,33 @@ const AGY_SPEC: BackendSpec = BackendSpec {
     ],
 };
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct CachedBackend {
+    #[serde(default)]
+    cli_version: String,
+    models: Vec<ModelInfo>,
+}
+
 /// On-disk + in-memory cache of discovered models keyed by `BackendSpec::id`.
-/// Refreshed only on first run (when empty) or explicit `?refresh=1` requests,
-/// never during idle polling.
+/// Refreshed on first run (when empty), when the backing CLI version changes,
+/// or on explicit `POST /status/refresh` requests — never during idle polling.
 pub struct ModelCache {
     path: PathBuf,
-    entries: RwLock<BTreeMap<String, Vec<ModelInfo>>>,
+    entries: RwLock<BTreeMap<String, CachedBackend>>,
+    persist_lock: Mutex<()>,
 }
 
 impl ModelCache {
-    /// Load cached models from `path`. Missing or corrupt files start empty.
+    /// Load cached models from `path`. Missing, corrupt, or legacy-format files start empty.
     pub fn load(path: PathBuf) -> Self {
         let entries = std::fs::read_to_string(&path)
             .ok()
-            .and_then(|s| serde_json::from_str::<BTreeMap<String, Vec<ModelInfo>>>(&s).ok())
+            .and_then(|s| serde_json::from_str::<BTreeMap<String, CachedBackend>>(&s).ok())
             .unwrap_or_default();
         Self {
             path,
             entries: RwLock::new(entries),
+            persist_lock: Mutex::new(()),
         }
     }
 
@@ -119,7 +171,7 @@ impl ModelCache {
             .read()
             .await
             .get(backend.spec().id)
-            .cloned()
+            .map(|e| e.models.clone())
             .unwrap_or_default()
     }
 
@@ -128,55 +180,95 @@ impl ModelCache {
             .read()
             .await
             .get(backend.spec().id)
-            .is_none_or(Vec::is_empty)
+            .is_none_or(|e| e.models.is_empty())
     }
 
-    /// Update the cache for `backend` and persist atomically. Ignores empty
-    /// lists so a transient CLI discovery failure never clobbers good data.
-    pub async fn set(&self, backend: Backend, models: Vec<ModelInfo>) {
+    /// Returns `true` only when cached models are non-empty and match the
+    /// non-empty `cli_version`.
+    pub async fn is_fresh(&self, backend: Backend, cli_version: &str) -> bool {
+        if cli_version.is_empty() {
+            return false;
+        }
+        self.entries
+            .read()
+            .await
+            .get(backend.spec().id)
+            .is_some_and(|e| !e.models.is_empty() && e.cli_version == cli_version)
+    }
+
+    /// Update the cache for `backend` and persist atomically on a blocking
+    /// thread. Ignores empty lists so a transient CLI discovery failure never
+    /// clobbers good data.
+    pub async fn set(&self, backend: Backend, cli_version: String, models: Vec<ModelInfo>) {
         if models.is_empty() {
             return;
         }
-        let mut map = self.entries.write().await;
-        map.insert(backend.spec().id.to_string(), models);
-        let Ok(json) = serde_json::to_string_pretty(&*map) else {
+        {
+            let mut map = self.entries.write().await;
+            map.insert(
+                backend.spec().id.to_string(),
+                CachedBackend { cli_version, models },
+            );
+        }
+        let _persist_guard = self.persist_lock.lock().await;
+        let snapshot = {
+            let map = self.entries.read().await;
+            serde_json::to_string_pretty(&*map)
+        };
+        let Ok(json) = snapshot else {
             return;
         };
-        if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let mut tmp_name = self.path.as_os_str().to_os_string();
-        tmp_name.push(format!(".tmp.{}", std::process::id()));
-        let tmp_path = PathBuf::from(tmp_name);
-        if write_atomic_file(&tmp_path, &self.path, json.as_bytes()).is_err() {
-            let _ = std::fs::remove_file(&tmp_path);
+        let path = self.path.clone();
+        match tokio::task::spawn_blocking(move || write_atomic_file(&path, json.as_bytes())).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("warning: failed to persist model cache: {e}"),
+            Err(e) => eprintln!("warning: failed to persist model cache: {e}"),
         }
     }
 }
 
-fn write_atomic_file(tmp_path: &PathBuf, dest_path: &PathBuf, bytes: &[u8]) -> std::io::Result<()> {
+/// Atomically write `bytes` to `path` with `0600` permissions via a unique
+/// sibling temp file + `sync_all` + `rename`.
+pub(crate) fn write_atomic_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
     }
-    let mut f = opts.open(tmp_path)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    drop(f);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(tmp_path, std::fs::Permissions::from_mode(0o600));
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(format!(
+        ".tmp.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let tmp_path = PathBuf::from(tmp_name);
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp_path, path)
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
     }
-    std::fs::rename(tmp_path, dest_path)
+    write_res
 }
 
 /// Run a bounded probe command in its own process group so a hung CLI (and
-/// anything it spawned) is killed on timeout.
+/// anything it spawned) is killed on timeout or exit.
 pub async fn run_probe_cmd(
     program: &str,
     envs: &[(&str, &str)],
@@ -197,6 +289,7 @@ pub async fn run_probe_cmd(
             .spawn()?,
         None,
     );
+    let pid = proc.child.id();
     let mut out = proc.child.stdout.take().expect("stdout piped");
     let mut err = proc.child.stderr.take().expect("stderr piped");
     let res = tokio::time::timeout(timeout, async {
@@ -208,13 +301,25 @@ pub async fn run_probe_cmd(
     })
     .await;
     match res {
-        Ok(Ok(output)) => Ok(output),
+        Ok(Ok(output)) => {
+            if let Some(pid) = pid {
+                // SAFETY: killpg only sends a signal; an empty group fails with ESRCH.
+                unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+            }
+            Ok(output)
+        }
         Ok(Err(e)) => {
             proc.kill();
+            if let Some(pid) = pid {
+                unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+            }
             Err(e)
         }
         Err(_) => {
             proc.kill();
+            if let Some(pid) = pid {
+                unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+            }
             Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!("timed out after {}s", timeout.as_secs()),
@@ -265,14 +370,14 @@ impl Backend {
         self,
         model: &str,
         raw_messages: &[Value],
-        prepared: &crate::multimodal::Prepared,
+        prepared: &multimodal::Prepared,
         tools: &[Value],
         effort: Option<&str>,
         state: &State,
     ) -> std::io::Result<(Proc, String)> {
         match self {
             Backend::Claude => {
-                let (child, prompt, sid_guard) = cli::spawn(model, raw_messages, prepared, tools, effort, &state.cwd)?;
+                let (child, prompt, sid_guard) = claude::spawn(model, raw_messages, prepared, tools, effort, &state.cwd)?;
                 Ok((Proc::new(child, None).with_claude_sid(sid_guard), prompt))
             }
             Backend::Codex => {
@@ -293,7 +398,7 @@ impl Backend {
     /// Translate one stdout line. Most lines say nothing the client needs.
     pub fn parse(self, line: &Value) -> Vec<Out> {
         match self {
-            Backend::Claude => cli::parse(line),
+            Backend::Claude => claude::parse(line),
             Backend::Codex => codex::parse(line),
             Backend::Agy => agy::parse(line),
         }
@@ -309,7 +414,7 @@ pub struct Proc {
     pub child: Child,
     lease: Option<crate::session::Lease>,
     claude_sid: Option<crate::session::ClaudeSidGuard>,
-    _temp_dir: Option<crate::multimodal::TempDir>,
+    _temp_dir: Option<multimodal::TempDir>,
 }
 
 impl Proc {
@@ -326,7 +431,7 @@ impl Proc {
 
     /// Attach a per-request temp directory that is deleted on drop (after
     /// `Proc::drop` has killed the child's process group).
-    pub fn with_temp_dir(mut self, dir: crate::multimodal::TempDir) -> Self {
+    pub fn with_temp_dir(mut self, dir: multimodal::TempDir) -> Self {
         self._temp_dir = Some(dir);
         self
     }
@@ -453,7 +558,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn model_cache_atomic_roundtrip_and_non_empty_guard() {
+    async fn model_cache_atomic_roundtrip_version_freshness_and_non_empty_guard() {
         let path = temp_cache_path("roundtrip");
         let cache = ModelCache::load(path.clone());
 
@@ -465,15 +570,23 @@ mod tests {
             ModelInfo { id: "agy/gemini-4-neon-high".into(), context_length: None },
         ];
 
-        cache.set(Backend::Codex, codex_models.clone()).await;
-        cache.set(Backend::Agy, agy_models.clone()).await;
+        cache.set(Backend::Codex, "codex-cli 0.179.0".into(), codex_models.clone()).await;
+        cache.set(Backend::Agy, "1.2.0".into(), agy_models.clone()).await;
         assert!(!cache.is_empty_for(Backend::Codex).await);
         assert!(!cache.is_empty_for(Backend::Agy).await);
         assert!(cache.is_empty_for(Backend::Claude).await);
 
-        // Empty update must not clobber existing cached entries.
-        cache.set(Backend::Agy, Vec::new()).await;
+        assert!(cache.is_fresh(Backend::Codex, "codex-cli 0.179.0").await);
+        assert!(!cache.is_fresh(Backend::Codex, "codex-cli 0.180.0").await);
+        assert!(!cache.is_fresh(Backend::Codex, "").await);
+        assert!(cache.is_fresh(Backend::Agy, "1.2.0").await);
+        assert!(!cache.is_fresh(Backend::Agy, "1.3.0").await);
+        assert!(!cache.is_fresh(Backend::Claude, "2.1.0").await);
+
+        // Empty update must not clobber existing cached entries or version.
+        cache.set(Backend::Agy, "1.3.0".into(), Vec::new()).await;
         assert_eq!(cache.get(Backend::Agy).await, agy_models);
+        assert!(cache.is_fresh(Backend::Agy, "1.2.0").await);
 
         #[cfg(unix)]
         {
@@ -486,6 +599,9 @@ mod tests {
         let reloaded = ModelCache::load(path.clone());
         assert_eq!(reloaded.get(Backend::Codex).await, codex_models);
         assert_eq!(reloaded.get(Backend::Agy).await, agy_models);
+        assert!(reloaded.is_fresh(Backend::Codex, "codex-cli 0.179.0").await);
+        assert!(!reloaded.is_fresh(Backend::Codex, "codex-cli 0.180.0").await);
+        assert!(reloaded.is_fresh(Backend::Agy, "1.2.0").await);
         assert!(reloaded.is_empty_for(Backend::Claude).await);
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
@@ -518,5 +634,35 @@ mod tests {
         assert_eq!(Backend::Agy.default_context_for("agy/claude-opus-5-5-high"), 200_000);
         assert_eq!(Backend::Codex.default_context_for("codex/gpt-6.2-sol"), 272_000);
         assert_eq!(Backend::Claude.default_context_for("claude-opus-5"), 200_000);
+    }
+
+    /// The contract every client of the old gateway relies on.
+    #[test]
+    fn bare_names_stay_on_claude() {
+        for m in ["", "sonnet", "claude-opus-5", "opus[1m]", "claude-haiku-4-5"] {
+            assert_eq!(route(m), Ok((Backend::Claude, m)), "{m}");
+        }
+    }
+
+    #[test]
+    fn prefix_picks_the_backend() {
+        assert_eq!(route("claude/opus"), Ok((Backend::Claude, "opus")));
+        assert_eq!(route("codex/gpt-6-astra"), Ok((Backend::Codex, "gpt-6-astra")));
+        assert_eq!(route("agy/gemini-4-carbon-low"), Ok((Backend::Agy, "gemini-4-carbon-low")));
+    }
+
+    /// An empty model after the prefix is that backend's default.
+    #[test]
+    fn empty_model_is_the_backend_default() {
+        assert_eq!(route("codex/"), Ok((Backend::Codex, "")));
+        assert_eq!(route("agy/"), Ok((Backend::Agy, "")));
+    }
+
+    /// Never a silent fallback to another subscription.
+    #[test]
+    fn unknown_prefix_is_refused() {
+        for m in ["anthropic/claude-opus-5", "openai/gpt-4o", "Claude/opus"] {
+            assert!(route(m).is_err(), "{m}");
+        }
     }
 }

@@ -1,16 +1,11 @@
-mod agy;
-mod backend;
-mod cli;
-mod codex;
-mod multimodal;
+mod protocol;
+mod providers;
 mod service;
-mod openai;
-mod route;
-mod sentinel;
 mod session;
-mod transcript;
 
 use axum::{routing::{get, post}, Router};
+use crate::protocol::openai;
+use crate::providers::{agy, claude, codex, Backend, ModelCache, Proc};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
@@ -19,12 +14,12 @@ use tokio::sync::Semaphore;
 /// Caps come from `BackendSpec::max_concurrency_cap` (e.g. `agy` is capped at 1
 /// because concurrent `agy` CLI processes deadlock on its shared store).
 pub struct BackendSlots {
-    slots: HashMap<route::Backend, (usize, Arc<Semaphore>)>,
+    slots: HashMap<Backend, (usize, Arc<Semaphore>)>,
 }
 
 impl BackendSlots {
     pub fn new(max: usize) -> Self {
-        let slots = route::Backend::ALL
+        let slots = Backend::ALL
             .iter()
             .map(|&b| {
                 let cap = b.spec().max_concurrency_cap.unwrap_or(max);
@@ -34,15 +29,15 @@ impl BackendSlots {
         Self { slots }
     }
 
-    pub fn limit(&self, b: route::Backend) -> usize {
+    pub fn limit(&self, b: Backend) -> usize {
         self.slots[&b].0
     }
 
-    pub fn for_backend(&self, b: route::Backend) -> Arc<Semaphore> {
+    pub fn for_backend(&self, b: Backend) -> Arc<Semaphore> {
         self.slots[&b].1.clone()
     }
 
-    pub fn available(&self, b: route::Backend) -> usize {
+    pub fn available(&self, b: Backend) -> usize {
         self.slots[&b].1.available_permits()
     }
 }
@@ -65,12 +60,12 @@ pub struct State {
     /// Environment for `agy/` models; `None` (agy not runnable) makes them 501s.
     pub agy: Option<agy::AgyEnv>,
     /// Unified on-disk + in-memory cache of discovered models across all backends.
-    pub model_cache: backend::ModelCache,
+    pub model_cache: ModelCache,
     /// Latest parsed quota JSON observed from `claude` responses.
     pub claude_quota: std::sync::Mutex<Option<serde_json::Value>>,
-    /// Cached `agy usage` output for `/status`, populated on demand (`?refresh=1`).
+    /// Cached `agy usage` output for `/status`, populated on demand (`POST /status/refresh`).
     pub agy_quota_cache: tokio::sync::Mutex<Option<serde_json::Value>>,
-    /// Serializes on-demand `?refresh=1` model and quota refreshes.
+    /// Serializes on-demand `POST /status/refresh` model and quota refreshes.
     pub refresh_lock: tokio::sync::Mutex<()>,
 }
 
@@ -110,7 +105,7 @@ fn usage() {
   clean       trim the log and drop transcripts older than a day
   reset       clear all session transcripts, codex rollouts, cwd and log (keeps logins & service)
 
-endpoints: /v1/chat/completions  /v1/models  /status  /healthz
+endpoints: /v1/chat/completions  /v1/models  /status  /status/refresh  /healthz
 
 env: LLMPIPE_HOME LLMPIPE_PORT LLMPIPE_MAX_CONCURRENT LLMPIPE_TOKEN LLMPIPE_CWD
      LLMPIPE_TIMEOUT_SECS LLMPIPE_MODEL LLMPIPE_KEEP_SESSIONS_SECS
@@ -156,25 +151,13 @@ async fn serve() {
     let port = env_port();
     let cwd = work_dir();
 
-    let model_cache = backend::ModelCache::load(
+    let model_cache = ModelCache::load(
         std::path::PathBuf::from(service::data_dir()).join("models-cache.json"),
     );
 
     let claude_enabled = !service::skip_claude();
     if claude_enabled {
         check_cli_version().await;
-        if model_cache.is_empty_for(route::Backend::Claude).await {
-            let defaults = route::Backend::Claude
-                .spec()
-                .default_models
-                .iter()
-                .map(|id| backend::ModelInfo {
-                    id: (*id).to_string(),
-                    context_length: None,
-                })
-                .collect();
-            model_cache.set(route::Backend::Claude, defaults).await;
-        }
     } else {
         println!("claude backend disabled ({}=1)", service::SKIP_CLAUDE);
     }
@@ -240,6 +223,7 @@ async fn serve() {
         .route("/v1/chat/completions", post(openai::chat))
         .route("/v1/models", get(openai::models))
         .route("/status", get(openai::status))
+        .route("/status/refresh", post(openai::status_refresh))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             openai::require_auth,
@@ -285,7 +269,7 @@ async fn check_cli_version() {
     use std::process::Stdio;
     use tokio::io::AsyncReadExt;
 
-    let mut cmd = cli::command();
+    let mut cmd = claude::command();
     cmd.arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -299,7 +283,7 @@ async fn check_cli_version() {
             std::process::exit(1);
         }
     };
-    let mut proc = backend::Proc::new(child, None);
+    let mut proc = Proc::new(child, None);
     let mut out = proc.child.stdout.take().expect("stdout piped");
     let mut err = proc.child.stderr.take().expect("stderr piped");
     let res = tokio::time::timeout(std::time::Duration::from_secs(10), async {

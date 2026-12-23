@@ -8,8 +8,8 @@
 //! reasoning is refused and the process killed, so a feature a future version
 //! adds or re-enables fails closed instead of acting.
 
-use crate::backend::{run_probe_cmd, ModelCache, ModelInfo, Out, Proc};
-use crate::route::Backend;
+use crate::protocol::{multimodal, transcript};
+use crate::providers::{run_probe_cmd, write_atomic_file, Backend, ModelCache, ModelInfo, Out, Proc};
 use crate::session::ThreadCache;
 use serde_json::{json, Value};
 use std::io::{Read, Seek, SeekFrom};
@@ -23,6 +23,7 @@ use tokio::process::Command;
 pub struct CodexEnv {
     pub home: String,
     pub framing: String,
+    pub cli_version: String,
     pub catalog: Arc<RwLock<Option<String>>>,
     pub sessions: Arc<ThreadCache>,
 }
@@ -155,7 +156,7 @@ pub async fn discover_models(home: &str) -> (Option<String>, Vec<ModelInfo>) {
             let catalog = match trim_catalog(&raw) {
                 Some(trimmed) => {
                     let path = format!("{home}/llmpipe-catalog.json");
-                    match std::fs::write(&path, trimmed) {
+                    match write_atomic_file(Path::new(&path), trimmed.as_bytes()) {
                         Ok(()) => Some(path),
                         Err(e) => {
                             eprintln!("warning: cannot write {path}: {e}; continuing without trimmed catalog");
@@ -195,14 +196,16 @@ pub async fn probe(model_cache: &ModelCache) -> Option<CodexEnv> {
     }
     let framing = format!("{home}/llmpipe-framing.md");
     let ready = std::fs::create_dir_all(&home)
-        .and_then(|_| std::fs::write(&framing, crate::transcript::SYSTEM_PROMPT));
+        .and_then(|_| std::fs::write(&framing, transcript::SYSTEM_PROMPT));
     if let Err(e) = ready {
         eprintln!("cannot write {framing}: {e}; codex/ models disabled");
         return None;
     }
-    match run_probe_cmd("codex", &[("CODEX_HOME", &home)], &["--version"], Duration::from_secs(10)).await {
+    let cli_version = match run_probe_cmd("codex", &[("CODEX_HOME", &home)], &["--version"], Duration::from_secs(10)).await {
         Ok(o) if o.status.success() => {
-            println!("{}", String::from_utf8_lossy(&o.stdout).trim());
+            let version = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            println!("{version}");
+            version
         }
         Ok(o) => {
             eprintln!("`codex --version` failed: {}; codex/ models disabled", String::from_utf8_lossy(&o.stderr).trim());
@@ -212,22 +215,23 @@ pub async fn probe(model_cache: &ModelCache) -> Option<CodexEnv> {
             println!("codex not runnable ({e}); codex/ models disabled");
             return None;
         }
-    }
+    };
     let catalog_path = format!("{home}/llmpipe-catalog.json");
-    let has_cached_models = !model_cache.is_empty_for(Backend::Codex).await;
+    let has_fresh_models = model_cache.is_fresh(Backend::Codex, &cli_version).await;
     let has_catalog = Path::new(&catalog_path).exists();
-    let catalog = if has_cached_models && has_catalog {
+    let catalog = if has_fresh_models && has_catalog {
         Some(catalog_path)
     } else {
         let (fresh_catalog, models) = discover_models(&home).await;
         if !models.is_empty() {
-            model_cache.set(Backend::Codex, models).await;
+            model_cache.set(Backend::Codex, cli_version.clone(), models).await;
         }
         fresh_catalog.or_else(|| has_catalog.then_some(catalog_path))
     };
     Some(CodexEnv {
         home,
         framing,
+        cli_version,
         catalog: Arc::new(RwLock::new(catalog)),
         sessions: Arc::new(ThreadCache::new()),
     })
@@ -238,7 +242,7 @@ pub async fn probe(model_cache: &ModelCache) -> Option<CodexEnv> {
 pub fn spawn(
     model: &str,
     raw_messages: &[Value],
-    prepared: &crate::multimodal::Prepared,
+    prepared: &multimodal::Prepared,
     tools: &[Value],
     effort: Option<&str>,
     env: &CodexEnv,
@@ -285,7 +289,7 @@ pub fn spawn(
     let temp_dir = if images.is_empty() {
         None
     } else {
-        let dir = crate::multimodal::TempDir::new()?;
+        let dir = multimodal::TempDir::new()?;
         for (i, img) in images.iter().enumerate() {
             let path = dir.write_file(&format!("img_{i}.{}", img.ext), &img.bytes)?;
             cmd.arg("-i").arg(path);
@@ -426,7 +430,7 @@ fn read_rate_limits_tail(path: &Path) -> Option<Value> {
 pub fn latest_rate_limits(home: &str) -> Option<Value> {
     let mut rollouts = Vec::new();
     collect_rollouts(&Path::new(home).join("sessions"), &mut rollouts);
-    rollouts.sort_by(|a, b| b.0.cmp(&a.0));
+    rollouts.sort_by_key(|r| std::cmp::Reverse(r.0));
     for (_, path) in rollouts.into_iter().take(5) {
         if let Some(rl) = read_rate_limits_tail(&path) {
             return Some(rl);

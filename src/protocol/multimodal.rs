@@ -6,7 +6,7 @@
 //! without native PDF input), collects binary image/PDF attachments indexed by
 //! message position, and rejects unsupported modalities with an explicit error.
 
-use crate::route::Backend;
+use crate::providers::{Backend, Proc};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -85,7 +85,7 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
         .bytes()
         .filter(|b| !b.is_ascii_whitespace())
         .collect();
-    if clean.len() % 4 != 0 {
+    if !clean.len().is_multiple_of(4) {
         return Err("invalid base64 length".into());
     }
     let mut out = Vec::with_capacity((clean.len() / 4) * 3);
@@ -237,7 +237,7 @@ async fn extract_pdf_text(bytes: &[u8]) -> Result<String, (String, &'static str)
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| err())?;
-    let mut proc = crate::backend::Proc::new(child, None);
+    let mut proc = Proc::new(child, None);
     let mut stdin = proc.child.stdin.take().expect("stdin piped");
     let stdout = proc.child.stdout.take().expect("stdout piped");
     let stderr = proc.child.stderr.take().expect("stderr piped");
@@ -515,7 +515,7 @@ mod tests {
             assert_eq!(prep.images[0].1.mime, "image/png");
             assert_eq!(prep.images[0].1.ext, "png");
             assert_eq!(prep.images[0].1.base64, png_b64);
-            let rendered = crate::transcript::render(&prep.messages);
+            let rendered = crate::protocol::transcript::render(&prep.messages);
             assert!(rendered.contains("describe"), "{rendered}");
             assert!(rendered.contains("[attached image]"), "{rendered}");
         }
@@ -550,7 +550,7 @@ mod tests {
         let prep = prepare(&msgs, Backend::Agy).await.expect("text file accepted");
         assert!(prep.images.is_empty());
         assert!(prep.pdfs.is_empty());
-        let rendered = crate::transcript::render(&prep.messages);
+        let rendered = crate::protocol::transcript::render(&prep.messages);
         assert!(rendered.contains("<file name=\"notesbad.txt\">"), "{rendered}");
         assert!(rendered.contains("hello "), "{rendered}");
         assert!(!rendered.contains("<tool_call>"), "live open tag survived: {rendered}");
@@ -683,7 +683,7 @@ mod tests {
         assert_eq!(prep.pdfs.len(), 1);
         assert_eq!(prep.pdfs[0].0, 0);
         assert_eq!(prep.pdfs[0].1.base64, "JVBERi0xLjQK");
-        let rendered = crate::transcript::render(&prep.messages);
+        let rendered = crate::protocol::transcript::render(&prep.messages);
         assert!(rendered.contains("[attached pdf: report.pdf]"), "{rendered}");
 
         let err = prepare(&msgs, Backend::Codex).await.err().expect("truncated pdf fails extraction");

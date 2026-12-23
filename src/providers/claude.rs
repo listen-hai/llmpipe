@@ -1,7 +1,8 @@
 //! The only module that touches the `claude` binary. Everything version- and
 //! flag-specific lives here so a CLI change is one file to fix.
 
-use crate::backend::Out;
+use crate::protocol::{multimodal, transcript};
+use crate::providers::Out;
 use serde_json::{json, Value};
 use std::process::Stdio;
 use tokio::process::{Child, Command};
@@ -31,7 +32,7 @@ pub fn command() -> Command {
 pub fn spawn(
     model: &str,
     raw_messages: &[Value],
-    prepared: &crate::multimodal::Prepared,
+    prepared: &multimodal::Prepared,
     tools: &[Value],
     effort: Option<&str>,
     cwd: &str,
@@ -68,7 +69,7 @@ pub fn spawn(
         .collect();
 
     cmd.args(["-p", "--tools", "", "--model", model])
-        .args(["--system-prompt", crate::transcript::SYSTEM_PROMPT])
+        .args(["--system-prompt", transcript::SYSTEM_PROMPT])
         .args(["--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands"])
         .args(["--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
 
@@ -92,8 +93,8 @@ pub fn spawn(
 
 fn build_stream_json_input(
     prompt: &str,
-    images: &[&crate::multimodal::ImagePart],
-    pdfs: &[&crate::multimodal::PdfPart],
+    images: &[&multimodal::ImagePart],
+    pdfs: &[&multimodal::PdfPart],
 ) -> String {
     let mut content = Vec::with_capacity(1 + images.len() + pdfs.len());
     content.push(json!({"type": "text", "text": prompt}));
@@ -281,13 +282,13 @@ mod tests {
 
     #[test]
     fn stream_json_input_encodes_text_image_and_pdf() {
-        let img = crate::multimodal::ImagePart {
+        let img = multimodal::ImagePart {
             mime: "image/png".into(),
             ext: "png".into(),
             base64: "AAAA".into(),
             bytes: vec![0, 0, 0],
         };
-        let pdf = crate::multimodal::PdfPart {
+        let pdf = multimodal::PdfPart {
             base64: "BBBB".into(),
         };
         let ndjson = build_stream_json_input("hello", &[&img], &[&pdf]);

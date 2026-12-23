@@ -338,7 +338,7 @@ fn plan_rendered_with_state(
             _ if exists(cwd, &completed_fp) => completed_fp,
             _ => continue,
         };
-        let delta = crate::transcript::render(&rendered_messages[k..]);
+        let delta = crate::protocol::transcript::render(&rendered_messages[k..]);
         // A match that produces no delta would resume and send nothing — the
         // model answers with the user's actual input missing, and it looks like
         // a normal 200. Treat it as a miss instead.
@@ -348,7 +348,7 @@ fn plan_rendered_with_state(
         return Plan::Fork { parent, sid, delta, from: k };
     }
 
-    Plan::Fresh { sid, prompt: crate::transcript::build(rendered_messages, tools) }
+    Plan::Fresh { sid, prompt: crate::protocol::transcript::build(rendered_messages, tools) }
 }
 
 fn reserved_claude_sids() -> &'static Mutex<HashSet<String>> {
@@ -386,10 +386,12 @@ impl Drop for ClaudeSidGuard {
         if let Some(completed_fp) = &self.commit_fp {
             let src = transcript(&self.cwd, &self.sid);
             let dst = transcript(&self.cwd, completed_fp);
-            if completed_fp != &self.sid && src.exists() && !dst.exists() {
-                if std::fs::hard_link(&src, &dst).is_err() {
-                    let _ = std::fs::copy(&src, &dst);
-                }
+            if completed_fp != &self.sid
+                && src.exists()
+                && !dst.exists()
+                && std::fs::hard_link(&src, &dst).is_err()
+            {
+                let _ = std::fs::copy(&src, &dst);
             }
             let mut map = claude_completed().lock().unwrap_or_else(|e| e.into_inner());
             if !map.contains_key(completed_fp) && map.len() >= MAX_CACHED_THREADS {
@@ -515,7 +517,7 @@ impl ThreadCache {
             if inner.in_flight.contains(&tid) {
                 continue;
             }
-            let delta = crate::transcript::render(&rendered_messages[k..]);
+            let delta = crate::protocol::transcript::render(&rendered_messages[k..]);
             if delta.trim().is_empty() {
                 continue;
             }
@@ -550,7 +552,7 @@ impl ThreadCache {
         };
         Checkout {
             resume_id: None,
-            prompt: crate::transcript::build(rendered_messages, tools),
+            prompt: crate::protocol::transcript::build(rendered_messages, tools),
             start_idx: 0,
             lease,
         }
@@ -726,7 +728,7 @@ mod tests {
         // End-to-end ThreadCache hit when Turn 1 commits with index+content:null
         // and Turn 2 replays without index and without content.
         let cache = Arc::new(ThreadCache::new());
-        let mut c1 = cache.checkout_rendered(&[u1.clone()], &[u1.clone()], &[], "codex/m#");
+        let mut c1 = cache.checkout_rendered(std::slice::from_ref(&u1), std::slice::from_ref(&u1), &[], "codex/m#");
         c1.lease.observe("T_TOOL");
         c1.lease.commit(Some(&committed));
         drop(c1);
@@ -1323,7 +1325,7 @@ mod thread_cache {
         let a1 = json!({"role": "assistant", "content": "hi there"});
         let u2 = json!({"role": "user", "content": "how are you?"});
 
-        let mut c1 = cache.checkout_rendered(&[u1.clone()], &[u1.clone()], &[], "codex/m#");
+        let mut c1 = cache.checkout_rendered(std::slice::from_ref(&u1), std::slice::from_ref(&u1), &[], "codex/m#");
         assert!(c1.resume_id.is_none());
         c1.lease.observe("T1");
         c1.lease.commit(Some(&a1));
@@ -1346,7 +1348,7 @@ mod thread_cache {
         let a1_edited = json!({"role": "assistant", "content": "edited reply"});
         let u2 = json!({"role": "user", "content": "follow up"});
 
-        let mut c1 = cache.checkout_rendered(&[u1.clone()], &[u1.clone()], &[], "codex/m#");
+        let mut c1 = cache.checkout_rendered(std::slice::from_ref(&u1), std::slice::from_ref(&u1), &[], "codex/m#");
         c1.lease.observe("T1");
         c1.lease.commit(Some(&a1));
         drop(c1);

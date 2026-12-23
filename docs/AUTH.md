@@ -30,7 +30,7 @@ same billing as `/login` — it just does not rotate.
 
 ## What llmpipe does
 
-Every spawned `claude` gets `CLAUDE_CONFIG_DIR=~/.llmpipe/claude` (`cli.rs`),
+Every spawned `claude` gets `CLAUDE_CONFIG_DIR=~/.llmpipe/claude` (`src/providers/claude.rs`),
 which moves its transcripts, `.claude.json`, and the keychain entry it would
 derive from that path out of `~/.claude`. `install` carries
 `CLAUDE_CODE_OAUTH_TOKEN` into the plist (`service.rs`), and the child inherits

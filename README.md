@@ -113,12 +113,13 @@ curl http://127.0.0.1:42069/v1/chat/completions \
     - Remote `http(s)://` media URLs, `input_audio`, `video_url`, `input_video`,
       and unknown part types return `400` (`unsupported_modality`) instead of
       being silently dropped.
-- **Status & Quota (`GET /status`)**:
-  - Loopback-only endpoint (uses the same optional Bearer token as `/v1/models`)
+- **Status & Quota (`GET /status`, `POST /status/refresh`)**:
+  - Loopback-only endpoints (using the same optional Bearer token as `/v1/models`)
     returning JSON with `port`, `max_concurrent`, per-backend installation,
     login, active concurrency (`in_use`/`max_concurrent`), and 5h/weekly quota
     windows for `claude`, `codex`, and `agy` (both `gemini` and `claude_gpt`
-    groups).
+    groups). `GET /status` and `GET /v1/models` are strictly read-only;
+    `POST /status/refresh` triggers an on-demand model and quota refresh.
 
 ## Daemon, Auth & Maintenance
 
@@ -164,7 +165,7 @@ Each backend CLI is wrapped strictly as a model, not an agent: built-in tools ar
 disabled, a framing prompt instructs the model that it cannot execute actions,
 and `codex`/`agy` parsers fail closed by killing the child process group and
 returning `agent_action_refused` on any unexpected tool/action event. All CLI
-outputs reduce to one shared `backend::Out` event stream.
+outputs reduce to one shared `providers::Out` event stream.
 
 - `temperature`, `top_p`, `max_tokens`, `stop`, `seed`, `n`, `logprobs` have no
   CLI equivalent and are ignored.
@@ -172,7 +173,8 @@ outputs reduce to one shared `backend::Out` event stream.
   tool call arguments do not stream incrementally.
 - ~1.3s process floor per request; each `claude` process is 200-400 MB of Node.
 - Upstream CLIs are unversioned contracts; all binary-specific integration is
-  isolated in `src/cli.rs`, `src/codex.rs`, and `src/agy.rs`.
+  isolated in `src/providers/claude.rs`, `src/providers/codex.rs`, and
+  `src/providers/agy.rs`.
 - Measurements and design rationale are documented in
   [docs/FINDINGS.md](docs/FINDINGS.md).
 - Using a consumer subscription to back third-party agent frameworks may be a
@@ -181,10 +183,10 @@ outputs reduce to one shared `backend::Out` event stream.
 
 ## Repository Layout
 
-- `src/` — Rust gateway (`backend.rs`, `cli.rs`, `codex.rs`, `agy.rs`,
-  `multimodal.rs`, `transcript.rs`, `sentinel.rs`, `openai.rs`, `session.rs`,
-  `service.rs`)
-- `app/` — macOS SwiftUI menu bar app (`LLMPipeBar`)
+- `src/` — Rust gateway (`main.rs`, `session.rs`, `service.rs`,
+  `src/providers/{claude,codex,agy}.rs`, `src/protocol/`)
+- `app/` — macOS SwiftUI menu bar app
+  (`app/Sources/LLMPipeBar/{App,Models,Controllers,Views}/`)
 - `scripts/` — `build-app.sh` and `build-dmg.sh`
 - `docs/` — [AUTH.md](docs/AUTH.md) and [FINDINGS.md](docs/FINDINGS.md)
 - `llmpipectl` — source-build install/update/uninstall helper

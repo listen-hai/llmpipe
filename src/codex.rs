@@ -8,23 +8,22 @@
 //! reasoning is refused and the process killed, so a feature a future version
 //! adds or re-enables fails closed instead of acting.
 
-use crate::backend::{ModelInfo, Out, Proc};
+use crate::backend::{run_probe_cmd, ModelCache, ModelInfo, Out, Proc};
+use crate::route::Backend;
 use crate::session::ThreadCache;
 use serde_json::{json, Value};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Output, Stdio};
-use std::sync::Arc;
+use std::process::Stdio;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
-use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 /// Resolved isolated environment for spawning `codex`.
 pub struct CodexEnv {
     pub home: String,
     pub framing: String,
-    pub catalog: Option<String>,
-    pub models: Vec<ModelInfo>,
+    pub catalog: Arc<RwLock<Option<String>>>,
     pub sessions: Arc<ThreadCache>,
 }
 
@@ -146,76 +145,10 @@ pub fn trim_catalog(raw: &str) -> Option<String> {
     serde_json::to_string(&v).ok()
 }
 
-/// Run a bounded startup probe command in its own process group so a hung
-/// `codex` (and anything it spawned) is killed on timeout.
-async fn run_probe_cmd(home: &str, args: &[&str]) -> std::io::Result<Output> {
-    let mut proc = Proc::new(
-        Command::new("codex")
-            .env("CODEX_HOME", home)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true)
-            .spawn()?,
-        None,
-    );
-    let mut out = proc.child.stdout.take().expect("stdout piped");
-    let mut err = proc.child.stderr.take().expect("stderr piped");
-    let res = tokio::time::timeout(Duration::from_secs(10), async {
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let out_fut = out.read_to_end(&mut stdout);
-        let err_fut = err.read_to_end(&mut stderr);
-        tokio::try_join!(out_fut, err_fut)?;
-        let status = proc.child.wait().await?;
-        Ok::<Output, std::io::Error>(Output { status, stdout, stderr })
-    })
-    .await;
-    match res {
-        Ok(Ok(output)) => Ok(output),
-        Ok(Err(e)) => {
-            proc.kill();
-            Err(e)
-        }
-        Err(_) => {
-            proc.kill();
-            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out after 10s"))
-        }
-    }
-}
-
-/// Prepare the isolated `CODEX_HOME`, write the framing file, check that the
-/// binary runs, and build a trimmed model catalog when possible.
-pub async fn probe() -> Option<CodexEnv> {
-    let home = home();
-    let user_home = std::env::var("HOME").unwrap_or_default();
-    if !user_home.is_empty() && crate::service::is_personal_codex_home(&home, &user_home) {
-        eprintln!("refusing to use personal ~/.codex as LLMPIPE_CODEX_HOME; codex/ models disabled");
-        return None;
-    }
-    let framing = format!("{home}/llmpipe-framing.md");
-    let ready = std::fs::create_dir_all(&home)
-        .and_then(|_| std::fs::write(&framing, crate::transcript::SYSTEM_PROMPT));
-    if let Err(e) = ready {
-        eprintln!("cannot write {framing}: {e}; codex/ models disabled");
-        return None;
-    }
-    match run_probe_cmd(&home, &["--version"]).await {
-        Ok(o) if o.status.success() => {
-            println!("{}", String::from_utf8_lossy(&o.stdout).trim());
-        }
-        Ok(o) => {
-            eprintln!("`codex --version` failed: {}; codex/ models disabled", String::from_utf8_lossy(&o.stderr).trim());
-            return None;
-        }
-        Err(e) => {
-            println!("codex not runnable ({e}); codex/ models disabled");
-            return None;
-        }
-    }
-    let (catalog, models) = match run_probe_cmd(&home, &["debug", "models"]).await {
+/// Query `codex debug models`, refresh `<home>/llmpipe-catalog.json`, and
+/// return `(catalog_path, models)`.
+pub async fn discover_models(home: &str) -> (Option<String>, Vec<ModelInfo>) {
+    match run_probe_cmd("codex", &[("CODEX_HOME", home)], &["debug", "models"], Duration::from_secs(10)).await {
         Ok(o) if o.status.success() => {
             let raw = String::from_utf8_lossy(&o.stdout);
             let models = parse_models(&raw);
@@ -248,8 +181,56 @@ pub async fn probe() -> Option<CodexEnv> {
             eprintln!("warning: `codex debug models` failed ({e}); continuing without trimmed catalog");
             (None, Vec::new())
         }
+    }
+}
+
+/// Prepare the isolated `CODEX_HOME`, write the framing file, check that the
+/// binary runs, and reuse cached models + trimmed catalog when present.
+pub async fn probe(model_cache: &ModelCache) -> Option<CodexEnv> {
+    let home = home();
+    let user_home = std::env::var("HOME").unwrap_or_default();
+    if !user_home.is_empty() && crate::service::is_personal_codex_home(&home, &user_home) {
+        eprintln!("refusing to use personal ~/.codex as LLMPIPE_CODEX_HOME; codex/ models disabled");
+        return None;
+    }
+    let framing = format!("{home}/llmpipe-framing.md");
+    let ready = std::fs::create_dir_all(&home)
+        .and_then(|_| std::fs::write(&framing, crate::transcript::SYSTEM_PROMPT));
+    if let Err(e) = ready {
+        eprintln!("cannot write {framing}: {e}; codex/ models disabled");
+        return None;
+    }
+    match run_probe_cmd("codex", &[("CODEX_HOME", &home)], &["--version"], Duration::from_secs(10)).await {
+        Ok(o) if o.status.success() => {
+            println!("{}", String::from_utf8_lossy(&o.stdout).trim());
+        }
+        Ok(o) => {
+            eprintln!("`codex --version` failed: {}; codex/ models disabled", String::from_utf8_lossy(&o.stderr).trim());
+            return None;
+        }
+        Err(e) => {
+            println!("codex not runnable ({e}); codex/ models disabled");
+            return None;
+        }
+    }
+    let catalog_path = format!("{home}/llmpipe-catalog.json");
+    let has_cached_models = !model_cache.is_empty_for(Backend::Codex).await;
+    let has_catalog = Path::new(&catalog_path).exists();
+    let catalog = if has_cached_models && has_catalog {
+        Some(catalog_path)
+    } else {
+        let (fresh_catalog, models) = discover_models(&home).await;
+        if !models.is_empty() {
+            model_cache.set(Backend::Codex, models).await;
+        }
+        fresh_catalog.or_else(|| has_catalog.then_some(catalog_path))
     };
-    Some(CodexEnv { home, framing, catalog, models, sessions: Arc::new(ThreadCache::new()) })
+    Some(CodexEnv {
+        home,
+        framing,
+        catalog: Arc::new(RwLock::new(catalog)),
+        sessions: Arc::new(ThreadCache::new()),
+    })
 }
 
 /// Spawn `codex`, resuming an idle cached thread when a prefix matches or
@@ -280,7 +261,7 @@ pub fn spawn(
     cmd.args(["-c", "approval_policy=\"never\""])
         .arg("-c")
         .arg(format!("model_instructions_file={}", env.framing));
-    if let Some(cat) = &env.catalog {
+    if let Some(cat) = env.catalog.read().unwrap_or_else(|e| e.into_inner()).as_deref() {
         cmd.arg("-c").arg(format!("model_catalog_json={cat}"));
     }
     if let Some(e) = effort {

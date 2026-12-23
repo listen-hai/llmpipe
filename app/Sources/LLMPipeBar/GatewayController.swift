@@ -53,7 +53,7 @@ final class GatewayController: ObservableObject {
 
         let sessionConfig = URLSessionConfiguration.ephemeral
         sessionConfig.timeoutIntervalForRequest = 12
-        sessionConfig.timeoutIntervalForResource = 15
+        sessionConfig.timeoutIntervalForResource = 30
         self.session = URLSession(configuration: sessionConfig)
 
         self.canManageLoginItem = Bundle.main.bundleURL.pathExtension == "app"
@@ -220,7 +220,7 @@ final class GatewayController: ObservableObject {
 
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
-        request.timeoutInterval = 12
+        request.timeoutInterval = refreshQuotas ? 25 : 12
         let token = config.token.trimmingCharacters(in: .whitespacesAndNewlines)
         if !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")

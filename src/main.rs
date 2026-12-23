@@ -11,47 +11,39 @@ mod session;
 mod transcript;
 
 use axum::{routing::{get, post}, Router};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
 /// Per-backend concurrency caps so a busy or wedged backend cannot starve the others.
-/// `agy` is capped at 1: concurrent `agy` CLI processes deadlock on its shared
-/// `~/.gemini/antigravity-cli` store (measured even with `--no-server`), so
-/// serializing them via a FIFO semaphore eliminates hangs cleanly.
+/// Caps come from `BackendSpec::max_concurrency_cap` (e.g. `agy` is capped at 1
+/// because concurrent `agy` CLI processes deadlock on its shared store).
 pub struct BackendSlots {
-    max: usize,
-    pub claude: Arc<Semaphore>,
-    pub codex: Arc<Semaphore>,
-    pub agy: Arc<Semaphore>,
+    slots: HashMap<route::Backend, (usize, Arc<Semaphore>)>,
 }
 
 impl BackendSlots {
     pub fn new(max: usize) -> Self {
-        Self {
-            max,
-            claude: Arc::new(Semaphore::new(max)),
-            codex: Arc::new(Semaphore::new(max)),
-            agy: Arc::new(Semaphore::new(1)),
-        }
+        let slots = route::Backend::ALL
+            .iter()
+            .map(|&b| {
+                let cap = b.spec().max_concurrency_cap.unwrap_or(max);
+                (b, (cap, Arc::new(Semaphore::new(cap))))
+            })
+            .collect();
+        Self { slots }
     }
 
     pub fn limit(&self, b: route::Backend) -> usize {
-        match b {
-            route::Backend::Agy => 1,
-            route::Backend::Claude | route::Backend::Codex => self.max,
-        }
+        self.slots[&b].0
     }
 
     pub fn for_backend(&self, b: route::Backend) -> Arc<Semaphore> {
-        match b {
-            route::Backend::Claude => self.claude.clone(),
-            route::Backend::Codex => self.codex.clone(),
-            route::Backend::Agy => self.agy.clone(),
-        }
+        self.slots[&b].1.clone()
     }
 
     pub fn available(&self, b: route::Backend) -> usize {
-        self.for_backend(b).available_permits()
+        self.slots[&b].1.available_permits()
     }
 }
 
@@ -72,12 +64,14 @@ pub struct State {
     pub codex: Option<codex::CodexEnv>,
     /// Environment for `agy/` models; `None` (agy not runnable) makes them 501s.
     pub agy: Option<agy::AgyEnv>,
+    /// Unified on-disk + in-memory cache of discovered models across all backends.
+    pub model_cache: backend::ModelCache,
     /// Latest parsed quota JSON observed from `claude` responses.
     pub claude_quota: std::sync::Mutex<Option<serde_json::Value>>,
     /// Cached `agy usage` output for `/status`, populated on demand (`?refresh=1`).
     pub agy_quota_cache: tokio::sync::Mutex<Option<serde_json::Value>>,
-    /// Serializes on-demand `agy usage` refreshes.
-    pub agy_quota_refresh: tokio::sync::Mutex<()>,
+    /// Serializes on-demand `?refresh=1` model and quota refreshes.
+    pub refresh_lock: tokio::sync::Mutex<()>,
 }
 
 fn main() {
@@ -162,18 +156,34 @@ async fn serve() {
     let port = env_port();
     let cwd = work_dir();
 
+    let model_cache = backend::ModelCache::load(
+        std::path::PathBuf::from(service::data_dir()).join("models-cache.json"),
+    );
+
     let claude_enabled = !service::skip_claude();
     if claude_enabled {
         check_cli_version().await;
+        if model_cache.is_empty_for(route::Backend::Claude).await {
+            let defaults = route::Backend::Claude
+                .spec()
+                .default_models
+                .iter()
+                .map(|id| backend::ModelInfo {
+                    id: (*id).to_string(),
+                    context_length: None,
+                })
+                .collect();
+            model_cache.set(route::Backend::Claude, defaults).await;
+        }
     } else {
         println!("claude backend disabled ({}=1)", service::SKIP_CLAUDE);
     }
     // Optional: without codex or agy the gateway still serves claude.
-    let codex = codex::probe().await;
+    let codex = codex::probe(&model_cache).await;
     if let Some(ref c) = codex {
         println!("codex home: {}", c.home);
     }
-    let agy = agy::probe().await;
+    let agy = agy::probe(&model_cache).await;
     if let Some(ref a) = agy {
         println!("agy project: {}", a.project);
     }
@@ -220,9 +230,10 @@ async fn serve() {
         claude_enabled,
         codex,
         agy,
+        model_cache,
         claude_quota: std::sync::Mutex::new(None),
         agy_quota_cache: tokio::sync::Mutex::new(None),
-        agy_quota_refresh: tokio::sync::Mutex::new(()),
+        refresh_lock: tokio::sync::Mutex::new(()),
     });
 
     let protected = Router::new()

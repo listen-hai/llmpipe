@@ -7,21 +7,20 @@
 //! unexpected top-level event returns `Out::Refused` so the process group is
 //! killed immediately.
 
-use crate::backend::{ModelInfo, Out, Proc};
+use crate::backend::{run_probe_cmd, ModelCache, ModelInfo, Out, Proc};
+use crate::route::Backend;
 use crate::session::ThreadCache;
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::process::{Output, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 /// Resolved environment for spawning `agy`.
 pub struct AgyEnv {
     pub agent: String,
     pub project: String,
-    pub models: Vec<ModelInfo>,
     pub sessions: Arc<ThreadCache>,
 }
 
@@ -77,41 +76,20 @@ fn agent_doc() -> String {
     )
 }
 
-/// Run a bounded startup probe command in its own process group so a hung
-/// `agy` (and anything it spawned) is killed on timeout.
-async fn run_probe_cmd(args: &[&str]) -> std::io::Result<Output> {
-    let mut proc = Proc::new(
-        Command::new("agy")
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true)
-            .spawn()?,
-        None,
-    );
-    let mut out = proc.child.stdout.take().expect("stdout piped");
-    let mut err = proc.child.stderr.take().expect("stderr piped");
-    let res = tokio::time::timeout(Duration::from_secs(10), async {
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let out_fut = out.read_to_end(&mut stdout);
-        let err_fut = err.read_to_end(&mut stderr);
-        tokio::try_join!(out_fut, err_fut)?;
-        let status = proc.child.wait().await?;
-        Ok::<Output, std::io::Error>(Output { status, stdout, stderr })
-    })
-    .await;
-    match res {
-        Ok(Ok(output)) => Ok(output),
-        Ok(Err(e)) => {
-            proc.kill();
-            Err(e)
+/// Query `agy models` with bounded timeout and process-group cleanup.
+pub async fn discover_models() -> Vec<ModelInfo> {
+    match run_probe_cmd("agy", &[], &["models"], Duration::from_secs(10)).await {
+        Ok(o) if o.status.success() => parse_models(&String::from_utf8_lossy(&o.stdout)),
+        Ok(o) => {
+            eprintln!(
+                "warning: `agy models` failed: {}; keeping cached/default agy model list",
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+            Vec::new()
         }
-        Err(_) => {
-            proc.kill();
-            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out after 10s"))
+        Err(e) => {
+            eprintln!("warning: `agy models` failed ({e}); keeping cached/default agy model list");
+            Vec::new()
         }
     }
 }
@@ -139,9 +117,9 @@ pub fn parse_models(raw: &str) -> Vec<ModelInfo> {
     out
 }
 
-/// Write the no-tool agent definition, verify `agy --version`, and discover
-/// available models via `agy models`.
-pub async fn probe() -> Option<AgyEnv> {
+/// Write the no-tool agent definition, verify `agy --version`, and populate
+/// the model cache on first run when empty.
+pub async fn probe(model_cache: &ModelCache) -> Option<AgyEnv> {
     let home = std::env::var("HOME").ok().filter(|h| !h.is_empty());
     let Some(home) = home else {
         eprintln!("HOME not set; agy/ models disabled");
@@ -157,7 +135,7 @@ pub async fn probe() -> Option<AgyEnv> {
         eprintln!("cannot write {}: {e}; agy/ models disabled", agent_path.display());
         return None;
     }
-    match run_probe_cmd(&["--version"]).await {
+    match run_probe_cmd("agy", &[], &["--version"], Duration::from_secs(10)).await {
         Ok(o) if o.status.success() => {
             println!("agy {}", String::from_utf8_lossy(&o.stdout).trim());
         }
@@ -173,24 +151,15 @@ pub async fn probe() -> Option<AgyEnv> {
             return None;
         }
     }
-    let models = match run_probe_cmd(&["models"]).await {
-        Ok(o) if o.status.success() => parse_models(&String::from_utf8_lossy(&o.stdout)),
-        Ok(o) => {
-            eprintln!(
-                "warning: `agy models` failed: {}; using default agy model list",
-                String::from_utf8_lossy(&o.stderr).trim()
-            );
-            Vec::new()
+    if model_cache.is_empty_for(Backend::Agy).await {
+        let models = discover_models().await;
+        if !models.is_empty() {
+            model_cache.set(Backend::Agy, models).await;
         }
-        Err(e) => {
-            eprintln!("warning: `agy models` failed ({e}); using default agy model list");
-            Vec::new()
-        }
-    };
+    }
     Some(AgyEnv {
         agent: AGENT_NAME.into(),
         project: project(),
-        models,
         sessions: Arc::new(ThreadCache::new()),
     })
 }
@@ -350,7 +319,7 @@ pub fn parse_usage(raw: &str) -> Option<Value> {
 
 /// Query `agy usage` with bounded timeout and process-group cleanup.
 pub async fn fetch_usage() -> Option<Value> {
-    let out = run_probe_cmd(&["usage"]).await.ok()?;
+    let out = run_probe_cmd("agy", &[], &["usage"], Duration::from_secs(10)).await.ok()?;
     if !out.status.success() {
         return None;
     }

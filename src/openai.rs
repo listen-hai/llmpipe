@@ -30,23 +30,6 @@ const MODELS: &[(&str, &str)] = &[
     ("claude-haiku-4-5", "haiku"),
 ];
 
-/// What `/v1/models` advertises for codex when it is installed. Passed through
-/// as-is, so an unlisted codex model works the same way.
-const CODEX_MODELS: &[&str] = &["codex/gpt-6.2-sol", "codex/gpt-6-astra", "codex/gpt-5.6-luna"];
-
-/// What `/v1/models` advertises for agy when it is installed. Passed through
-/// as-is, so an unlisted agy model works the same way.
-const AGY_MODELS: &[&str] = &[
-    "agy/gemini-4-carbon-low",
-    "agy/gemini-4-carbon-medium",
-    "agy/gemini-4-neon-medium",
-    "agy/gemini-4-hydrogen-low",
-];
-
-const CLAUDE_REASONING_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
-const CODEX_REASONING_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
-const AGY_REASONING_EFFORTS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
-
 /// A request without a model gets `LLMPIPE_MODEL`, else `sonnet`.
 fn map_model(requested: &str) -> &str {
     if requested.is_empty() {
@@ -123,10 +106,6 @@ fn is_loopback_host(h: &str) -> bool {
     matches!(name.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1")
 }
 
-const DEFAULT_CLAUDE_CONTEXT: u64 = 200_000;
-const DEFAULT_CODEX_CONTEXT: u64 = 272_000;
-const DEFAULT_AGY_CONTEXT: u64 = 1_000_000;
-
 fn model_entry(id: &str, context_length: u64, input_modalities: &[&str]) -> Value {
     json!({
         "id": id,
@@ -144,58 +123,99 @@ fn model_entry(id: &str, context_length: u64, input_modalities: &[&str]) -> Valu
     })
 }
 
-fn default_agy_context(id: &str) -> u64 {
-    if id.contains("claude") {
-        DEFAULT_CLAUDE_CONTEXT
-    } else {
-        DEFAULT_AGY_CONTEXT
+#[derive(serde::Deserialize, Default)]
+pub struct RefreshQuery {
+    refresh: Option<String>,
+}
+
+impl RefreshQuery {
+    fn want_refresh(&self) -> bool {
+        matches!(self.refresh.as_deref(), Some("1") | Some("true"))
     }
 }
 
-pub async fn models(St(state): St<Arc<State>>) -> Response {
-    // supported_parameters is deliberately short and honest: temperature, top_p,
-    // seed, n and logprobs have no CLI equivalent, so we advertise their absence
-    // instead of silently ignoring them.
-    let mut data: Vec<Value> = if state.claude_enabled {
-        MODELS
-            .iter()
-            .map(|(id, _)| model_entry(id, DEFAULT_CLAUDE_CONTEXT, &["text", "image", "file"]))
-            .collect()
-    } else {
-        Vec::new()
-    };
+/// On-demand refresh of discovered models across all enabled backends, serialized
+/// under `state.refresh_lock`. When `refresh_agy_quota` is true, acquires the
+/// single `agy` slot once to run `agy usage` and `agy models` back-to-back so
+/// two `agy` subprocesses never overlap.
+async fn refresh_models(state: &State, refresh_agy_quota: bool) -> Option<Value> {
+    let _guard = state.refresh_lock.lock().await;
 
-    if let Some(codex) = &state.codex {
-        if codex.models.is_empty() {
-            data.extend(
-                CODEX_MODELS
-                    .iter()
-                    .map(|id| model_entry(id, DEFAULT_CODEX_CONTEXT, &["text", "image", "file"])),
-            );
-        } else {
-            data.extend(codex.models.iter().map(|m| {
-                model_entry(
-                    &m.id,
-                    m.context_length.unwrap_or(DEFAULT_CODEX_CONTEXT),
-                    &["text", "image", "file"],
-                )
-            }));
+    if state.claude_enabled {
+        let claude_models = Backend::Claude
+            .spec()
+            .default_models
+            .iter()
+            .map(|id| backend::ModelInfo {
+                id: (*id).to_string(),
+                context_length: None,
+            })
+            .collect();
+        state.model_cache.set(Backend::Claude, claude_models).await;
+    }
+
+    if let Some(c) = &state.codex {
+        let (catalog, models) = crate::codex::discover_models(&c.home).await;
+        if let Some(cat) = catalog {
+            *c.catalog.write().unwrap_or_else(|e| e.into_inner()) = Some(cat);
+        }
+        if !models.is_empty() {
+            state.model_cache.set(Backend::Codex, models).await;
         }
     }
 
-    if let Some(agy) = &state.agy {
-        if agy.models.is_empty() {
-            data.extend(
-                AGY_MODELS
-                    .iter()
-                    .map(|id| model_entry(id, default_agy_context(id), &["text", "file"])),
-            );
+    let mut agy_quota = None;
+    if state.agy.is_some() {
+        let agy_sem = state.slots.for_backend(Backend::Agy);
+        // Never spawn `agy` subprocesses while an `agy` chat turn is running
+        // (concurrent `agy` processes deadlock on its local store).
+        if let Ok(_permit) = agy_sem.try_acquire_owned() {
+            if refresh_agy_quota {
+                let fresh = crate::agy::fetch_usage().await;
+                *state.agy_quota_cache.lock().await = fresh.clone();
+                agy_quota = fresh;
+            }
+            let models = crate::agy::discover_models().await;
+            if !models.is_empty() {
+                state.model_cache.set(Backend::Agy, models).await;
+            }
+        } else if refresh_agy_quota {
+            agy_quota = state.agy_quota_cache.lock().await.clone();
+        }
+    }
+    agy_quota
+}
+
+pub async fn models(St(state): St<Arc<State>>, Query(q): Query<RefreshQuery>) -> Response {
+    if q.want_refresh() {
+        let _ = refresh_models(&state, false).await;
+    }
+
+    // supported_parameters is deliberately short and honest: temperature, top_p,
+    // seed, n and logprobs have no CLI equivalent, so we advertise their absence
+    // instead of silently ignoring them.
+    let mut data: Vec<Value> = Vec::new();
+    for &b in Backend::ALL {
+        let enabled = match b {
+            Backend::Claude => state.claude_enabled,
+            Backend::Codex => state.codex.is_some(),
+            Backend::Agy => state.agy.is_some(),
+        };
+        if !enabled {
+            continue;
+        }
+        let spec = b.spec();
+        let cached = state.model_cache.get(b).await;
+        if cached.is_empty() {
+            data.extend(spec.default_models.iter().map(|id| {
+                model_entry(id, b.default_context_for(id), spec.input_modalities)
+            }));
         } else {
-            data.extend(agy.models.iter().map(|m| {
+            data.extend(cached.iter().map(|m| {
                 model_entry(
                     &m.id,
-                    m.context_length.unwrap_or_else(|| default_agy_context(&m.id)),
-                    &["text", "file"],
+                    m.context_length.unwrap_or_else(|| b.default_context_for(&m.id)),
+                    spec.input_modalities,
                 )
             }));
         }
@@ -208,13 +228,13 @@ pub async fn models(St(state): St<Arc<State>>) -> Response {
     .into_response()
 }
 
-#[derive(serde::Deserialize, Default)]
-pub struct StatusQuery {
-    refresh: Option<String>,
-}
-
-pub async fn status(St(state): St<Arc<State>>, Query(q): Query<StatusQuery>) -> Response {
-    let want_refresh = matches!(q.refresh.as_deref(), Some("1") | Some("true"));
+pub async fn status(St(state): St<Arc<State>>, Query(q): Query<RefreshQuery>) -> Response {
+    let want_refresh = q.want_refresh();
+    let refreshed_agy_quota = if want_refresh {
+        refresh_models(&state, true).await
+    } else {
+        None
+    };
     let in_use = |b: Backend| state.slots.limit(b).saturating_sub(state.slots.available(b));
 
     let claude_installed = state.claude_enabled;
@@ -240,16 +260,7 @@ pub async fn status(St(state): St<Arc<State>>, Query(q): Query<StatusQuery>) -> 
     let (agy_installed, agy_logged_in, agy_project, agy_quota) = match &state.agy {
         Some(a) => {
             let quota = if want_refresh {
-                let _refresh = state.agy_quota_refresh.lock().await;
-                // Never spawn `agy usage` while an `agy` chat turn is running
-                // (concurrent `agy` processes deadlock on its local store).
-                if let Ok(_permit) = state.slots.agy.try_acquire() {
-                    let fresh = crate::agy::fetch_usage().await;
-                    *state.agy_quota_cache.lock().await = fresh.clone();
-                    fresh
-                } else {
-                    state.agy_quota_cache.lock().await.clone()
-                }
+                refreshed_agy_quota
             } else {
                 state.agy_quota_cache.lock().await.clone()
             };
@@ -474,11 +485,7 @@ fn parse_reasoning_effort(body: &Value, backend: Backend) -> Result<Option<&str>
     let Some(s) = val.as_str() else {
         return Err("reasoning_effort must be a string".into());
     };
-    let allowed = match backend {
-        Backend::Claude => CLAUDE_REASONING_EFFORTS,
-        Backend::Codex => CODEX_REASONING_EFFORTS,
-        Backend::Agy => AGY_REASONING_EFFORTS,
-    };
+    let allowed = backend.spec().reasoning_efforts;
     if allowed.contains(&s) {
         Ok(Some(s))
     } else {
@@ -642,7 +649,7 @@ impl Reader {
             }
             let v = match serde_json::from_str::<Value>(&line) {
                 Ok(v) => v,
-                Err(_) if matches!(self.backend, Backend::Codex | Backend::Agy) => {
+                Err(_) if self.backend.spec().strict_json_stdout => {
                     return Step::Out(Out::Refused("malformed JSON from CLI".into()));
                 }
                 Err(_) => continue,
@@ -1069,7 +1076,11 @@ mod tests {
         assert_eq!(entry["architecture"]["input_modalities"], json!(["text", "image", "file"]));
         assert_eq!(entry["pricing"], json!({"prompt": "0", "completion": "0"}));
 
-        let agy_entry = model_entry("agy/gemini-4-neon-high", default_agy_context("agy/gemini-4-neon-high"), &["text", "file"]);
+        let agy_entry = model_entry(
+            "agy/gemini-4-neon-high",
+            Backend::Agy.default_context_for("agy/gemini-4-neon-high"),
+            Backend::Agy.spec().input_modalities,
+        );
         assert_eq!(agy_entry["context_length"], 1_000_000);
         assert_eq!(agy_entry["architecture"]["input_modalities"], json!(["text", "file"]));
     }

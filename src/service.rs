@@ -640,6 +640,10 @@ pub fn uninstall() -> Result<(), String> {
         if std::fs::remove_dir_all(&cwd).is_ok() {
             println!("removed {cwd}");
         }
+        let models_cache = format!("{root}/models-cache.json");
+        if std::fs::remove_file(&models_cache).is_ok() {
+            println!("removed {models_cache}");
+        }
     } else {
         println!("skipped recursive cleanup under {root} (missing {ROOT_MARKER})");
     }
@@ -790,6 +794,13 @@ pub fn reset() -> Result<(), String> {
         }
     } else {
         println!("skipped recursive cleanup under {root} (missing {ROOT_MARKER})");
+    }
+
+    let models_cache = std::path::Path::new(&root).join("models-cache.json");
+    match std::fs::remove_file(&models_cache) {
+        Ok(()) => println!("cleared {}", models_cache.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => errors.push(format!("failed to clear {}: {e}", models_cache.display())),
     }
 
     match truncate_log_at(&format!("{root}/llmpipe.log")) {

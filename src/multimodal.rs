@@ -337,9 +337,9 @@ pub async fn prepare(
                             "invalid_attachment",
                         ));
                     }
-                    if backend == Backend::Agy {
+                    if !backend.spec().supports_images {
                         return Err((
-                            "agy backend does not support image_url attachments".into(),
+                            format!("{} backend does not support image_url attachments", backend.spec().id),
                             "unsupported_modality",
                         ));
                     }
@@ -413,7 +413,7 @@ pub async fn prepare(
                         if bytes.is_empty() {
                             return Err(("empty PDF data".into(), "invalid_attachment"));
                         }
-                        if backend == Backend::Claude {
+                        if backend.spec().supports_native_pdf {
                             pdfs.push((idx, PdfPart { base64 }));
                             new_parts.push(json!({
                                 "type": "text",

@@ -2,17 +2,225 @@
 //! into a running process and its stdout lines into `Out`, and `openai.rs`
 //! reads only `Out`, so its stream and collect loops never learn which CLI is
 //! behind them.
+//!
+//! ## Adding a new provider
+//! 1. Add a variant to `route::Backend`, append it to `Backend::ALL`, and add
+//!    its `BackendSpec` entry in `Backend::spec()` below.
+//! 2. Register its `<prefix>/` routing entry in `src/route.rs`.
+//! 3. Add a backend module implementing `probe`, `spawn`, `parse`, and
+//!    `discover_models`, then wire it in `Backend::spawn` / `Backend::parse`
+//!    and `main.rs` / `openai.rs`.
 
 use crate::{agy, cli, codex, route::Backend, State};
 use serde_json::Value;
-use tokio::io::AsyncWriteExt;
-use tokio::process::Child;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::{Output, Stdio};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, Command};
+use tokio::sync::RwLock;
 
 /// Discovered model metadata advertised by `/v1/models`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ModelInfo {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_length: Option<u64>,
+}
+
+/// Static capability table for a CLI backend. Keeps provider-specific limits,
+/// modalities, and defaults in one place instead of scattered `match` arms.
+pub struct BackendSpec {
+    pub id: &'static str,
+    pub default_context: u64,
+    pub input_modalities: &'static [&'static str],
+    pub supports_images: bool,
+    pub supports_native_pdf: bool,
+    pub reasoning_efforts: &'static [&'static str],
+    pub max_concurrency_cap: Option<usize>,
+    pub strict_json_stdout: bool,
+    pub default_models: &'static [&'static str],
+}
+
+const CLAUDE_SPEC: BackendSpec = BackendSpec {
+    id: "claude",
+    default_context: 200_000,
+    input_modalities: &["text", "image", "file"],
+    supports_images: true,
+    supports_native_pdf: true,
+    reasoning_efforts: &["low", "medium", "high", "xhigh", "max"],
+    max_concurrency_cap: None,
+    strict_json_stdout: false,
+    default_models: &[
+        "claude-fable-5",
+        "claude-opus-5",
+        "claude-sonnet-5",
+        "claude-haiku-4-5",
+    ],
+};
+
+const CODEX_SPEC: BackendSpec = BackendSpec {
+    id: "codex",
+    default_context: 272_000,
+    input_modalities: &["text", "image", "file"],
+    supports_images: true,
+    supports_native_pdf: false,
+    reasoning_efforts: &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+    max_concurrency_cap: None,
+    strict_json_stdout: true,
+    default_models: &[
+        "codex/gpt-6.2-sol",
+        "codex/gpt-6-astra",
+        "codex/gpt-5.6-luna",
+    ],
+};
+
+const AGY_SPEC: BackendSpec = BackendSpec {
+    id: "agy",
+    default_context: 1_000_000,
+    input_modalities: &["text", "file"],
+    supports_images: false,
+    supports_native_pdf: false,
+    reasoning_efforts: &["none", "low", "medium", "high", "xhigh", "max"],
+    max_concurrency_cap: Some(1),
+    strict_json_stdout: true,
+    default_models: &[
+        "agy/gemini-4-carbon-low",
+        "agy/gemini-4-carbon-medium",
+        "agy/gemini-4-neon-medium",
+        "agy/gemini-4-hydrogen-low",
+    ],
+};
+
+/// On-disk + in-memory cache of discovered models keyed by `BackendSpec::id`.
+/// Refreshed only on first run (when empty) or explicit `?refresh=1` requests,
+/// never during idle polling.
+pub struct ModelCache {
+    path: PathBuf,
+    entries: RwLock<BTreeMap<String, Vec<ModelInfo>>>,
+}
+
+impl ModelCache {
+    /// Load cached models from `path`. Missing or corrupt files start empty.
+    pub fn load(path: PathBuf) -> Self {
+        let entries = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<BTreeMap<String, Vec<ModelInfo>>>(&s).ok())
+            .unwrap_or_default();
+        Self {
+            path,
+            entries: RwLock::new(entries),
+        }
+    }
+
+    pub async fn get(&self, backend: Backend) -> Vec<ModelInfo> {
+        self.entries
+            .read()
+            .await
+            .get(backend.spec().id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub async fn is_empty_for(&self, backend: Backend) -> bool {
+        self.entries
+            .read()
+            .await
+            .get(backend.spec().id)
+            .is_none_or(Vec::is_empty)
+    }
+
+    /// Update the cache for `backend` and persist atomically. Ignores empty
+    /// lists so a transient CLI discovery failure never clobbers good data.
+    pub async fn set(&self, backend: Backend, models: Vec<ModelInfo>) {
+        if models.is_empty() {
+            return;
+        }
+        let mut map = self.entries.write().await;
+        map.insert(backend.spec().id.to_string(), models);
+        let Ok(json) = serde_json::to_string_pretty(&*map) else {
+            return;
+        };
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut tmp_name = self.path.as_os_str().to_os_string();
+        tmp_name.push(format!(".tmp.{}", std::process::id()));
+        let tmp_path = PathBuf::from(tmp_name);
+        if write_atomic_file(&tmp_path, &self.path, json.as_bytes()).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    }
+}
+
+fn write_atomic_file(tmp_path: &PathBuf, dest_path: &PathBuf, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(tmp_path)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(tmp_path, dest_path)
+}
+
+/// Run a bounded probe command in its own process group so a hung CLI (and
+/// anything it spawned) is killed on timeout.
+pub async fn run_probe_cmd(
+    program: &str,
+    envs: &[(&str, &str)],
+    args: &[&str],
+    timeout: Duration,
+) -> std::io::Result<Output> {
+    let mut cmd = Command::new(program);
+    for &(k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut proc = Proc::new(
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()?,
+        None,
+    );
+    let mut out = proc.child.stdout.take().expect("stdout piped");
+    let mut err = proc.child.stderr.take().expect("stderr piped");
+    let res = tokio::time::timeout(timeout, async {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        tokio::try_join!(out.read_to_end(&mut stdout), err.read_to_end(&mut stderr))?;
+        let status = proc.child.wait().await?;
+        Ok::<Output, std::io::Error>(Output { status, stdout, stderr })
+    })
+    .await;
+    match res {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(e)) => {
+            proc.kill();
+            Err(e)
+        }
+        Err(_) => {
+            proc.kill();
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("timed out after {}s", timeout.as_secs()),
+            ))
+        }
+    }
 }
 
 /// One thing a CLI said, in the terms the OpenAI layer needs.
@@ -33,6 +241,24 @@ pub enum Out {
 }
 
 impl Backend {
+    pub const ALL: &'static [Backend] = &[Backend::Claude, Backend::Codex, Backend::Agy];
+
+    pub fn spec(self) -> &'static BackendSpec {
+        match self {
+            Backend::Claude => &CLAUDE_SPEC,
+            Backend::Codex => &CODEX_SPEC,
+            Backend::Agy => &AGY_SPEC,
+        }
+    }
+
+    pub fn default_context_for(self, model_id: &str) -> u64 {
+        if self == Backend::Agy && model_id.contains("claude") {
+            Backend::Claude.spec().default_context
+        } else {
+            self.spec().default_context
+        }
+    }
+
     /// Start the CLI for this request. Returns the child and the prompt to feed
     /// it on stdin.
     pub fn spawn(
@@ -195,4 +421,102 @@ pub async fn feed(child: &mut Child, prompt: &str) -> std::io::Result<()> {
     let mut stdin = child.stdin.take().expect("stdin piped");
     stdin.write_all(prompt.as_bytes()).await?;
     stdin.shutdown().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_cache_path(label: &str) -> PathBuf {
+        std::env::temp_dir()
+            .join(format!("llmpipe-model-cache-{label}-{}", uuid::Uuid::new_v4().simple()))
+            .join("models-cache.json")
+    }
+
+    #[tokio::test]
+    async fn model_cache_loads_missing_and_corrupt_as_empty() {
+        let missing = temp_cache_path("missing");
+        let cache = ModelCache::load(missing);
+        for &b in Backend::ALL {
+            assert!(cache.is_empty_for(b).await);
+            assert!(cache.get(b).await.is_empty());
+        }
+
+        let corrupt = temp_cache_path("corrupt");
+        std::fs::create_dir_all(corrupt.parent().unwrap()).unwrap();
+        std::fs::write(&corrupt, "{not valid json").unwrap();
+        let cache = ModelCache::load(corrupt.clone());
+        for &b in Backend::ALL {
+            assert!(cache.is_empty_for(b).await);
+        }
+        let _ = std::fs::remove_dir_all(corrupt.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn model_cache_atomic_roundtrip_and_non_empty_guard() {
+        let path = temp_cache_path("roundtrip");
+        let cache = ModelCache::load(path.clone());
+
+        let codex_models = vec![
+            ModelInfo { id: "codex/gpt-6.2-sol".into(), context_length: Some(500_000) },
+            ModelInfo { id: "codex/gpt-6-astra".into(), context_length: None },
+        ];
+        let agy_models = vec![
+            ModelInfo { id: "agy/gemini-4-neon-high".into(), context_length: None },
+        ];
+
+        cache.set(Backend::Codex, codex_models.clone()).await;
+        cache.set(Backend::Agy, agy_models.clone()).await;
+        assert!(!cache.is_empty_for(Backend::Codex).await);
+        assert!(!cache.is_empty_for(Backend::Agy).await);
+        assert!(cache.is_empty_for(Backend::Claude).await);
+
+        // Empty update must not clobber existing cached entries.
+        cache.set(Backend::Agy, Vec::new()).await;
+        assert_eq!(cache.get(Backend::Agy).await, agy_models);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "cache file mode should be 0600, got {mode:o}");
+        }
+
+        // Reload from disk in a fresh ModelCache instance.
+        let reloaded = ModelCache::load(path.clone());
+        assert_eq!(reloaded.get(Backend::Codex).await, codex_models);
+        assert_eq!(reloaded.get(Backend::Agy).await, agy_models);
+        assert!(reloaded.is_empty_for(Backend::Claude).await);
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn backend_spec_invariants() {
+        let mut ids = std::collections::HashSet::new();
+        for &b in Backend::ALL {
+            let spec = b.spec();
+            assert!(ids.insert(spec.id), "duplicate backend id: {}", spec.id);
+            assert!(spec.default_context > 0);
+            assert!(!spec.input_modalities.is_empty());
+            assert!(!spec.reasoning_efforts.is_empty());
+            assert!(!spec.default_models.is_empty());
+            assert_eq!(
+                spec.supports_images,
+                spec.input_modalities.contains(&"image"),
+                "{} supports_images must match input_modalities",
+                spec.id
+            );
+        }
+        assert_eq!(Backend::Agy.spec().max_concurrency_cap, Some(1));
+        assert_eq!(Backend::Claude.spec().max_concurrency_cap, None);
+        assert_eq!(Backend::Codex.spec().max_concurrency_cap, None);
+        assert!(!Backend::Claude.spec().strict_json_stdout);
+        assert!(Backend::Codex.spec().strict_json_stdout);
+        assert!(Backend::Agy.spec().strict_json_stdout);
+        assert_eq!(Backend::Agy.default_context_for("agy/gemini-4-neon-high"), 1_000_000);
+        assert_eq!(Backend::Agy.default_context_for("agy/claude-opus-5-5-high"), 200_000);
+        assert_eq!(Backend::Codex.default_context_for("codex/gpt-6.2-sol"), 272_000);
+        assert_eq!(Backend::Claude.default_context_for("claude-opus-5"), 200_000);
+    }
 }

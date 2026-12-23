@@ -6,7 +6,7 @@
 //! before backends existed: every client configured against the old gateway
 //! keeps working unchanged.
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
 pub enum Backend {
     Claude,
     Codex,

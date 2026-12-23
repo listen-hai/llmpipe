@@ -34,10 +34,6 @@ struct SetupWizardView: View {
         detectedCLIs.claude || detectedCLIs.codex || detectedCLIs.agy
     }
 
-    private var hasAnySelectedBackend: Bool {
-        selectClaude || selectCodex || selectAgy
-    }
-
     private var effectiveDataDirPath: String {
         let trimmed = dataDir.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
@@ -165,7 +161,7 @@ struct SetupWizardView: View {
                 )
 
                 if !hasAnyDetectedCLI {
-                    Text("Install at least one CLI (claude, codex, or agy) to continue.")
+                    Text("No CLIs detected — you can connect them later.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                         .padding(.top, 2)
@@ -452,7 +448,6 @@ struct SetupWizardView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
-                .disabled(!hasAnySelectedBackend)
 
             case .connect:
                 if isInstalling {
@@ -541,10 +536,6 @@ struct SetupWizardView: View {
     }
 
     private func advanceFromConfigure() {
-        guard hasAnySelectedBackend else {
-            step1Error = "Select at least one backend to continue."
-            return
-        }
         guard validatedPort() != nil else {
             step1Error = "Port must be between 1 and 65535."
             return

@@ -14,9 +14,8 @@ again.
 
 ### Option 1: macOS App (DMG — no Rust or repo required)
 
-Prerequisites: macOS 13+ on Apple Silicon and at least one CLI (`claude`,
-`codex`, or `agy`) installed (for Intel Macs or Linux, build from source
-below).
+Prerequisites: macOS 13+ on Apple Silicon (for Intel Macs or Linux, build from
+source below).
 
 1. Download `LLMPipe-<version>-<arch>.dmg` from GitHub Releases and drag
    `LLMPipeBar.app` to `/Applications`.
@@ -28,11 +27,10 @@ below).
    open /Applications/LLMPipeBar.app
    ```
 
-3. Click the menu bar icon and select **Install Gateway**. This copies the
-   bundled `llmpipe` binary to `~/.local/bin/llmpipe`, prompts for your
-   `claude setup-token` subscription token, and registers the LaunchAgent.
-   Ensure `~/.local/bin` is on your `PATH` (or run `~/.local/bin/llmpipe status`
-   directly).
+3. Follow the Setup Wizard to connect whichever CLIs (`claude`, `codex`, `agy`)
+   are installed on your Mac. This copies the bundled `llmpipe` binary to
+   `~/.local/bin/llmpipe` and registers the LaunchAgent. Ensure `~/.local/bin`
+   is on your `PATH` (or run `~/.local/bin/llmpipe status` directly).
 
 ### Option 2: Build from Source
 

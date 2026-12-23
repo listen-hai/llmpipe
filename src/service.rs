@@ -367,16 +367,9 @@ fn validate_install_backends(
     has_auth_token: bool,
     skip_claude: bool,
     claude_ok: impl FnOnce() -> Result<(), String>,
-    codex_ok: impl FnOnce() -> bool,
-    agy_ok: impl FnOnce() -> bool,
 ) -> Result<(), String> {
     if skip_claude {
-        if codex_ok() || agy_ok() {
-            return Ok(());
-        }
-        return Err(format!(
-            "{SKIP_CLAUDE}=1 is set, but neither `codex` nor `agy` is runnable"
-        ));
+        return Ok(());
     }
     // The daemon's claude has no login of its own, so a unit without the token
     // registers a service that fails every request — and the supervisor keeps
@@ -404,8 +397,6 @@ pub fn install(port: u16) -> Result<(), String> {
         env_var(AUTH_TOKEN).is_some(),
         skip_claude(),
         || run("claude", &["--version"]),
-        || run("codex", &["--version"]).is_ok(),
-        || run("agy", &["--version"]).is_ok(),
     )?;
     let root = data_dir();
     ensure_safe_install_dir(&root, &home())?;
@@ -1042,14 +1033,12 @@ mod units {
         assert!(skip_claude_val(Some(" 1 ")));
 
         // Default (not skipping Claude): requires AUTH_TOKEN and runnable claude.
-        assert!(validate_install_backends(false, false, || Ok(()), || true, || true).is_err());
-        assert!(validate_install_backends(true, false, || Err("missing".into()), || true, || true).is_err());
-        assert!(validate_install_backends(true, false, || Ok(()), || false, || false).is_ok());
+        assert!(validate_install_backends(false, false, || Ok(())).is_err());
+        assert!(validate_install_backends(true, false, || Err("missing".into())).is_err());
+        assert!(validate_install_backends(true, false, || Ok(())).is_ok());
 
-        // Skipping Claude: succeeds without AUTH_TOKEN or claude when codex or agy is runnable.
-        assert!(validate_install_backends(false, true, || Err("missing".into()), || true, || false).is_ok());
-        assert!(validate_install_backends(false, true, || Err("missing".into()), || false, || true).is_ok());
-        assert!(validate_install_backends(false, true, || Err("missing".into()), || false, || false).is_err());
+        // Skipping Claude: succeeds without AUTH_TOKEN or claude even if no CLI is installed yet.
+        assert!(validate_install_backends(false, true, || Err("missing".into())).is_ok());
 
         // Start check: requires AUTH_TOKEN unless LLMPIPE_SKIP_CLAUDE=1 is in the unit.
         assert!(start_auth_check(false, false).is_err());

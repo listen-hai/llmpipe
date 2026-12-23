@@ -64,11 +64,7 @@ pub struct ImagePart {
 }
 
 pub struct PdfPart {
-    #[allow(dead_code)]
-    pub filename: String,
     pub base64: String,
-    #[allow(dead_code)]
-    pub bytes: Vec<u8>,
 }
 
 pub struct Prepared {
@@ -418,14 +414,7 @@ pub async fn prepare(
                             return Err(("empty PDF data".into(), "invalid_attachment"));
                         }
                         if backend == Backend::Claude {
-                            pdfs.push((
-                                idx,
-                                PdfPart {
-                                    filename: filename.clone(),
-                                    base64,
-                                    bytes,
-                                },
-                            ));
+                            pdfs.push((idx, PdfPart { base64 }));
                             new_parts.push(json!({
                                 "type": "text",
                                 "text": format!("[attached pdf: {filename}]")
@@ -693,7 +682,6 @@ mod tests {
         let prep = prepare(&msgs, Backend::Claude).await.expect("claude accepts pdf");
         assert_eq!(prep.pdfs.len(), 1);
         assert_eq!(prep.pdfs[0].0, 0);
-        assert_eq!(prep.pdfs[0].1.filename, "report.pdf");
         assert_eq!(prep.pdfs[0].1.base64, "JVBERi0xLjQK");
         let rendered = crate::transcript::render(&prep.messages);
         assert!(rendered.contains("[attached pdf: report.pdf]"), "{rendered}");

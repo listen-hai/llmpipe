@@ -250,18 +250,12 @@ final class GatewayController: ObservableObject {
         if let m = (env["LLMPIPE_MAX_CONCURRENT"] as? String).flatMap(Int.init), m > 0 {
             loaded.maxConcurrent = min(max(m, GatewayConfig.maxConcurrentRange.lowerBound), GatewayConfig.maxConcurrentRange.upperBound)
         }
-        if let model = env["LLMPIPE_MODEL"] as? String, !model.isEmpty {
-            loaded.model = model
-        }
         if let t = (env["LLMPIPE_TIMEOUT_SECS"] as? String).flatMap(Int.init), t > 0 {
             loaded.timeoutSecs = t
         }
         loaded.llmpipeHome = (env["LLMPIPE_HOME"] as? String) ?? ""
-        loaded.codexHome = (env["LLMPIPE_CODEX_HOME"] as? String) ?? ""
-        loaded.agyProject = (env["LLMPIPE_AGY_PROJECT"] as? String) ?? ""
         loaded.token = (env["LLMPIPE_TOKEN"] as? String) ?? ""
         loaded.runAtLoad = (dict["RunAtLoad"] as? Bool) ?? true
-        loaded.hasClaudeOAuthToken = !((env["CLAUDE_CODE_OAUTH_TOKEN"] as? String) ?? "").isEmpty
 
         config = loaded
     }
@@ -374,14 +368,8 @@ final class GatewayController: ObservableObject {
     }
 
     private static func isOwnedDataDir(_ standardizedPath: String) -> Bool {
-        let fm = FileManager.default
         let marker = (standardizedPath as NSString).appendingPathComponent(".llmpipe-root")
-        if fm.fileExists(atPath: marker) {
-            return true
-        }
-        let homeDir = (NSHomeDirectory() as NSString).standardizingPath
-        let legacyDefault = ((homeDir as NSString).appendingPathComponent(".llmpipe") as NSString).standardizingPath
-        return standardizedPath == legacyDefault
+        return FileManager.default.fileExists(atPath: marker)
     }
 
     static func validateDataDir(_ raw: String) -> Result<String, ValidationError> {
@@ -627,7 +615,6 @@ final class GatewayController: ObservableObject {
            Self.isOwnedDataDir(safeRoot) {
             try? fm.removeItem(atPath: "\(safeRoot)/codex")
             try? fm.removeItem(atPath: "\(safeRoot)/cwd")
-            try? fm.removeItem(atPath: "\(safeRoot)/codex-framing.md")
             try? fm.removeItem(atPath: "\(safeRoot)/.llmpipe-root")
             try? fm.removeItem(atPath: "\(safeRoot)/.DS_Store")
             if let contents = try? fm.contentsOfDirectory(atPath: safeRoot), contents.isEmpty {
@@ -805,54 +792,13 @@ final class GatewayController: ObservableObject {
             try? await Task.sleep(for: .milliseconds(600))
             await refreshStatus()
         }
+        if !isRunning {
+            return "Gateway installed but did not start on port \(port); check Logs."
+        }
         return nil
     }
 
     // MARK: - Terminal & Utility Actions
-
-    func installInTerminal() {
-        let validatedHome: String
-        switch Self.validateDataDir(config.llmpipeHome) {
-        case .success(let resolved):
-            validatedHome = resolved
-        case .failure(let validationError):
-            setCommandError(validationError.message)
-            return
-        }
-
-        let binPath: String
-        do {
-            if let synced = try syncBundledBinaryIfNeeded() {
-                binPath = synced
-            } else if let existing = findLLMPipeBinary(syncBundled: false) {
-                binPath = existing
-            } else {
-                setCommandError("Bundled llmpipe binary not found. Run from LLMPipeBar.app or install llmpipe into ~/.local/bin.")
-                return
-            }
-        } catch {
-            setCommandError("Failed to prepare llmpipe binary: \(error.localizedDescription)")
-            return
-        }
-
-        let quotedBin = Self.shellQuote(binPath)
-        let installLine: String
-        if validatedHome.isEmpty {
-            installLine = "\(quotedBin) install"
-        } else {
-            installLine = "LLMPIPE_HOME=\(Self.shellQuote(validatedHome)) \(quotedBin) install"
-        }
-        let cmd = """
-        if [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
-          echo "Run \\`claude setup-token\\` in another terminal and paste the token here."
-          read -rsp 'token: ' CLAUDE_CODE_OAUTH_TOKEN
-          echo
-          export CLAUDE_CODE_OAUTH_TOKEN
-        fi
-        \(installLine)
-        """
-        launchInTerminal(command: cmd)
-    }
 
     func loginProvider(_ provider: BackendProvider, dataDir: String? = nil) {
         let cmd: String
@@ -868,19 +814,13 @@ final class GatewayController: ObservableObject {
                     : (trimmed as NSString).expandingTildeInPath
                 codexHome = "\(root)/codex"
             } else {
-                codexHome = currentStatus?.codex.home ?? config.effectiveCodexHome
+                codexHome = currentStatus?.codex.home ?? "\(config.effectiveDataDir)/codex"
             }
             cmd = "CODEX_HOME=\(Self.shellQuote(codexHome)) codex login"
         case .agy:
             cmd = "agy login"
         }
         launchInTerminal(command: cmd)
-    }
-
-    func copyBaseURL() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(openAIBaseURL, forType: .string)
-        showToast("Copied \(openAIBaseURL)")
     }
 
     func openLog() {

@@ -14,8 +14,8 @@ again.
 
 ### Option 1: macOS App (DMG — no Rust or repo required)
 
-Prerequisites: macOS 13+ on Apple Silicon and the `claude` CLI installed
-(`codex` and `agy` are optional; for Intel Macs or Linux, build from source
+Prerequisites: macOS 13+ on Apple Silicon and at least one CLI (`claude`,
+`codex`, or `agy`) installed (for Intel Macs or Linux, build from source
 below).
 
 1. Download `LLMPipe-<version>-<arch>.dmg` from GitHub Releases and drag

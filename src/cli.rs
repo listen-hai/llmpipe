@@ -24,7 +24,7 @@ pub fn command() -> Command {
 ///   start).
 /// - `--strict-mcp-config` means no MCP servers, so no grandchild processes.
 ///
-/// `plan_free` decides whether this is a fresh session or a fork of a warm one.
+/// `plan_free_rendered` decides whether this is a fresh session or a fork of a warm one.
 /// Forking (rather than a bare `--resume`) is what makes concurrency safe: two
 /// processes resuming one id interleave into a single transcript and get a
 /// synthetic "Continue from where you left off." turn injected, silently.
@@ -288,9 +288,7 @@ mod tests {
             bytes: vec![0, 0, 0],
         };
         let pdf = crate::multimodal::PdfPart {
-            filename: "doc.pdf".into(),
             base64: "BBBB".into(),
-            bytes: vec![4, 16, 65],
         };
         let ndjson = build_stream_json_input("hello", &[&img], &[&pdf]);
         assert!(ndjson.ends_with('\n'));

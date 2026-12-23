@@ -280,12 +280,6 @@ fn claude_completed() -> &'static Mutex<HashMap<String, String>> {
     CLAUDE_COMPLETED.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-#[cfg(test)]
-pub fn plan(messages: &[Value], tools: &[Value], model: &str, cwd: &str) -> Plan {
-    let state_hasher = fingerprint_state(messages, tools, model);
-    plan_rendered_with_state(messages, messages, tools, model, cwd, state_hasher)
-}
-
 fn plan_rendered_with_state(
     raw_messages: &[Value],
     rendered_messages: &[Value],
@@ -389,11 +383,6 @@ impl Drop for ClaudeSidGuard {
 /// callers with the same opening) hits this, so the writing id gets a suffix
 /// until it is free on disk and unreserved in memory. The parent being resumed
 /// is unaffected, so the cache still hits; only the new transcript's name changes.
-#[cfg(test)]
-pub fn plan_free(messages: &[Value], tools: &[Value], model: &str, cwd: &str) -> (Plan, ClaudeSidGuard) {
-    plan_free_rendered(messages, messages, tools, model, cwd)
-}
-
 pub fn plan_free_rendered(
     raw_messages: &[Value],
     rendered_messages: &[Value],
@@ -475,23 +464,10 @@ impl ThreadCache {
         Self::default()
     }
 
-    /// Look up the longest idle cached prefix for `messages`. Returns the thread
-    /// id to resume (or `None` for a fresh run), the prompt/delta to send, and
-    /// a lease that must be committed on clean completion.
-    #[cfg(test)]
-    pub fn checkout(
-        self: &Arc<Self>,
-        messages: &[Value],
-        tools: &[Value],
-        model_key: &str,
-    ) -> (Option<String>, String, Lease) {
-        let c = self.checkout_rendered(messages, messages, tools, model_key);
-        (c.resume_id, c.prompt, c.lease)
-    }
-
-    /// Like `checkout`, but hashes `raw_messages` (preserving distinct media
-    /// attachments) while rendering `rendered_messages` into the prompt/delta
-    /// and returning `start_idx` so callers only attach media from `>= start_idx`.
+    /// Look up the longest idle cached prefix for `raw_messages` (preserving
+    /// distinct media attachments) while rendering `rendered_messages` into the
+    /// prompt/delta and returning `start_idx` so callers only attach media from
+    /// `>= start_idx`.
     pub fn checkout_rendered(
         self: &Arc<Self>,
         raw_messages: &[Value],
@@ -677,7 +653,9 @@ mod tests {
 
     #[test]
     fn no_parent_on_disk_means_full_replay() {
-        match plan(&msgs(3), &[], "sonnet", "/nonexistent-llmpipe-test") {
+        let m = msgs(3);
+        let (p, _g) = plan_free_rendered(&m, &m, &[], "sonnet", "/nonexistent-llmpipe-test");
+        match p {
             Plan::Fresh { prompt, .. } => assert!(prompt.contains("m0") && prompt.contains("m2")),
             Plan::Fork { .. } => panic!("forked off a session that does not exist"),
         }
@@ -740,10 +718,11 @@ mod collision {
     fn replayed_request_gets_a_free_id() {
         let dir = std::env::temp_dir().join(format!("llmpipe-collide-{}", std::process::id()));
         let msgs = vec![json!({"role": "user", "content": "hello"})];
-        let taken = plan(&msgs, &[], "sonnet", dir.to_str().unwrap());
+        let (taken, guard1) = plan_free_rendered(&msgs, &msgs, &[], "sonnet", dir.to_str().unwrap());
         let sid = match &taken {
             Plan::Fresh { sid, .. } | Plan::Fork { sid, .. } => sid.clone(),
         };
+        drop(guard1);
 
         // Materialize the transcript the first run would have written.
         let f = transcript(dir.to_str().unwrap(), &sid);
@@ -751,7 +730,7 @@ mod collision {
         std::fs::create_dir_all(&pdir).unwrap();
         std::fs::write(&f, "{}").unwrap();
 
-        let (second, _guard) = plan_free(&msgs, &[], "sonnet", dir.to_str().unwrap());
+        let (second, _guard) = plan_free_rendered(&msgs, &msgs, &[], "sonnet", dir.to_str().unwrap());
         let sid2 = match &second {
             Plan::Fresh { sid, .. } | Plan::Fork { sid, .. } => sid.clone(),
         };
@@ -767,13 +746,13 @@ mod collision {
     fn concurrent_plan_free_reserves_distinct_sids() {
         let dir = "/nonexistent-llmpipe-concurrent-test";
         let msgs = vec![json!({"role": "user", "content": "same concurrent opening"})];
-        let (p1, g1) = plan_free(&msgs, &[], "sonnet#high", dir);
-        let (p2, g2) = plan_free(&msgs, &[], "sonnet#high", dir);
+        let (p1, g1) = plan_free_rendered(&msgs, &msgs, &[], "sonnet#high", dir);
+        let (p2, g2) = plan_free_rendered(&msgs, &msgs, &[], "sonnet#high", dir);
         assert_ne!(p1.sid(), p2.sid(), "concurrent requests raced onto the same session id");
         let first_sid = p1.sid().to_string();
         drop(g1);
         drop(g2);
-        let (p3, _g3) = plan_free(&msgs, &[], "sonnet#high", dir);
+        let (p3, _g3) = plan_free_rendered(&msgs, &msgs, &[], "sonnet#high", dir);
         assert_eq!(p3.sid(), first_sid, "released reservation should be reusable");
     }
 
@@ -783,7 +762,8 @@ mod collision {
     fn lookback_never_reaches_the_empty_prefix() {
         let empty = fingerprint(&[], &[], "sonnet");
         let msgs = vec![json!({"role": "user", "content": "solo"})];
-        match plan(&msgs, &[], "sonnet", "/nonexistent-llmpipe-test") {
+        let (p, _g) = plan_free_rendered(&msgs, &msgs, &[], "sonnet", "/nonexistent-llmpipe-test");
+        match p {
             Plan::Fresh { .. } => {}
             Plan::Fork { parent, .. } => assert_ne!(parent, empty),
         }
@@ -800,7 +780,8 @@ mod collision {
         let a1 = json!({"role": "assistant", "content": "turn 1 answer"});
         let u2 = json!({"role": "user", "content": "turn 2 follow up"});
 
-        let (p1, mut g1) = plan_free(&[u1.clone()], &[], "sonnet#", cwd);
+        let t1 = [u1.clone()];
+        let (p1, mut g1) = plan_free_rendered(&t1, &t1, &[], "sonnet#", cwd);
         let sid1 = p1.sid().to_string();
         assert!(matches!(p1, Plan::Fresh { .. }));
         // Simulate claude writing {sid1}.jsonl on disk.
@@ -810,7 +791,7 @@ mod collision {
 
         // Turn 2: [u1, a1, u2] matches k=2 and sends ONLY [u2].
         let turn2 = vec![u1.clone(), a1.clone(), u2.clone()];
-        let (p2, _g2) = plan_free(&turn2, &[], "sonnet#", cwd);
+        let (p2, _g2) = plan_free_rendered(&turn2, &turn2, &[], "sonnet#", cwd);
         match p2 {
             Plan::Fork { parent, delta, from, .. } => {
                 assert_eq!(parent, sid1);
@@ -830,7 +811,7 @@ mod collision {
             map.remove(&completed_fp);
         }
         assert!(transcript(cwd, &completed_fp).exists(), "hardlinked completed transcript missing");
-        let (p2_restart, _g2_restart) = plan_free(&turn2, &[], "sonnet#", cwd);
+        let (p2_restart, _g2_restart) = plan_free_rendered(&turn2, &turn2, &[], "sonnet#", cwd);
         match p2_restart {
             Plan::Fork { parent, delta, from, .. } => {
                 assert_eq!(parent, completed_fp);
@@ -856,13 +837,14 @@ mod collision {
         let a1_edited = json!({"role": "assistant", "content": "edited assistant reply"});
         let u2 = json!({"role": "user", "content": "next question"});
 
-        let (p1, mut g1) = plan_free(&[u1.clone()], &[], "sonnet#", cwd);
+        let t1 = [u1.clone()];
+        let (p1, mut g1) = plan_free_rendered(&t1, &t1, &[], "sonnet#", cwd);
         std::fs::write(transcript(cwd, p1.sid()), "{}\n").unwrap();
         g1.commit(Some(&a1));
         drop(g1);
 
         let edited_turn2 = vec![u1, a1_edited, u2];
-        let (p2, _g2) = plan_free(&edited_turn2, &[], "sonnet#", cwd);
+        let (p2, _g2) = plan_free_rendered(&edited_turn2, &edited_turn2, &[], "sonnet#", cwd);
         match p2 {
             Plan::Fresh { prompt, .. } => {
                 assert!(prompt.contains("hello"));
@@ -887,18 +869,20 @@ mod collision {
         let u2 = json!({"role": "user", "content": "retry"});
 
         // Turn 1 writes a transcript on disk, then aborts without calling commit.
-        let (p1, g1) = plan_free(&[u1.clone()], &[], "sonnet#", cwd);
+        let t1 = [u1.clone()];
+        let (p1, g1) = plan_free_rendered(&t1, &t1, &[], "sonnet#", cwd);
         std::fs::write(transcript(cwd, p1.sid()), "{}\n").unwrap();
         drop(g1);
 
         // Even if a request ending in an assistant turn aborts on disk, its raw
         // sid is domain-separated from completed_fp so it can never be matched.
-        let (p_aborted_asst, g_aborted_asst) = plan_free(&[u1.clone(), a1.clone()], &[], "sonnet#", cwd);
+        let aborted = [u1.clone(), a1.clone()];
+        let (p_aborted_asst, g_aborted_asst) = plan_free_rendered(&aborted, &aborted, &[], "sonnet#", cwd);
         std::fs::write(transcript(cwd, p_aborted_asst.sid()), "{}\n").unwrap();
         drop(g_aborted_asst);
 
         let turn2 = vec![u1, a1, u2];
-        let (p2, _g2) = plan_free(&turn2, &[], "sonnet#", cwd);
+        let (p2, _g2) = plan_free_rendered(&turn2, &turn2, &[], "sonnet#", cwd);
         assert!(matches!(p2, Plan::Fresh { .. }), "uncommitted transcript was reused as parent");
 
         std::fs::remove_dir_all(&pdir).ok();
@@ -1028,60 +1012,60 @@ mod thread_cache {
     fn fresh_observe_commit_then_resume_matches_prefix() {
         let cache = Arc::new(ThreadCache::new());
         let m1 = turn_msgs(1);
-        let (tid, prompt, mut lease) = cache.checkout(&m1, &[], "codex/gpt-6.2-sol#");
-        assert!(tid.is_none());
-        assert!(prompt.contains("turn-0"));
-        lease.observe("T1");
-        lease.commit(None);
-        drop(lease);
+        let mut c1 = cache.checkout_rendered(&m1, &m1, &[], "codex/gpt-6.2-sol#");
+        assert!(c1.resume_id.is_none());
+        assert!(c1.prompt.contains("turn-0"));
+        c1.lease.observe("T1");
+        c1.lease.commit(None);
+        drop(c1);
 
         let m2 = turn_msgs(2);
-        let (tid2, delta, _lease2) = cache.checkout(&m2, &[], "codex/gpt-6.2-sol#");
-        assert_eq!(tid2.as_deref(), Some("T1"));
-        assert!(delta.contains("turn-1"));
-        assert!(!delta.contains("turn-0"));
+        let c2 = cache.checkout_rendered(&m2, &m2, &[], "codex/gpt-6.2-sol#");
+        assert_eq!(c2.resume_id.as_deref(), Some("T1"));
+        assert!(c2.prompt.contains("turn-1"));
+        assert!(!c2.prompt.contains("turn-0"));
     }
 
     #[test]
     fn concurrent_conflict_falls_back_to_fresh() {
         let cache = Arc::new(ThreadCache::new());
         let m1 = turn_msgs(1);
-        let (_, _, mut l1) = cache.checkout(&m1, &[], "codex/m#");
-        l1.observe("T1");
-        l1.commit(None);
-        drop(l1);
+        let mut c1 = cache.checkout_rendered(&m1, &m1, &[], "codex/m#");
+        c1.lease.observe("T1");
+        c1.lease.commit(None);
+        drop(c1);
 
         // Turn 2a holds lease on T1.
         let m2a = vec![
             json!({"role": "user", "content": "turn-0"}),
             json!({"role": "user", "content": "branch-a"}),
         ];
-        let (tid_a, _, _lease_a) = cache.checkout(&m2a, &[], "codex/m#");
-        assert_eq!(tid_a.as_deref(), Some("T1"));
+        let c2a = cache.checkout_rendered(&m2a, &m2a, &[], "codex/m#");
+        assert_eq!(c2a.resume_id.as_deref(), Some("T1"));
 
         // Concurrent Turn 2b with same prefix must not receive T1.
         let m2b = vec![
             json!({"role": "user", "content": "turn-0"}),
             json!({"role": "user", "content": "branch-b"}),
         ];
-        let (tid_b, prompt_b, _lease_b) = cache.checkout(&m2b, &[], "codex/m#");
-        assert!(tid_b.is_none(), "concurrent request received an in-flight thread");
-        assert!(prompt_b.contains("turn-0") && prompt_b.contains("branch-b"));
+        let c2b = cache.checkout_rendered(&m2b, &m2b, &[], "codex/m#");
+        assert!(c2b.resume_id.is_none(), "concurrent request received an in-flight thread");
+        assert!(c2b.prompt.contains("turn-0") && c2b.prompt.contains("branch-b"));
     }
 
     #[test]
     fn drop_without_commit_releases_in_flight_and_evicts_parent() {
         let cache = Arc::new(ThreadCache::new());
         let m1 = turn_msgs(1);
-        let (_, _, mut l1) = cache.checkout(&m1, &[], "codex/m#");
-        l1.observe("T1");
-        l1.commit(None);
-        drop(l1);
+        let mut c1 = cache.checkout_rendered(&m1, &m1, &[], "codex/m#");
+        c1.lease.observe("T1");
+        c1.lease.commit(None);
+        drop(c1);
 
         let m2 = turn_msgs(2);
         {
-            let (tid2, _, _lease2) = cache.checkout(&m2, &[], "codex/m#");
-            assert_eq!(tid2.as_deref(), Some("T1"));
+            let c2 = cache.checkout_rendered(&m2, &m2, &[], "codex/m#");
+            assert_eq!(c2.resume_id.as_deref(), Some("T1"));
             // Dropped without commit (aborted/failed/timed out).
         }
 
@@ -1091,113 +1075,113 @@ mod thread_cache {
             assert!(!inner.in_flight.contains("T1"));
             assert!(inner.by_prefix.is_empty());
         }
-        let (tid_retry, prompt_retry, _) = cache.checkout(&m2, &[], "codex/m#");
-        assert!(tid_retry.is_none(), "dirty thread was reused after aborted resume");
-        assert!(prompt_retry.contains("turn-0") && prompt_retry.contains("turn-1"));
+        let c_retry = cache.checkout_rendered(&m2, &m2, &[], "codex/m#");
+        assert!(c_retry.resume_id.is_none(), "dirty thread was reused after aborted resume");
+        assert!(c_retry.prompt.contains("turn-0") && c_retry.prompt.contains("turn-1"));
     }
 
     #[test]
     fn commit_advances_mapping_from_parent_to_target() {
         let cache = Arc::new(ThreadCache::new());
         let m1 = turn_msgs(1);
-        let (_, _, mut l1) = cache.checkout(&m1, &[], "codex/m#");
-        l1.observe("T1");
-        l1.commit(None);
-        drop(l1);
+        let mut c1 = cache.checkout_rendered(&m1, &m1, &[], "codex/m#");
+        c1.lease.observe("T1");
+        c1.lease.commit(None);
+        drop(c1);
 
         let m2 = turn_msgs(2);
-        let (tid2, _, mut l2) = cache.checkout(&m2, &[], "codex/m#");
-        assert_eq!(tid2.as_deref(), Some("T1"));
-        l2.commit(None);
-        drop(l2);
+        let mut c2 = cache.checkout_rendered(&m2, &m2, &[], "codex/m#");
+        assert_eq!(c2.resume_id.as_deref(), Some("T1"));
+        c2.lease.commit(None);
+        drop(c2);
 
         // Old parent prefix (m1) is no longer mapped; m2 -> T1 is now mapped for Turn 3.
         let m2_other = vec![
             json!({"role": "user", "content": "turn-0"}),
             json!({"role": "user", "content": "other"}),
         ];
-        let (tid_other, _, _) = cache.checkout(&m2_other, &[], "codex/m#");
-        assert!(tid_other.is_none(), "stale parent prefix still matched after commit");
+        let c_other = cache.checkout_rendered(&m2_other, &m2_other, &[], "codex/m#");
+        assert!(c_other.resume_id.is_none(), "stale parent prefix still matched after commit");
 
         let m3 = turn_msgs(3);
-        let (tid3, delta3, _l3) = cache.checkout(&m3, &[], "codex/m#");
-        assert_eq!(tid3.as_deref(), Some("T1"));
-        assert!(delta3.contains("turn-2"));
-        assert!(!delta3.contains("turn-1"));
+        let c3 = cache.checkout_rendered(&m3, &m3, &[], "codex/m#");
+        assert_eq!(c3.resume_id.as_deref(), Some("T1"));
+        assert!(c3.prompt.contains("turn-2"));
+        assert!(!c3.prompt.contains("turn-1"));
     }
 
     #[test]
     fn commit_holds_in_flight_until_lease_is_dropped() {
         let cache = Arc::new(ThreadCache::new());
         let m1 = turn_msgs(1);
-        let (_, _, mut l1) = cache.checkout(&m1, &[], "codex/m#");
-        l1.observe("T1");
-        l1.commit(None);
-        drop(l1);
+        let mut c1 = cache.checkout_rendered(&m1, &m1, &[], "codex/m#");
+        c1.lease.observe("T1");
+        c1.lease.commit(None);
+        drop(c1);
 
         let m2 = turn_msgs(2);
-        let (tid2, _, mut l2) = cache.checkout(&m2, &[], "codex/m#");
-        assert_eq!(tid2.as_deref(), Some("T1"));
-        l2.commit(None);
+        let mut c2 = cache.checkout_rendered(&m2, &m2, &[], "codex/m#");
+        assert_eq!(c2.resume_id.as_deref(), Some("T1"));
+        c2.lease.commit(None);
 
-        // While l2 is still alive (before Proc::drop finishes), T1 stays in_flight
+        // While c2 is still alive (before Proc::drop finishes), T1 stays in_flight
         // and m2 is not yet published.
         {
             let inner = cache.inner.lock().unwrap();
             assert!(inner.in_flight.contains("T1"));
         }
         let m3 = turn_msgs(3);
-        let (tid3_before_drop, _, _l3_early) = cache.checkout(&m3, &[], "codex/m#");
-        assert!(tid3_before_drop.is_none(), "thread became reusable before lease dropped");
+        let c3_before_drop = cache.checkout_rendered(&m3, &m3, &[], "codex/m#");
+        assert!(c3_before_drop.resume_id.is_none(), "thread became reusable before lease dropped");
 
-        drop(l2);
+        drop(c2);
 
-        let (tid3_after_drop, _, _l3) = cache.checkout(&m3, &[], "codex/m#");
-        assert_eq!(tid3_after_drop.as_deref(), Some("T1"));
+        let c3_after_drop = cache.checkout_rendered(&m3, &m3, &[], "codex/m#");
+        assert_eq!(c3_after_drop.resume_id.as_deref(), Some("T1"));
     }
 
     #[test]
     fn conditional_eviction_preserves_concurrent_replacement_mapping() {
         let cache = Arc::new(ThreadCache::new());
         let m1 = turn_msgs(1);
-        let (_, _, mut l1) = cache.checkout(&m1, &[], "codex/m#");
-        l1.observe("T1");
-        l1.commit(None);
-        drop(l1);
+        let mut c1 = cache.checkout_rendered(&m1, &m1, &[], "codex/m#");
+        c1.lease.observe("T1");
+        c1.lease.commit(None);
+        drop(c1);
 
         // Request A resumes T1 from parent prefix m1.
         let m2 = turn_msgs(2);
-        let (tid_a, _, mut lease_a) = cache.checkout(&m2, &[], "codex/m#");
-        assert_eq!(tid_a.as_deref(), Some("T1"));
+        let mut c_a = cache.checkout_rendered(&m2, &m2, &[], "codex/m#");
+        assert_eq!(c_a.resume_id.as_deref(), Some("T1"));
 
         // Concurrent fresh request B runs for m1 and publishes m1 -> T2.
-        let (_, _, mut lease_b) = cache.checkout(&m1, &[], "codex/m#");
-        lease_b.observe("T2");
-        lease_b.commit(None);
-        drop(lease_b);
+        let mut c_b = cache.checkout_rendered(&m1, &m1, &[], "codex/m#");
+        c_b.lease.observe("T2");
+        c_b.lease.commit(None);
+        drop(c_b);
 
         // When request A commits and drops, it must not evict m1 -> T2.
-        lease_a.commit(None);
-        drop(lease_a);
+        c_a.lease.commit(None);
+        drop(c_a);
 
         let m2_other = vec![
             json!({"role": "user", "content": "turn-0"}),
             json!({"role": "user", "content": "other"}),
         ];
-        let (tid_other, _, lease_c) = cache.checkout(&m2_other, &[], "codex/m#");
-        assert_eq!(tid_other.as_deref(), Some("T2"), "committed drop evicted replacement mapping");
+        let c_c = cache.checkout_rendered(&m2_other, &m2_other, &[], "codex/m#");
+        assert_eq!(c_c.resume_id.as_deref(), Some("T2"), "committed drop evicted replacement mapping");
 
-        // Concurrent fresh request D replaces m1 -> T3 while lease_c holds T2.
-        let (_, _, mut lease_d) = cache.checkout(&m1, &[], "codex/m#");
-        lease_d.observe("T3");
-        lease_d.commit(None);
-        drop(lease_d);
+        // Concurrent fresh request D replaces m1 -> T3 while c_c holds T2.
+        let mut c_d = cache.checkout_rendered(&m1, &m1, &[], "codex/m#");
+        c_d.lease.observe("T3");
+        c_d.lease.commit(None);
+        drop(c_d);
 
-        // Uncommitted drop of lease_c must also preserve m1 -> T3.
-        drop(lease_c);
+        // Uncommitted drop of c_c must also preserve m1 -> T3.
+        drop(c_c);
 
-        let (tid_after_abort, _, _lease_e) = cache.checkout(&m2_other, &[], "codex/m#");
-        assert_eq!(tid_after_abort.as_deref(), Some("T3"), "uncommitted drop evicted replacement mapping");
+        let c_e = cache.checkout_rendered(&m2_other, &m2_other, &[], "codex/m#");
+        assert_eq!(c_e.resume_id.as_deref(), Some("T3"), "uncommitted drop evicted replacement mapping");
     }
 
     #[test]
@@ -1205,10 +1189,10 @@ mod thread_cache {
         let cache = Arc::new(ThreadCache::new());
         for i in 0..(MAX_CACHED_THREADS + 5) {
             let m = vec![json!({"role": "user", "content": format!("uniq-{i}")})];
-            let (_, _, mut lease) = cache.checkout(&m, &[], "codex/m#");
-            lease.observe(&format!("T{i}"));
-            lease.commit(None);
-            drop(lease);
+            let mut c = cache.checkout_rendered(&m, &m, &[], "codex/m#");
+            c.lease.observe(&format!("T{i}"));
+            c.lease.commit(None);
+            drop(c);
         }
         let inner = cache.inner.lock().unwrap();
         assert_eq!(inner.by_prefix.len(), MAX_CACHED_THREADS);

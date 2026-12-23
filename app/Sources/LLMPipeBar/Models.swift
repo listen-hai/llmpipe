@@ -20,14 +20,9 @@ enum QuotaSeverity: Int, Comparable, Equatable, Sendable {
 
 struct QuotaWindow: Equatable, Sendable {
     let remainingPercent: Double
-    let resetsAt: String?
 
     var clampedPercent: Double {
         min(max(remainingPercent, 0), 100)
-    }
-
-    var severity: QuotaSeverity {
-        QuotaSeverity.from(remainingPercent: clampedPercent)
     }
 }
 
@@ -52,7 +47,6 @@ struct QuotaGroup: Equatable, Sendable, Identifiable {
 
 struct BackendQuota: Equatable, Sendable {
     let groups: [QuotaGroup]
-    let planType: String?
 
     var isEmpty: Bool {
         groups.allSatisfy(\.isEmpty)
@@ -69,7 +63,6 @@ struct BackendStatus: Equatable, Sendable {
     let inUse: Int
     let maxConcurrent: Int
     let home: String?
-    let project: String?
     let quota: BackendQuota?
 
     var activeMinRemainingPercent: Double? {
@@ -156,7 +149,6 @@ struct GatewayStatus: Equatable, Sendable {
                 inUse: 0,
                 maxConcurrent: defaultMax,
                 home: nil,
-                project: nil,
                 quota: nil
             )
         }
@@ -166,7 +158,6 @@ struct GatewayStatus: Equatable, Sendable {
         let inUse = intValue(dict["in_use"]) ?? 0
         let maxConcurrent = intValue(dict["max_concurrent"]) ?? defaultMax
         let home = dict["home"] as? String
-        let project = dict["project"] as? String
 
         let quota: BackendQuota?
         if let rawQuota = dict["quota"] as? [String: Any] {
@@ -188,7 +179,6 @@ struct GatewayStatus: Equatable, Sendable {
             inUse: inUse,
             maxConcurrent: maxConcurrent,
             home: home,
-            project: project,
             quota: quota?.isEmpty == true ? nil : quota
         )
     }
@@ -208,7 +198,7 @@ struct GatewayStatus: Equatable, Sendable {
 
         let group = QuotaGroup(id: "default", title: nil, fiveHour: fiveHour, weekly: weekly)
         guard !group.isEmpty else { return nil }
-        return BackendQuota(groups: [group], planType: raw["plan_type"] as? String)
+        return BackendQuota(groups: [group])
     }
 
     private static func parseUnifiedWindow(_ win: [String: Any]?) -> QuotaWindow? {
@@ -225,14 +215,13 @@ struct GatewayStatus: Equatable, Sendable {
             remaining = nil
         }
         guard let remaining, remaining.isFinite else { return nil }
-        let resets = formatResetTime(win["resetsAt"] ?? win["resets_at"] ?? win["resetAt"] ?? win["reset_at"])
-        return QuotaWindow(remainingPercent: min(max(remaining, 0), 100), resetsAt: resets)
+        return QuotaWindow(remainingPercent: min(max(remaining, 0), 100))
     }
 
     /// Parses Codex flat quota (`five_hour_remaining_percent`, `weekly_remaining_percent`, etc.).
     private static func parseFlatQuota(_ raw: [String: Any]) -> BackendQuota? {
         guard let group = parseFlatGroup(raw, id: "default", title: nil) else { return nil }
-        return BackendQuota(groups: [group], planType: raw["plan_type"] as? String)
+        return BackendQuota(groups: [group])
     }
 
     /// Parses Agy quota (`{"gemini": {...}, "claude_gpt": {...}}` or flat),
@@ -251,7 +240,7 @@ struct GatewayStatus: Equatable, Sendable {
             groups.append(flat)
         }
         guard !groups.isEmpty else { return nil }
-        return BackendQuota(groups: groups, planType: raw["plan_type"] as? String)
+        return BackendQuota(groups: groups)
     }
 
     private static func parseFlatGroup(_ raw: [String: Any], id: String, title: String?) -> QuotaGroup? {
@@ -265,8 +254,7 @@ struct GatewayStatus: Equatable, Sendable {
         guard let rem = doubleValue(dict["\(prefix)_remaining_percent"]), rem.isFinite else {
             return nil
         }
-        let resets = formatResetTime(dict["\(prefix)_resets_at"])
-        return QuotaWindow(remainingPercent: min(max(rem, 0), 100), resetsAt: resets)
+        return QuotaWindow(remainingPercent: min(max(rem, 0), 100))
     }
 
     private static func firstDict(in dict: [String: Any], keys: [String]) -> [String: Any]? {
@@ -297,68 +285,6 @@ struct GatewayStatus: Equatable, Sendable {
         if let s = value as? String { return Double(s) }
         return nil
     }
-
-    // Valid epoch seconds range: 2000-01-01 to 2200-01-01.
-    private static let minValidEpochSeconds: Double = 946_684_800
-    private static let maxValidEpochSeconds: Double = 7_258_118_400
-
-    /// Formats Unix timestamps, ISO-8601 dates, or pre-formatted strings (from `agy usage`).
-    static func formatResetTime(_ raw: Any?) -> String? {
-        guard let raw, !(raw is NSNull) else { return nil }
-
-        if let num = doubleValue(raw), num.isFinite, num > 0 {
-            let seconds = num > 10_000_000_000 ? num / 1000.0 : num
-            guard seconds.isFinite,
-                  seconds >= minValidEpochSeconds,
-                  seconds <= maxValidEpochSeconds else {
-                return nil
-            }
-            return formatFutureDate(Date(timeIntervalSince1970: seconds))
-        }
-
-        if let str = raw as? String {
-            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return nil }
-
-            if let date = parseISO8601(trimmed) {
-                return formatFutureDate(date)
-            }
-            return trimmed
-        }
-        return nil
-    }
-
-    private static func parseISO8601(_ string: String) -> Date? {
-        let withFrac = ISO8601DateFormatter()
-        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = withFrac.date(from: string) { return d }
-
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: string)
-    }
-
-    private static func formatFutureDate(_ date: Date) -> String? {
-        let delta = date.timeIntervalSinceNow
-        guard delta.isFinite else { return nil }
-        if delta <= 0 {
-            return "now"
-        }
-        // Cap delta before Int conversion to prevent arithmetic traps on extreme dates.
-        let maxMinutes: Double = 100 * 365 * 24 * 60
-        let totalMinutes = Int(min(delta / 60.0, maxMinutes))
-        let days = totalMinutes / (24 * 60)
-        let hours = (totalMinutes % (24 * 60)) / 60
-        let minutes = totalMinutes % 60
-
-        if days > 0 {
-            return "in \(days)d \(hours)h"
-        } else if hours > 0 {
-            return "in \(hours)h \(minutes)m"
-        } else {
-            return "in \(max(minutes, 1))m"
-        }
-    }
 }
 
 // MARK: - Gateway Configuration (LaunchAgent Plist)
@@ -366,21 +292,15 @@ struct GatewayStatus: Equatable, Sendable {
 struct GatewayConfig: Equatable, Sendable {
     var port: Int = defaultPort
     var maxConcurrent: Int = defaultMaxConcurrent
-    var model: String = defaultModel
     var timeoutSecs: Int = defaultTimeoutSecs
     var llmpipeHome: String = ""
-    var codexHome: String = ""
-    var agyProject: String = ""
     var token: String = ""
     var runAtLoad: Bool = true
-    var hasClaudeOAuthToken: Bool = false
 
     static let defaultPort = 42069
     static let defaultMaxConcurrent = 4
     static let maxConcurrentRange = 1...64
-    static let defaultModel = "sonnet"
     static let defaultTimeoutSecs = 600
-    static let defaultAgyProject = "llmpipe"
 
     var effectiveDataDir: String {
         let trimmed = llmpipeHome.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -388,18 +308,6 @@ struct GatewayConfig: Equatable, Sendable {
             return "\(NSHomeDirectory())/.llmpipe"
         }
         return (trimmed as NSString).expandingTildeInPath
-    }
-
-    var effectiveCodexHome: String {
-        let trimmed = codexHome.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            return "\(effectiveDataDir)/codex"
-        }
-        return (trimmed as NSString).expandingTildeInPath
-    }
-
-    var baseURLString: String {
-        "http://127.0.0.1:\(port)/v1"
     }
 
     var statusURL: URL? {
@@ -436,7 +344,6 @@ struct QuotaAlert: Equatable, Sendable {
     let id: String
     let title: String
     let body: String
-    let severity: QuotaSeverity
 }
 
 /// Tracks per-window quota threshold crossings with hysteresis:
@@ -493,8 +400,7 @@ struct QuotaAlertTracker: Sendable {
             return QuotaAlert(
                 id: "\(key):critical",
                 title: "LLMPipe Quota Critical",
-                body: "\(subject) \(windowLabel) quota critical (\(rounded)% remaining)",
-                severity: .critical
+                body: "\(subject) \(windowLabel) quota critical (\(rounded)% remaining)"
             )
         }
 
@@ -504,8 +410,7 @@ struct QuotaAlertTracker: Sendable {
             return QuotaAlert(
                 id: "\(key):low",
                 title: "LLMPipe Quota Low",
-                body: "\(subject) \(windowLabel) quota low (\(rounded)% remaining)",
-                severity: .low
+                body: "\(subject) \(windowLabel) quota low (\(rounded)% remaining)"
             )
         }
 

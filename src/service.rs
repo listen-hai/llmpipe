@@ -515,24 +515,13 @@ pub(crate) fn validate_data_dir(dir: &str, user_home: &str) -> Result<(), String
     Ok(())
 }
 
-/// True when `dir` is an owned llmpipe data root: either it contains
-/// `.llmpipe-root` or it is the legacy default `{user_home}/.llmpipe`.
+/// True when `dir` is an owned llmpipe data root (contains `.llmpipe-root`).
 pub(crate) fn is_owned_data_dir(dir: &str, user_home: &str) -> bool {
     let trimmed = dir.trim();
     if trimmed.is_empty() {
         return false;
     }
-    let expanded = expand_home(trimmed, user_home);
-    if expanded.join(ROOT_MARKER).exists() {
-        return true;
-    }
-    if !user_home.is_empty() {
-        let legacy_default = std::path::Path::new(user_home).join(".llmpipe");
-        if normalize_path(&expanded) == normalize_path(&legacy_default) {
-            return true;
-        }
-    }
-    false
+    expand_home(trimmed, user_home).join(ROOT_MARKER).exists()
 }
 
 /// Validates `dir` for `install`: rejects forbidden system/user folders and any
@@ -627,10 +616,6 @@ pub fn uninstall() -> Result<(), String> {
                 }
             }
             println!("left custom codex home {codex_home} intact (outside {root}/)");
-        }
-        let framing = format!("{root}/codex-framing.md");
-        if std::fs::remove_file(&framing).is_ok() {
-            println!("removed {framing}");
         }
         let cwd = format!("{root}/cwd");
         if std::fs::remove_dir_all(&cwd).is_ok() {
@@ -1000,12 +985,15 @@ mod units {
         assert!(ensure_safe_install_dir(&unowned.to_string_lossy(), &fake_home_str).is_ok());
         assert!(is_owned_data_dir(&unowned.to_string_lossy(), &fake_home_str));
 
-        // Legacy default {HOME}/.llmpipe is accepted even if non-empty without marker.
-        let legacy = fake_home.join(".llmpipe");
-        std::fs::create_dir_all(&legacy).unwrap();
-        std::fs::write(legacy.join("llmpipe.log"), "old log").unwrap();
-        assert!(ensure_safe_install_dir(&legacy.to_string_lossy(), &fake_home_str).is_ok());
-        assert!(is_owned_data_dir(&legacy.to_string_lossy(), &fake_home_str));
+        // Non-empty {HOME}/.llmpipe without .llmpipe-root is also rejected until marked.
+        let default_dir = fake_home.join(".llmpipe");
+        std::fs::create_dir_all(&default_dir).unwrap();
+        std::fs::write(default_dir.join("llmpipe.log"), "old log").unwrap();
+        assert!(ensure_safe_install_dir(&default_dir.to_string_lossy(), &fake_home_str).is_err());
+        assert!(!is_owned_data_dir(&default_dir.to_string_lossy(), &fake_home_str));
+        std::fs::write(default_dir.join(ROOT_MARKER), "llmpipe\n").unwrap();
+        assert!(ensure_safe_install_dir(&default_dir.to_string_lossy(), &fake_home_str).is_ok());
+        assert!(is_owned_data_dir(&default_dir.to_string_lossy(), &fake_home_str));
 
         let _ = std::fs::remove_dir_all(&base);
     }

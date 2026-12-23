@@ -16,6 +16,11 @@ final class GatewayController: ObservableObject {
     @Published var launchBarAtLogin: Bool = false
     @Published var canManageLoginItem: Bool = false
     @Published var lowQuotaAlertsEnabled: Bool = true
+    @Published var signingInProvider: BackendProvider?
+    @Published var hasClaudeToken: Bool = false
+    @Published var codexSignedIn: Bool = false
+    @Published var agySignedIn: Bool = false
+    @Published var detectedCLIs: (claude: Bool, codex: Bool, agy: Bool) = (false, false, false)
 
     private static let lowQuotaAlertsKey = "llmpipe.lowQuotaAlertsEnabled"
 
@@ -24,6 +29,8 @@ final class GatewayController: ObservableObject {
     private let session: URLSession
     private var pollTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
+    private var signInProcess: Process?
+    private var signInCancelled: Bool = false
     private var pollGeneration: UInt64 = 0
     private var isPollError: Bool = false
     private var quotaAlertTracker = QuotaAlertTracker()
@@ -55,15 +62,23 @@ final class GatewayController: ObservableObject {
         }
         reloadLoginItemStatus()
         loadConfig()
+        detectedCLIs = Self.detectInstalledCLIs()
+        codexSignedIn = Self.isCodexSignedIn(dataDir: config.llmpipeHome)
         if lowQuotaAlertsEnabled {
             requestNotificationAuthorizationIfNeeded()
         }
         startPolling()
+        Task { [weak self] in
+            await self?.refreshProviderAuthStatus()
+        }
     }
 
     deinit {
         pollTask?.cancel()
         toastTask?.cancel()
+        if let proc = signInProcess, proc.isRunning {
+            proc.terminate()
+        }
     }
 
     var isInstalled: Bool {
@@ -215,6 +230,10 @@ final class GatewayController: ObservableObject {
             if http.statusCode == 200 {
                 let status = try GatewayStatus.parse(from: data)
                 connectionState = .running(status)
+                codexSignedIn = status.codex.loggedIn || Self.isCodexSignedIn(dataDir: config.llmpipeHome)
+                if status.agy.loggedIn {
+                    agySignedIn = true
+                }
                 clearPollErrorOnly()
                 handleQuotaAlerts(for: status)
             } else if http.statusCode == 401 || http.statusCode == 403 {
@@ -238,6 +257,8 @@ final class GatewayController: ObservableObject {
             var fresh = GatewayConfig()
             fresh.llmpipeHome = pendingHome
             config = fresh
+            hasClaudeToken = false
+            codexSignedIn = Self.isCodexSignedIn(dataDir: pendingHome)
             return
         }
 
@@ -256,6 +277,11 @@ final class GatewayController: ObservableObject {
         loaded.llmpipeHome = (env["LLMPIPE_HOME"] as? String) ?? ""
         loaded.token = (env["LLMPIPE_TOKEN"] as? String) ?? ""
         loaded.runAtLoad = (dict["RunAtLoad"] as? Bool) ?? true
+
+        let claudeToken = (env["CLAUDE_CODE_OAUTH_TOKEN"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        hasClaudeToken = !claudeToken.isEmpty
+        codexSignedIn = Self.isCodexSignedIn(dataDir: loaded.llmpipeHome)
 
         config = loaded
     }
@@ -667,7 +693,7 @@ final class GatewayController: ObservableObject {
 
     // MARK: - Headless Setup & CLI Detection
 
-    nonisolated static func detectInstalledCLIs() -> (claude: Bool, codex: Bool, agy: Bool) {
+    nonisolated static func findExecutable(_ name: String) -> String? {
         let fm = FileManager.default
         let home = NSHomeDirectory()
         var dirs = [
@@ -685,16 +711,20 @@ final class GatewayController: ObservableObject {
             }
         }
 
-        func isInstalled(_ name: String) -> Bool {
-            dirs.contains { dir in
-                fm.isExecutableFile(atPath: "\(dir)/\(name)")
+        for dir in dirs {
+            let candidate = "\(dir)/\(name)"
+            if fm.isExecutableFile(atPath: candidate) {
+                return candidate
             }
         }
+        return nil
+    }
 
-        return (
-            claude: isInstalled("claude"),
-            codex: isInstalled("codex"),
-            agy: isInstalled("agy")
+    nonisolated static func detectInstalledCLIs() -> (claude: Bool, codex: Bool, agy: Bool) {
+        (
+            claude: findExecutable("claude") != nil,
+            codex: findExecutable("codex") != nil,
+            agy: findExecutable("agy") != nil
         )
     }
 
@@ -705,6 +735,21 @@ final class GatewayController: ObservableObject {
             : (trimmed as NSString).expandingTildeInPath
         let authPath = "\((root as NSString).standardizingPath)/codex/auth.json"
         return FileManager.default.fileExists(atPath: authPath)
+    }
+
+    func checkAgySignedIn() async -> Bool {
+        guard let agyPath = Self.findExecutable("agy") else { return false }
+        let result = await Self.runProcess(executable: agyPath, arguments: ["login", "--status"])
+        return result.exitCode == 0
+    }
+
+    func refreshProviderAuthStatus(dataDir: String? = nil) async {
+        detectedCLIs = Self.detectInstalledCLIs()
+        let effectiveDir = dataDir ?? config.llmpipeHome
+        codexSignedIn = Self.isCodexSignedIn(dataDir: effectiveDir)
+            || (currentStatus?.codex.loggedIn == true)
+        let agyOK = await checkAgySignedIn()
+        agySignedIn = agyOK || (currentStatus?.agy.loggedIn == true)
     }
 
     /// Installs and starts the gateway headlessly without launching Terminal.
@@ -796,49 +841,243 @@ final class GatewayController: ObservableObject {
         return "Gateway installed but did not start on port \(port); check Logs."
     }
 
-    // MARK: - Terminal & Utility Actions
+    // MARK: - In-App Sign-In & Provider Auth
 
-    func loginProvider(_ provider: BackendProvider, dataDir: String? = nil) {
-        let cmd: String
-        switch provider {
-        case .claude:
-            cmd = "claude setup-token"
-        case .codex:
-            let codexHome: String
-            if let dataDir {
-                let root: String
-                switch Self.validateDataDir(dataDir) {
-                case .success(let validated):
-                    root = validated
-                case .failure(let err):
-                    setCommandError(err.message)
-                    return
-                }
-                let fm = FileManager.default
-                try? fm.createDirectory(
+    func signInCodex(dataDir: String? = nil) async {
+        guard signingInProvider == nil else { return }
+        guard let codexBin = Self.findExecutable("codex") else {
+            setCommandError("Codex CLI (`codex`) not found. Install it first.")
+            return
+        }
+
+        let codexHome: String
+        if let dataDir {
+            let root: String
+            switch Self.validateDataDir(dataDir) {
+            case .success(let validated):
+                root = validated.isEmpty ? "\(NSHomeDirectory())/.llmpipe" : validated
+            case .failure(let err):
+                setCommandError(err.message)
+                return
+            }
+            let fm = FileManager.default
+            do {
+                try fm.createDirectory(
                     atPath: root,
                     withIntermediateDirectories: true,
                     attributes: [.posixPermissions: 0o700]
                 )
                 let marker = (root as NSString).appendingPathComponent(".llmpipe-root")
                 if !fm.fileExists(atPath: marker) {
-                    try? "llmpipe\n".write(toFile: marker, atomically: true, encoding: .utf8)
+                    try "llmpipe\n".write(toFile: marker, atomically: true, encoding: .utf8)
                 }
-                codexHome = "\(root)/codex"
-            } else {
-                codexHome = currentStatus?.codex.home ?? "\(config.effectiveDataDir)/codex"
+            } catch {
+                setCommandError("Could not prepare data directory: \(error.localizedDescription)")
+                return
             }
-            try? FileManager.default.createDirectory(
+            codexHome = "\(root)/codex"
+        } else {
+            let root = config.effectiveDataDir
+            let fm = FileManager.default
+            try? fm.createDirectory(
+                atPath: root,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            let marker = (root as NSString).appendingPathComponent(".llmpipe-root")
+            if !fm.fileExists(atPath: marker) {
+                try? "llmpipe\n".write(toFile: marker, atomically: true, encoding: .utf8)
+            }
+            codexHome = currentStatus?.codex.home ?? "\(root)/codex"
+        }
+
+        do {
+            try FileManager.default.createDirectory(
                 atPath: codexHome,
                 withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o700]
             )
-            cmd = "mkdir -p \(Self.shellQuote(codexHome)) && CODEX_HOME=\(Self.shellQuote(codexHome)) codex login"
-        case .agy:
-            cmd = "agy login"
+        } catch {
+            setCommandError("Could not prepare Codex auth directory: \(error.localizedDescription)")
+            return
         }
-        launchInTerminal(command: cmd)
+
+        signingInProvider = .codex
+        signInCancelled = false
+        clearError()
+
+        let result = await runSignInProcess(
+            executable: codexBin,
+            arguments: ["login"],
+            extraEnv: ["CODEX_HOME": codexHome]
+        )
+
+        signingInProvider = nil
+        if signInCancelled {
+            signInCancelled = false
+            return
+        }
+
+        if result.exitCode == 0 {
+            codexSignedIn = true
+            showToast("Codex signed in ✓")
+            await refreshStatus()
+        } else {
+            let firstLine = result.combinedOutput
+                .split(whereSeparator: \.isNewline)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .first { !$0.isEmpty }
+            setCommandError(firstLine ?? "Codex sign-in failed (exit \(result.exitCode)).")
+        }
     }
+
+    func signInAgy() async {
+        guard signingInProvider == nil else { return }
+        guard let agyBin = Self.findExecutable("agy") else {
+            setCommandError("Agy CLI (`agy`) not found. Install it first.")
+            return
+        }
+
+        signingInProvider = .agy
+        signInCancelled = false
+        clearError()
+
+        let result = await runSignInProcess(
+            executable: agyBin,
+            arguments: ["login"]
+        )
+
+        signingInProvider = nil
+        if signInCancelled {
+            signInCancelled = false
+            return
+        }
+
+        if result.exitCode == 0 {
+            agySignedIn = true
+            showToast("Agy signed in ✓")
+            await refreshStatus()
+        } else {
+            let firstLine = result.combinedOutput
+                .split(whereSeparator: \.isNewline)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .first { !$0.isEmpty }
+            setCommandError(firstLine ?? "Agy sign-in failed (exit \(result.exitCode)).")
+        }
+    }
+
+    func cancelSignIn() {
+        signInCancelled = true
+        if let proc = signInProcess, proc.isRunning {
+            proc.terminate()
+        }
+        signInProcess = nil
+        signingInProvider = nil
+    }
+
+    @discardableResult
+    func saveClaudeToken(_ token: String) async -> Bool {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            setCommandError("Paste your Claude OAuth token before saving.")
+            return false
+        }
+        guard isInstalled else {
+            setCommandError("Gateway is not installed yet.")
+            return false
+        }
+
+        let previousPlistData = FileManager.default.contents(atPath: plistPath)
+
+        do {
+            try writeUpdatedPlist { dict in
+                var env = dict["EnvironmentVariables"] as? [String: Any] ?? [:]
+                env["CLAUDE_CODE_OAUTH_TOKEN"] = trimmed
+                env.removeValue(forKey: "LLMPIPE_SKIP_CLAUDE")
+                dict["EnvironmentVariables"] = env
+            }
+            hasClaudeToken = true
+            clearError()
+        } catch {
+            setCommandError("Failed to save Claude token: \(error.localizedDescription)")
+            return false
+        }
+
+        let restarted = await runLLMPipeSubcommand("restart", busyLabel: "Restarting gateway...")
+        if restarted {
+            showToast("Claude OAuth token saved ✓")
+            return true
+        } else {
+            let restartError = errorMessage ?? "Gateway restart failed."
+            if let previousPlistData {
+                try? writeRawPlistData(previousPlistData)
+                loadConfig()
+                _ = await runLLMPipeSubcommand("restart", busyLabel: "Restoring previous gateway...")
+            }
+            setCommandError("Failed to apply Claude token: \(restartError)")
+            return false
+        }
+    }
+
+    func copyClaudeSetupCommand() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString("claude setup-token", forType: .string)
+        showToast("Copied \"claude setup-token\"")
+    }
+
+    func openClaudeSetupInTerminal() {
+        launchInTerminal(command: "claude setup-token")
+    }
+
+    func copyBaseURL() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(openAIBaseURL, forType: .string)
+        showToast("Copied \(openAIBaseURL)")
+    }
+
+    private func runSignInProcess(
+        executable: String,
+        arguments: [String],
+        extraEnv: [String: String] = [:]
+    ) async -> CommandResult {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+
+        var env = ProcessInfo.processInfo.environment
+        let home = NSHomeDirectory()
+        let extraPath = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        env["PATH"] = env["PATH"].map { "\($0):\(extraPath)" } ?? extraPath
+        for (k, v) in extraEnv {
+            env[k] = v
+        }
+        process.environment = env
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+
+        do {
+            try process.run()
+        } catch {
+            return CommandResult(exitCode: -1, stdout: "", stderr: error.localizedDescription)
+        }
+
+        signInProcess = process
+
+        let result = await Task.detached(priority: .userInitiated) {
+            Self.drainAndWaitSync(process: process, outPipe: outPipe, errPipe: errPipe)
+        }.value
+
+        if signInProcess === process {
+            signInProcess = nil
+        }
+        return result
+    }
+
+    // MARK: - Terminal & Utility Actions
 
     func openLog() {
         let logURL = URL(fileURLWithPath: logPath)
@@ -1083,6 +1322,14 @@ final class GatewayController: ObservableObject {
             )
         }
 
+        return drainAndWaitSync(process: process, outPipe: outPipe, errPipe: errPipe)
+    }
+
+    private nonisolated static func drainAndWaitSync(
+        process: Process,
+        outPipe: Pipe,
+        errPipe: Pipe
+    ) -> CommandResult {
         final class PipeBox: @unchecked Sendable {
             var data = Data()
         }

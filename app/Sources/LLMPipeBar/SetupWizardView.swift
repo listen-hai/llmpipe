@@ -3,6 +3,8 @@ import SwiftUI
 
 struct SetupWizardView: View {
     @ObservedObject var controller: GatewayController
+    var onComplete: (() -> Void)?
+
     @Environment(\.dismiss) private var dismiss
 
     private enum Step: Int, CaseIterable {
@@ -21,6 +23,7 @@ struct SetupWizardView: View {
     @State private var selectCodex: Bool = false
     @State private var selectAgy: Bool = false
     @State private var codexSignedIn: Bool = false
+    @State private var agySignedIn: Bool = false
 
     @State private var step1Error: String?
     @State private var installError: String?
@@ -28,7 +31,7 @@ struct SetupWizardView: View {
     @State private var copiedURL: Bool = false
     @State private var copiedResetTask: Task<Void, Never>?
 
-    private static let labelWidth: CGFloat = 68
+    private static let labelWidth: CGFloat = 80
 
     private var hasAnyDetectedCLI: Bool {
         detectedCLIs.claude || detectedCLIs.codex || detectedCLIs.agy
@@ -61,8 +64,8 @@ struct SetupWizardView: View {
     var body: some View {
         VStack(spacing: 0) {
             stepDots
-                .padding(.top, 14)
-                .padding(.bottom, 10)
+                .padding(.top, 18)
+                .padding(.bottom, 12)
 
             Group {
                 switch step {
@@ -74,31 +77,37 @@ struct SetupWizardView: View {
                     readyStep
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .padding(.horizontal, 24)
+            .frame(maxWidth: 520, maxHeight: .infinity)
+            .padding(.horizontal, 28)
 
             Divider()
 
             footerBar
-                .padding(.horizontal, 20)
-                .padding(.vertical, 10)
+                .padding(.horizontal, 24)
+                .padding(.vertical, 12)
         }
-        .frame(width: 460, height: 380)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
             dataDir = controller.config.llmpipeHome
             portText = String(controller.config.port)
             scanCLIs(autoSelectAllFound: true)
-            refreshCodexSignIn()
+            refreshProviderStates()
             NSApp.activate(ignoringOtherApps: true)
         }
         .onChange(of: step) { nextStep in
             if nextStep == .connect {
-                refreshCodexSignIn()
+                refreshProviderStates()
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            if step == .connect && selectCodex {
-                refreshCodexSignIn()
+        .onChange(of: controller.codexSignedIn) { signedIn in
+            if signedIn {
+                codexSignedIn = true
+            }
+        }
+        .onChange(of: controller.agySignedIn) { signedIn in
+            if signedIn {
+                agySignedIn = true
             }
         }
         .onDisappear {
@@ -109,11 +118,11 @@ struct SetupWizardView: View {
     // MARK: - Step Indicator
 
     private var stepDots: some View {
-        HStack(spacing: 7) {
+        HStack(spacing: 8) {
             ForEach(Step.allCases, id: \.rawValue) { item in
                 Circle()
                     .fill(item == step ? Color.accentColor : Color.secondary.opacity(0.28))
-                    .frame(width: 7, height: 7)
+                    .frame(width: 8, height: 8)
             }
         }
     }
@@ -121,15 +130,20 @@ struct SetupWizardView: View {
     // MARK: - Step 1: Detect & Choose
 
     private var configureStep: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 12) {
                 Image(nsImage: NSApp.applicationIconImage)
                     .resizable()
                     .interpolation(.high)
-                    .frame(width: 40, height: 40)
+                    .frame(width: 44, height: 44)
 
-                Text("Set up LLMPipe")
-                    .font(.title3.weight(.semibold))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Set up LLMPipe")
+                        .font(.title2.weight(.semibold))
+                    Text("Choose which local CLI providers to connect.")
+                        .font(.callout)
+                        .foregroundColor(.secondary)
+                }
 
                 Spacer()
 
@@ -140,7 +154,7 @@ struct SetupWizardView: View {
                 .controlSize(.small)
             }
 
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 10) {
                 backendChoiceRow(
                     title: "Claude",
                     cliName: "claude",
@@ -161,17 +175,22 @@ struct SetupWizardView: View {
                 )
 
                 if !hasAnyDetectedCLI {
-                    Text("No CLIs detected — you can connect them later.")
+                    Text("No CLIs detected — you can connect them later from the Providers tab.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                         .padding(.top, 2)
                 }
             }
+            .padding(14)
+            .background(Color(nsColor: .controlBackgroundColor))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(Color.secondary.opacity(0.16), lineWidth: 1)
+            )
+            .cornerRadius(10)
 
-            Divider()
-
-            VStack(spacing: 8) {
-                HStack(spacing: 8) {
+            VStack(spacing: 10) {
+                HStack(spacing: 10) {
                     Text("Data Dir")
                         .font(.callout)
                         .foregroundColor(.secondary)
@@ -192,7 +211,7 @@ struct SetupWizardView: View {
                     .buttonStyle(.bordered)
                 }
 
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     Text("Port")
                         .font(.callout)
                         .foregroundColor(.secondary)
@@ -250,18 +269,47 @@ struct SetupWizardView: View {
     }
 
     private var connectStep: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Spacer(minLength: 0)
-
-            ForEach(Array(selectedBackends.enumerated()), id: \.element.id) { index, backend in
-                if index > 0 {
-                    Divider()
-                }
-                connectRow(for: backend)
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Connect Providers")
+                    .font(.title3.weight(.semibold))
+                Text("Sign in directly in your browser or paste your Claude token.")
+                    .font(.callout)
+                    .foregroundColor(.secondary)
             }
 
-            if let installError {
-                inlineErrorView(installError)
+            if let toast = controller.toastMessage {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundColor(.green)
+                    Text(toast)
+                        .font(.callout.weight(.medium))
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.green.opacity(0.14))
+                .cornerRadius(8)
+            }
+
+            if selectedBackends.isEmpty {
+                Text("No providers selected. You can start the gateway now and connect providers later.")
+                    .font(.callout)
+                    .foregroundColor(.secondary)
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(nsColor: .controlBackgroundColor))
+                    .cornerRadius(10)
+            } else {
+                VStack(spacing: 12) {
+                    ForEach(selectedBackends) { backend in
+                        connectCard(for: backend)
+                    }
+                }
+            }
+
+            if let error = installError ?? controller.errorMessage {
+                inlineErrorView(error)
             }
 
             Spacer(minLength: 0)
@@ -269,16 +317,28 @@ struct SetupWizardView: View {
     }
 
     @ViewBuilder
-    private func connectRow(for backend: BackendProvider) -> some View {
+    private func connectCard(for backend: BackendProvider) -> some View {
         switch backend {
         case .claude:
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Text("Claude")
-                        .font(.callout.weight(.medium))
+                        .font(.callout.weight(.semibold))
+
+                    if !claudeToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        connectedBadge("Token pasted ✓")
+                    }
+
                     Spacer()
+
+                    Button("Copy Command") {
+                        controller.copyClaudeSetupCommand()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
                     Button("Get Token") {
-                        controller.loginProvider(.claude)
+                        controller.openClaudeSetupInTerminal()
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -290,68 +350,121 @@ struct SetupWizardView: View {
                         installError = nil
                     }
             }
+            .padding(12)
+            .background(Color(nsColor: .controlBackgroundColor))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(Color.secondary.opacity(0.16), lineWidth: 1)
+            )
+            .cornerRadius(10)
 
         case .codex:
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 Text("Codex")
-                    .font(.callout.weight(.medium))
+                    .font(.callout.weight(.semibold))
 
                 if codexSignedIn {
-                    HStack(spacing: 4) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.caption)
-                        Text("Signed in")
-                            .font(.caption2.weight(.medium))
-                    }
-                    .foregroundColor(.green)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.green.opacity(0.14))
-                    .clipShape(Capsule())
+                    connectedBadge("Connected ✓")
                 }
 
                 Spacer()
 
-                if !codexSignedIn {
-                    Button("Check") {
-                        refreshCodexSignIn()
+                if controller.signingInProvider == .codex {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Waiting for browser sign-in…")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Button("Cancel") {
+                        controller.cancelSignIn()
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                } else {
+                    Button(codexSignedIn ? "Re-sign in" : "Sign in in Browser") {
+                        Task {
+                            await controller.signInCodex(dataDir: dataDir)
+                            codexSignedIn = controller.codexSignedIn || GatewayController.isCodexSignedIn(dataDir: dataDir)
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(controller.signingInProvider != nil)
                 }
-
-                Button("Sign in") {
-                    controller.loginProvider(.codex, dataDir: dataDir)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
             }
+            .padding(12)
+            .background(Color(nsColor: .controlBackgroundColor))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(Color.secondary.opacity(0.16), lineWidth: 1)
+            )
+            .cornerRadius(10)
 
         case .agy:
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 Text("Agy")
-                    .font(.callout.weight(.medium))
-                Spacer()
-                Button("Sign in") {
-                    controller.loginProvider(.agy)
+                    .font(.callout.weight(.semibold))
+
+                if agySignedIn {
+                    connectedBadge("Connected ✓")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+
+                Spacer()
+
+                if controller.signingInProvider == .agy {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Waiting for browser sign-in…")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Button("Cancel") {
+                        controller.cancelSignIn()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                } else {
+                    Button(agySignedIn ? "Re-sign in" : "Sign in in Browser") {
+                        Task {
+                            await controller.signInAgy()
+                            agySignedIn = controller.agySignedIn
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(controller.signingInProvider != nil)
+                }
             }
+            .padding(12)
+            .background(Color(nsColor: .controlBackgroundColor))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(Color.secondary.opacity(0.16), lineWidth: 1)
+            )
+            .cornerRadius(10)
         }
+    }
+
+    private func connectedBadge(_ label: String) -> some View {
+        Text(label)
+            .font(.caption2.weight(.medium))
+            .foregroundColor(.green)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(Color.green.opacity(0.14))
+            .clipShape(Capsule())
     }
 
     // MARK: - Step 3: Ready & Good to Know
 
     private var readyStep: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 14) {
             VStack(spacing: 8) {
                 Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 32))
+                    .font(.system(size: 36))
                     .foregroundColor(.green)
 
                 Text("LLMPipe is ready")
-                    .font(.title3.weight(.semibold))
+                    .font(.title2.weight(.semibold))
             }
 
             HStack(spacing: 8) {
@@ -360,18 +473,18 @@ struct SetupWizardView: View {
                     .textSelection(.enabled)
                     .lineLimit(1)
 
-                Button(copiedURL ? "Copied" : "Copy") {
+                Button(copiedURL ? "Copied ✓" : "Copy") {
                     copyBaseURL()
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
             .background(Color.secondary.opacity(0.1))
             .clipShape(Capsule())
 
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 7) {
                 Text("Good to know")
                     .font(.caption.weight(.semibold))
                     .foregroundColor(.secondary)
@@ -396,11 +509,15 @@ struct SetupWizardView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(10)
-            .background(Color.secondary.opacity(0.07))
-            .cornerRadius(8)
+            .padding(12)
+            .background(Color(nsColor: .controlBackgroundColor))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(Color.secondary.opacity(0.16), lineWidth: 1)
+            )
+            .cornerRadius(10)
 
-            Toggle("Launch at Login", isOn: Binding(
+            Toggle("Launch App at Login", isOn: Binding(
                 get: { controller.launchBarAtLogin },
                 set: { controller.setLaunchBarAtLogin($0) }
             ))
@@ -413,9 +530,9 @@ struct SetupWizardView: View {
     }
 
     private func noteRow(symbol: String, text: String) -> some View {
-        HStack(alignment: .top, spacing: 7) {
+        HStack(alignment: .top, spacing: 8) {
             Image(systemName: symbol)
-                .font(.caption2)
+                .font(.caption)
                 .foregroundColor(.secondary)
                 .frame(width: 14, alignment: .center)
                 .padding(.top, 2)
@@ -432,7 +549,9 @@ struct SetupWizardView: View {
         HStack(spacing: 10) {
             if step == .connect {
                 Button("Back") {
+                    controller.cancelSignIn()
                     installError = nil
+                    controller.clearError()
                     step = .configure
                 }
                 .buttonStyle(.bordered)
@@ -463,12 +582,17 @@ struct SetupWizardView: View {
                 .disabled(
                     isInstalling
                         || controller.isBusy
+                        || controller.signingInProvider != nil
                         || (selectClaude && claudeToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 )
 
             case .ready:
                 Button("Done") {
-                    dismiss()
+                    if let onComplete {
+                        onComplete()
+                    } else {
+                        dismiss()
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
@@ -482,29 +606,29 @@ struct SetupWizardView: View {
         Text(found ? "Found" : "Not found")
             .font(.caption2.weight(.medium))
             .foregroundColor(found ? .green : .secondary)
-            .padding(.horizontal, 6)
+            .padding(.horizontal, 7)
             .padding(.vertical, 2)
             .background((found ? Color.green : Color.secondary).opacity(0.14))
             .clipShape(Capsule())
     }
 
     private func inlineErrorView(_ message: String) -> some View {
-        HStack(alignment: .top, spacing: 6) {
+        HStack(alignment: .top, spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundColor(.orange)
-                .font(.caption)
+                .font(.callout)
                 .padding(.top, 1)
             Text(message)
                 .font(.caption)
                 .foregroundColor(.primary)
-                .lineLimit(2)
+                .lineLimit(3)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(Color.orange.opacity(0.12))
-        .cornerRadius(6)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color.orange.opacity(0.14))
+        .cornerRadius(8)
     }
 
     private func scanCLIs(autoSelectAllFound: Bool) {
@@ -523,8 +647,12 @@ struct SetupWizardView: View {
         }
     }
 
-    private func refreshCodexSignIn() {
+    private func refreshProviderStates() {
         codexSignedIn = GatewayController.isCodexSignedIn(dataDir: dataDir)
+        Task {
+            let agyOK = await controller.checkAgySignedIn()
+            agySignedIn = agyOK
+        }
     }
 
     private func validatedPort() -> Int? {
@@ -544,7 +672,7 @@ struct SetupWizardView: View {
         case .success(let resolved):
             dataDir = resolved
             step1Error = nil
-            refreshCodexSignIn()
+            refreshProviderStates()
             step = .connect
         case .failure(let error):
             step1Error = error.message

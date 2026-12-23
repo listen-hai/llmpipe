@@ -406,6 +406,8 @@ pub fn install(port: u16) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    std::fs::set_permissions(&root, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .map_err(|e| e.to_string())?;
     std::fs::write(std::path::Path::new(&root).join(ROOT_MARKER), "llmpipe\n")
         .map_err(|e| e.to_string())?;
 

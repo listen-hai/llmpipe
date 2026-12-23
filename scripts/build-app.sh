@@ -53,6 +53,8 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
 <dict>
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
+  <key>CFBundleDisplayName</key>
+  <string>LLMPipe</string>
   <key>CFBundleExecutable</key>
   <string>LLMPipeBar</string>
   <key>CFBundleIconFile</key>

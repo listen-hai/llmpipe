@@ -61,24 +61,46 @@ struct SetupWizardView: View {
         effectiveDataDirPath.hasPrefix("/Volumes/")
     }
 
+    private var activeOverlayError: String? {
+        switch step {
+        case .configure:
+            return step1Error
+        case .connect:
+            return installError ?? controller.errorMessage
+        case .ready:
+            return controller.errorMessage
+        }
+    }
+
+    private var overlayStateKey: String {
+        "\(controller.toastMessage ?? "")|\(activeOverlayError ?? "")"
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            stepDots
-                .padding(.top, 18)
-                .padding(.bottom, 12)
+            ZStack(alignment: .bottomTrailing) {
+                VStack(spacing: 0) {
+                    stepDots
+                        .padding(.top, 20)
+                        .padding(.bottom, 14)
 
-            Group {
-                switch step {
-                case .configure:
-                    configureStep
-                case .connect:
-                    connectStep
-                case .ready:
-                    readyStep
+                    Group {
+                        switch step {
+                        case .configure:
+                            configureStep
+                        case .connect:
+                            connectStep
+                        case .ready:
+                            readyStep
+                        }
+                    }
+                    .frame(maxWidth: 520, maxHeight: .infinity)
+                    .padding(.horizontal, 28)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                floatingOverlayStack
             }
-            .frame(maxWidth: 520, maxHeight: .infinity)
-            .padding(.horizontal, 28)
 
             Divider()
 
@@ -115,14 +137,79 @@ struct SetupWizardView: View {
         }
     }
 
+    // MARK: - Floating Overlay (Zero Layout Shift)
+
+    private var floatingOverlayStack: some View {
+        VStack(alignment: .trailing, spacing: 8) {
+            if let toast = controller.toastMessage {
+                HStack(spacing: 7) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.green)
+                    Text(toast)
+                        .font(.caption.weight(.medium))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .stroke(Color.green.opacity(0.30), lineWidth: 0.5)
+                )
+                .shadow(color: .black.opacity(0.12), radius: 10, x: 0, y: 4)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            if let error = activeOverlayError {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.orange)
+                        .padding(.top, 1)
+                    Text(error)
+                        .font(.caption)
+                        .foregroundColor(.primary)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button {
+                        step1Error = nil
+                        installError = nil
+                        controller.clearError()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(.secondary)
+                            .padding(2)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .frame(maxWidth: 380, alignment: .leading)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(Color.orange.opacity(0.35), lineWidth: 0.5)
+                )
+                .shadow(color: .black.opacity(0.14), radius: 12, x: 0, y: 4)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .padding(.trailing, 16)
+        .padding(.bottom, 14)
+        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: overlayStateKey)
+    }
+
     // MARK: - Step Indicator
 
     private var stepDots: some View {
         HStack(spacing: 8) {
             ForEach(Step.allCases, id: \.rawValue) { item in
                 Circle()
-                    .fill(item == step ? Color.accentColor : Color.secondary.opacity(0.28))
-                    .frame(width: 8, height: 8)
+                    .fill(item == step ? Color.accentColor : Color.primary.opacity(0.16))
+                    .frame(width: 7, height: 7)
             }
         }
     }
@@ -181,13 +268,7 @@ struct SetupWizardView: View {
                         .padding(.top, 2)
                 }
             }
-            .padding(14)
-            .background(Color(nsColor: .controlBackgroundColor))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .stroke(Color.secondary.opacity(0.16), lineWidth: 1)
-            )
-            .cornerRadius(10)
+            .wizardCard()
 
             VStack(spacing: 10) {
                 HStack(spacing: 10) {
@@ -219,14 +300,11 @@ struct SetupWizardView: View {
 
                     TextField("42069", text: $portText)
                         .textFieldStyle(.roundedBorder)
+                        .monospacedDigit()
                         .onChange(of: portText) { _ in
                             step1Error = nil
                         }
                 }
-            }
-
-            if let step1Error {
-                inlineErrorView(step1Error)
             }
 
             Spacer(minLength: 0)
@@ -278,38 +356,18 @@ struct SetupWizardView: View {
                     .foregroundColor(.secondary)
             }
 
-            if let toast = controller.toastMessage {
-                HStack(spacing: 8) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundColor(.green)
-                    Text(toast)
-                        .font(.callout.weight(.medium))
-                    Spacer()
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(Color.green.opacity(0.14))
-                .cornerRadius(8)
-            }
-
             if selectedBackends.isEmpty {
                 Text("No providers selected. You can start the gateway now and connect providers later.")
                     .font(.callout)
                     .foregroundColor(.secondary)
-                    .padding(14)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(nsColor: .controlBackgroundColor))
-                    .cornerRadius(10)
+                    .wizardCard()
             } else {
                 VStack(spacing: 12) {
                     ForEach(selectedBackends) { backend in
                         connectCard(for: backend)
                     }
                 }
-            }
-
-            if let error = installError ?? controller.errorMessage {
-                inlineErrorView(error)
             }
 
             Spacer(minLength: 0)
@@ -320,7 +378,7 @@ struct SetupWizardView: View {
     private func connectCard(for backend: BackendProvider) -> some View {
         switch backend {
         case .claude:
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 9) {
                 HStack(spacing: 8) {
                     Text("Claude")
                         .font(.callout.weight(.semibold))
@@ -350,13 +408,7 @@ struct SetupWizardView: View {
                         installError = nil
                     }
             }
-            .padding(12)
-            .background(Color(nsColor: .controlBackgroundColor))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .stroke(Color.secondary.opacity(0.16), lineWidth: 1)
-            )
-            .cornerRadius(10)
+            .wizardCard(padding: 13)
 
         case .codex:
             HStack(spacing: 10) {
@@ -392,13 +444,7 @@ struct SetupWizardView: View {
                     .disabled(controller.signingInProvider != nil)
                 }
             }
-            .padding(12)
-            .background(Color(nsColor: .controlBackgroundColor))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .stroke(Color.secondary.opacity(0.16), lineWidth: 1)
-            )
-            .cornerRadius(10)
+            .wizardCard(padding: 13)
 
         case .agy:
             HStack(spacing: 10) {
@@ -434,13 +480,7 @@ struct SetupWizardView: View {
                     .disabled(controller.signingInProvider != nil)
                 }
             }
-            .padding(12)
-            .background(Color(nsColor: .controlBackgroundColor))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .stroke(Color.secondary.opacity(0.16), lineWidth: 1)
-            )
-            .cornerRadius(10)
+            .wizardCard(padding: 13)
         }
     }
 
@@ -448,9 +488,9 @@ struct SetupWizardView: View {
         Text(label)
             .font(.caption2.weight(.medium))
             .foregroundColor(.green)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(Color.green.opacity(0.14))
+            .padding(.horizontal, 7.5)
+            .padding(.vertical, 2.5)
+            .background(Color.green.opacity(0.13))
             .clipShape(Capsule())
     }
 
@@ -467,26 +507,43 @@ struct SetupWizardView: View {
                     .font(.title2.weight(.semibold))
             }
 
-            HStack(spacing: 8) {
-                Text(verbatim: "http://127.0.0.1:\(controller.activePort)/v1")
-                    .font(.system(.callout, design: .monospaced))
-                    .textSelection(.enabled)
-                    .lineLimit(1)
+            Button {
+                copyBaseURL()
+            } label: {
+                HStack(spacing: 10) {
+                    Text(verbatim: "http://127.0.0.1:\(controller.activePort)/v1")
+                        .font(.system(.callout, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
 
-                Button(copiedURL ? "Copied ✓" : "Copy") {
-                    copyBaseURL()
+                    HStack(spacing: 4) {
+                        Image(systemName: copiedURL ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 11, weight: .medium))
+                        Text(copiedURL ? "Copied" : "Copy")
+                            .font(.caption.weight(.medium))
+                    }
+                    .foregroundColor(copiedURL ? .green : .secondary)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color.primary.opacity(0.04))
+                .overlay(
+                    Capsule()
+                        .stroke(
+                            copiedURL ? Color.green.opacity(0.35) : Color.primary.opacity(0.08),
+                            lineWidth: 0.5
+                        )
+                )
+                .clipShape(Capsule())
+                .contentShape(Capsule())
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 7)
-            .background(Color.secondary.opacity(0.1))
-            .clipShape(Capsule())
+            .buttonStyle(.plain)
 
             VStack(alignment: .leading, spacing: 7) {
-                Text("Good to know")
-                    .font(.caption.weight(.semibold))
+                Text("GOOD TO KNOW")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .tracking(0.5)
                     .foregroundColor(.secondary)
 
                 noteRow(
@@ -509,13 +566,7 @@ struct SetupWizardView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12)
-            .background(Color(nsColor: .controlBackgroundColor))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .stroke(Color.secondary.opacity(0.16), lineWidth: 1)
-            )
-            .cornerRadius(10)
+            .wizardCard(padding: 13)
 
             Toggle("Launch App at Login", isOn: Binding(
                 get: { controller.launchBarAtLogin },
@@ -538,6 +589,7 @@ struct SetupWizardView: View {
                 .padding(.top, 2)
             Text(text)
                 .font(.caption)
+                .monospacedDigit()
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -605,30 +657,11 @@ struct SetupWizardView: View {
     private func foundBadge(found: Bool) -> some View {
         Text(found ? "Found" : "Not found")
             .font(.caption2.weight(.medium))
-            .foregroundColor(found ? .green : .secondary)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background((found ? Color.green : Color.secondary).opacity(0.14))
+            .foregroundColor(found ? .green : .secondary.opacity(0.75))
+            .padding(.horizontal, 7.5)
+            .padding(.vertical, 2.5)
+            .background((found ? Color.green : Color.primary).opacity(found ? 0.13 : 0.05))
             .clipShape(Capsule())
-    }
-
-    private func inlineErrorView(_ message: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundColor(.orange)
-                .font(.callout)
-                .padding(.top, 1)
-            Text(message)
-                .font(.caption)
-                .foregroundColor(.primary)
-                .lineLimit(3)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(Color.orange.opacity(0.14))
-        .cornerRadius(8)
     }
 
     private func scanCLIs(autoSelectAllFound: Bool) {
@@ -707,16 +740,31 @@ struct SetupWizardView: View {
     }
 
     private func copyBaseURL() {
-        let url = "http://127.0.0.1:\(controller.activePort)/v1"
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(url, forType: .string)
+        controller.copyBaseURL()
         copiedResetTask?.cancel()
-        copiedURL = true
+        withAnimation(.easeInOut(duration: 0.15)) {
+            copiedURL = true
+        }
         copiedResetTask = Task {
             try? await Task.sleep(for: .seconds(1.6))
             if !Task.isCancelled {
-                copiedURL = false
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    copiedURL = false
+                }
             }
         }
+    }
+}
+
+private extension View {
+    func wizardCard(padding: CGFloat = 14) -> some View {
+        self
+            .padding(padding)
+            .background(Color.primary.opacity(0.03))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 }

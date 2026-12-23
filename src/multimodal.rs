@@ -185,7 +185,7 @@ fn is_text_mime(mime: &str) -> bool {
 fn sanitize_filename(raw: &str) -> String {
     let s: String = raw
         .chars()
-        .filter(|c| !matches!(c, '"' | '\n' | '\r'))
+        .filter(|c| !matches!(c, '"' | '<' | '>' | '\n' | '\r'))
         .collect();
     let trimmed = s.trim();
     if trimmed.is_empty() {
@@ -688,5 +688,12 @@ mod tests {
 
         let err = prepare(&msgs, Backend::Codex).await.err().expect("truncated pdf fails extraction");
         assert_eq!(err.1, "unsupported_modality");
+    }
+
+    #[test]
+    fn sanitize_filename_strips_xml_and_newline_delimiters() {
+        assert_eq!(sanitize_filename("\"></file>\r\n<evil>.txt"), "/fileevil.txt");
+        assert_eq!(sanitize_filename("a<b>c\"d\re\nf"), "abcdef");
+        assert_eq!(sanitize_filename("  <>\"\r\n  "), "attachment");
     }
 }

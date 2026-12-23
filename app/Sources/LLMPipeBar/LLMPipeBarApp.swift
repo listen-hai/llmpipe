@@ -163,16 +163,8 @@ struct LLMPipeBarApp: App {
         if appDelegate.openMainWindow == nil {
             registerOpenMainWindow()
         }
-        return HStack(spacing: 3) {
-            if controller.isRunning, let tinted = tintedMenuBarImage(for: controller.worstQuotaSeverity) {
-                Image(nsImage: tinted)
-                    .accessibilityLabel(menuBarAccessibilityLabel)
-            } else {
-                Image(systemName: controller.isRunning ? "bolt.horizontal.circle.fill" : "bolt.horizontal.circle")
-                    .symbolRenderingMode(.hierarchical)
-                    .accessibilityLabel(menuBarAccessibilityLabel)
-            }
-        }
+        return Image(nsImage: MenuBarGlyph.image(isRunning: controller.isRunning, severity: controller.worstQuotaSeverity))
+            .accessibilityLabel(menuBarAccessibilityLabel)
     }
 
     private var menuBarAccessibilityLabel: String {
@@ -183,22 +175,74 @@ struct LLMPipeBarApp: App {
         case .normal: return "LLMPipe Running"
         }
     }
+}
 
-    private func tintedMenuBarImage(for severity: QuotaSeverity) -> NSImage? {
-        let color: NSColor
+private enum MenuBarGlyph {
+    private static let runningNormal: NSImage = render(color: .black, isTemplate: true)
+    private static let runningLow: NSImage = render(color: .systemOrange, isTemplate: false)
+    private static let runningCritical: NSImage = render(color: .systemRed, isTemplate: false)
+    private static let stopped: NSImage = render(color: NSColor.black.withAlphaComponent(0.45), isTemplate: true)
+
+    static func image(isRunning: Bool, severity: QuotaSeverity) -> NSImage {
+        guard isRunning else { return stopped }
         switch severity {
-        case .critical: color = .systemRed
-        case .low: color = .systemOrange
-        case .normal: return nil
+        case .critical: return runningCritical
+        case .low: return runningLow
+        case .normal: return runningNormal
         }
-        let config = NSImage.SymbolConfiguration(paletteColors: [color])
-        guard let image = NSImage(
-            systemSymbolName: "bolt.horizontal.circle.fill",
-            accessibilityDescription: menuBarAccessibilityLabel
-        )?.withSymbolConfiguration(config) else {
-            return nil
+    }
+
+    private static func render(color: NSColor, isTemplate: Bool) -> NSImage {
+        let size = NSSize(width: 18, height: 18)
+        let image = NSImage(size: size, flipped: false) { _ in
+            let path = NSBezierPath()
+            path.lineWidth = 1.65
+            path.lineCapStyle = .round
+            path.lineJoinStyle = .round
+
+            let leftX: CGFloat = 2.0
+            let rightX: CGFloat = 16.0
+            let bendX: CGFloat = 7.75
+            let topY: CGFloat = 14.0
+            let midY: CGFloat = 9.0
+            let botY: CGFloat = 4.0
+            let radius: CGFloat = 2.15
+
+            // Center straight pipe
+            path.move(to: NSPoint(x: leftX, y: midY))
+            path.line(to: NSPoint(x: rightX, y: midY))
+
+            // Top branch curving smoothly into center
+            path.move(to: NSPoint(x: leftX, y: topY))
+            path.appendArc(
+                from: NSPoint(x: bendX, y: topY),
+                to: NSPoint(x: bendX, y: midY + radius),
+                radius: radius
+            )
+            path.appendArc(
+                from: NSPoint(x: bendX, y: midY),
+                to: NSPoint(x: bendX + radius + 1.0, y: midY),
+                radius: radius
+            )
+
+            // Bottom branch curving smoothly into center
+            path.move(to: NSPoint(x: leftX, y: botY))
+            path.appendArc(
+                from: NSPoint(x: bendX, y: botY),
+                to: NSPoint(x: bendX, y: midY - radius),
+                radius: radius
+            )
+            path.appendArc(
+                from: NSPoint(x: bendX, y: midY),
+                to: NSPoint(x: bendX + radius + 1.0, y: midY),
+                radius: radius
+            )
+
+            color.setStroke()
+            path.stroke()
+            return true
         }
-        image.isTemplate = false
+        image.isTemplate = isTemplate
         return image
     }
 }

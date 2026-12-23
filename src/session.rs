@@ -137,9 +137,36 @@ fn ts_len(c: &[char]) -> Option<usize> {
     Some(i)
 }
 
+fn canonical_message(m: &Value) -> std::borrow::Cow<'_, Value> {
+    if m.get("role").and_then(Value::as_str) == Some("assistant") {
+        if let (Some(obj), Some(calls)) = (m.as_object(), m.get("tool_calls").and_then(Value::as_array)) {
+            let mut norm = obj.clone();
+            if norm.get("content").is_some_and(Value::is_null) {
+                norm.remove("content");
+            }
+            let norm_calls: Vec<Value> = calls
+                .iter()
+                .map(|tc| {
+                    serde_json::json!({
+                        "id": tc.get("id").cloned().unwrap_or(Value::Null),
+                        "function": {
+                            "name": tc.pointer("/function/name").cloned().unwrap_or(Value::Null),
+                            "arguments": tc.pointer("/function/arguments").cloned().unwrap_or(Value::Null),
+                        },
+                    })
+                })
+                .collect();
+            norm.insert("tool_calls".into(), Value::Array(norm_calls));
+            return std::borrow::Cow::Owned(Value::Object(norm));
+        }
+    }
+    std::borrow::Cow::Borrowed(m)
+}
+
 fn update_message(h: &mut Sha256, m: &Value) {
     h.update([0]);
-    let raw = serde_json::to_string(m).unwrap_or_default();
+    let canon = canonical_message(m);
+    let raw = serde_json::to_string(canon.as_ref()).unwrap_or_default();
     // Masking is for a client that stamps the current time or a request id
     // into its framing, where the churn is noise. Applied to user content or
     // tool results it erases real differences: two questions about different
@@ -659,6 +686,56 @@ mod tests {
             Plan::Fresh { prompt, .. } => assert!(prompt.contains("m0") && prompt.contains("m2")),
             Plan::Fork { .. } => panic!("forked off a session that does not exist"),
         }
+    }
+
+    #[test]
+    fn assistant_tool_calls_canonical_fingerprint_matches_client_replay() {
+        let u1 = json!({"role": "user", "content": "check weather"});
+        let committed = json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "index": 0,
+                "id": "call_123",
+                "type": "function",
+                "function": {"name": "get_weather", "arguments": "{\"city\":\"SF\"}"}
+            }]
+        });
+        let client_replay = json!({
+            "role": "assistant",
+            "tool_calls": [{
+                "id": "call_123",
+                "function": {"name": "get_weather", "arguments": "{\"city\":\"SF\"}"}
+            }]
+        });
+        let client_replay_with_type = json!({
+            "role": "assistant",
+            "tool_calls": [{
+                "id": "call_123",
+                "type": "function",
+                "function": {"name": "get_weather", "arguments": "{\"city\":\"SF\"}"}
+            }]
+        });
+
+        let fp_committed = fingerprint(&[u1.clone(), committed.clone()], &[], "sonnet");
+        let fp_replay = fingerprint(&[u1.clone(), client_replay.clone()], &[], "sonnet");
+        let fp_replay_type = fingerprint(&[u1.clone(), client_replay_with_type], &[], "sonnet");
+        assert_eq!(fp_committed, fp_replay);
+        assert_eq!(fp_committed, fp_replay_type);
+
+        // End-to-end ThreadCache hit when Turn 1 commits with index+content:null
+        // and Turn 2 replays without index and without content.
+        let cache = Arc::new(ThreadCache::new());
+        let mut c1 = cache.checkout_rendered(&[u1.clone()], &[u1.clone()], &[], "codex/m#");
+        c1.lease.observe("T_TOOL");
+        c1.lease.commit(Some(&committed));
+        drop(c1);
+
+        let tool_result = json!({"role": "tool", "tool_call_id": "call_123", "content": "65F"});
+        let turn2 = vec![u1, client_replay, tool_result];
+        let c2 = cache.checkout_rendered(&turn2, &turn2, &[], "codex/m#");
+        assert_eq!(c2.resume_id.as_deref(), Some("T_TOOL"));
+        assert_eq!(c2.start_idx, 2);
     }
 }
 

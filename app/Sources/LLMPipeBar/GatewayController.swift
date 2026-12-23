@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Darwin
 import Foundation
 import ServiceManagement
@@ -8,6 +9,7 @@ import UserNotifications
 final class GatewayController: ObservableObject {
     @Published var connectionState: ConnectionState = .stopped
     @Published var config: GatewayConfig = GatewayConfig()
+    @Published private(set) var savedConfig: GatewayConfig = GatewayConfig()
     @Published var isBusy: Bool = false
     @Published var busyMessage: String?
     @Published var errorMessage: String?
@@ -257,6 +259,7 @@ final class GatewayController: ObservableObject {
             var fresh = GatewayConfig()
             fresh.llmpipeHome = pendingHome
             config = fresh
+            savedConfig = fresh
             hasClaudeToken = false
             codexSignedIn = Self.isCodexSignedIn(dataDir: pendingHome)
             return
@@ -284,6 +287,7 @@ final class GatewayController: ObservableObject {
         codexSignedIn = Self.isCodexSignedIn(dataDir: loaded.llmpipeHome)
 
         config = loaded
+        savedConfig = loaded
     }
 
     /// Saves updated settings into `dev.llmpipe.gateway.plist`, preserving
@@ -291,18 +295,19 @@ final class GatewayController: ObservableObject {
     /// `LLMPIPE_AGY_PROJECT`, and all other unmanaged keys untouched,
     /// while maintaining `0600` file permissions atomically.
     /// If restarting the gateway fails after writing, restores the previous plist.
-    func saveConfigAndRestart(_ updated: GatewayConfig) async {
+    @discardableResult
+    func saveConfigAndRestart(_ updated: GatewayConfig) async -> Bool {
         guard (1...65535).contains(updated.port) else {
             setCommandError("Port must be between 1 and 65535.")
-            return
+            return false
         }
         guard GatewayConfig.maxConcurrentRange.contains(updated.maxConcurrent) else {
             setCommandError("Concurrency must be between \(GatewayConfig.maxConcurrentRange.lowerBound) and \(GatewayConfig.maxConcurrentRange.upperBound).")
-            return
+            return false
         }
         guard updated.timeoutSecs >= 1 else {
             setCommandError("Timeout must be at least 1 second.")
-            return
+            return false
         }
 
         var normalized = updated
@@ -311,7 +316,7 @@ final class GatewayController: ObservableObject {
             normalized.llmpipeHome = resolvedDataDir
         case .failure(let validationError):
             setCommandError(validationError.message)
-            return
+            return false
         }
 
         let previousPlistData = FileManager.default.contents(atPath: plistPath)
@@ -342,15 +347,17 @@ final class GatewayController: ObservableObject {
                 dict["StandardErrorPath"] = updatedLogPath
             }
             config = normalized
+            savedConfig = normalized
             clearError()
         } catch {
             setCommandError("Failed to save plist: \(error.localizedDescription)")
-            return
+            return false
         }
 
         let restarted = await runLLMPipeSubcommand("restart", busyLabel: "Restarting gateway...")
         if restarted {
-            showToast("Settings saved and gateway restarted")
+            showToast("Settings saved ✓")
+            return true
         } else {
             let restartError = errorMessage ?? "Gateway restart failed."
             if let previousPlistData {
@@ -359,7 +366,7 @@ final class GatewayController: ObservableObject {
                     loadConfig()
                 } catch {
                     setCommandError("Restart failed and could not restore previous plist: \(error.localizedDescription)")
-                    return
+                    return false
                 }
                 let rollbackRestarted = await runLLMPipeSubcommand("restart", busyLabel: "Restoring previous gateway...")
                 if rollbackRestarted {
@@ -371,6 +378,7 @@ final class GatewayController: ObservableObject {
             } else {
                 setCommandError("Restart failed and no previous plist was available to restore. \(restartError)")
             }
+            return false
         }
     }
 
@@ -382,6 +390,7 @@ final class GatewayController: ObservableObject {
                 dict["KeepAlive"] = enabled
             }
             config.runAtLoad = enabled
+            savedConfig.runAtLoad = enabled
             clearError()
             showToast(enabled ? "Gateway will launch at login" : "Gateway login launch disabled")
         } catch {
@@ -659,7 +668,8 @@ final class GatewayController: ObservableObject {
 
     @discardableResult
     private func runLLMPipeSubcommand(_ subcommand: String, busyLabel: String) async -> Bool {
-        guard let bin = findLLMPipeBinary(syncBundled: true) else {
+        let shouldSync = (subcommand == "start" || subcommand == "restart")
+        guard let bin = findLLMPipeBinary(syncBundled: shouldSync) else {
             setCommandError("Could not find llmpipe binary. Install llmpipe first.")
             return false
         }
@@ -1032,7 +1042,7 @@ final class GatewayController: ObservableObject {
     func copyBaseURL() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(openAIBaseURL, forType: .string)
-        showToast("Copied \(openAIBaseURL)")
+        showToast("Copied ✓")
     }
 
     private func runSignInProcess(
@@ -1068,7 +1078,7 @@ final class GatewayController: ObservableObject {
         signInProcess = process
 
         let result = await Task.detached(priority: .userInitiated) {
-            Self.drainAndWaitSync(process: process, outPipe: outPipe, errPipe: errPipe)
+            Self.drainAndWaitSync(process: process, outPipe: outPipe, errPipe: errPipe, timeoutSeconds: nil)
         }.value
 
         if signInProcess === process {
@@ -1156,7 +1166,7 @@ final class GatewayController: ObservableObject {
     }
 
     /// Copies the bundled `llmpipe` binary atomically to `~/.local/bin/llmpipe` (`0755`)
-    /// whenever `~/.local/bin/llmpipe` is missing or older than the bundled binary.
+    /// whenever `~/.local/bin/llmpipe` is missing or its SHA-256 digest differs from the bundled binary.
     /// Returns `~/.local/bin/llmpipe` when a bundled binary is present, or `nil` otherwise.
     private func syncBundledBinaryIfNeeded() throws -> String? {
         guard let bundledURL = bundledLLMPipeURL() else {
@@ -1205,13 +1215,24 @@ final class GatewayController: ObservableObject {
         guard fm.isExecutableFile(atPath: installedURL.path) else {
             return true
         }
-        guard let bundledAttrs = try? fm.attributesOfItem(atPath: bundledURL.path),
-              let installedAttrs = try? fm.attributesOfItem(atPath: installedURL.path),
-              let bundledDate = bundledAttrs[.modificationDate] as? Date,
-              let installedDate = installedAttrs[.modificationDate] as? Date else {
+        guard let bundledDigest = Self.sha256Digest(of: bundledURL),
+              let installedDigest = Self.sha256Digest(of: installedURL) else {
             return true
         }
-        return bundledDate > installedDate
+        return bundledDigest != installedDigest
+    }
+
+    private nonisolated static func sha256Digest(of url: URL) -> SHA256Digest? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while autoreleasepool(invoking: {
+            let chunk = handle.readData(ofLength: 64 * 1024)
+            guard !chunk.isEmpty else { return false }
+            hasher.update(data: chunk)
+            return true
+        }) {}
+        return hasher.finalize()
     }
 
     private func findLLMPipeBinary(syncBundled: Bool) -> String? {
@@ -1328,7 +1349,8 @@ final class GatewayController: ObservableObject {
     private nonisolated static func drainAndWaitSync(
         process: Process,
         outPipe: Pipe,
-        errPipe: Pipe
+        errPipe: Pipe,
+        timeoutSeconds: TimeInterval? = 60
     ) -> CommandResult {
         final class PipeBox: @unchecked Sendable {
             var data = Data()
@@ -1337,25 +1359,63 @@ final class GatewayController: ObservableObject {
         let errBox = PipeBox()
 
         let readQueue = DispatchQueue.global(qos: .userInitiated)
-        let group = DispatchGroup()
+        let readGroup = DispatchGroup()
 
-        group.enter()
+        readGroup.enter()
         readQueue.async {
             outBox.data = outPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
+            readGroup.leave()
         }
 
-        group.enter()
+        readGroup.enter()
         readQueue.async {
             errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
+            readGroup.leave()
         }
 
-        process.waitUntilExit()
-        group.wait()
+        let exitSemaphore = DispatchSemaphore(value: 0)
+        readQueue.async {
+            process.waitUntilExit()
+            exitSemaphore.signal()
+        }
+
+        var timedOut = false
+        if let timeoutSeconds {
+            if exitSemaphore.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+                timedOut = true
+                if process.isRunning {
+                    process.terminate()
+                    if exitSemaphore.wait(timeout: .now() + 2) == .timedOut, process.isRunning {
+                        Darwin.kill(process.processIdentifier, SIGKILL)
+                        _ = exitSemaphore.wait(timeout: .now() + 2)
+                    }
+                }
+            }
+        } else {
+            exitSemaphore.wait()
+        }
+
+        if readGroup.wait(timeout: .now() + 2) == .timedOut {
+            try? outPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForReading.close()
+            _ = readGroup.wait(timeout: .now() + 1)
+        }
 
         let stdout = String(data: outBox.data, encoding: .utf8) ?? ""
         let stderr = String(data: errBox.data, encoding: .utf8) ?? ""
+        if timedOut {
+            let seconds = Int(timeoutSeconds ?? 60)
+            let timeoutMsg = "Command timed out after \(seconds)s."
+            let mergedErr = stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? timeoutMsg
+                : "\(stderr)\n\(timeoutMsg)"
+            return CommandResult(
+                exitCode: -1,
+                stdout: stdout,
+                stderr: mergedErr
+            )
+        }
+
         return CommandResult(
             exitCode: process.terminationStatus,
             stdout: stdout,

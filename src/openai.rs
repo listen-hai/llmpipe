@@ -59,13 +59,41 @@ fn map_model(requested: &str) -> &str {
         .unwrap_or(requested)
 }
 
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Every endpoint that reveals the gateway exists is behind the token, not just
 /// the one that spends quota.
 fn authorized(state: &State, headers: &HeaderMap) -> Option<Response> {
     let want = state.token.as_ref()?;
     let got = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
-    (got.strip_prefix("Bearer ") != Some(want.as_str()))
-        .then(|| err(StatusCode::UNAUTHORIZED, "bad token", "invalid_api_key"))
+    let token = got
+        .get(..7)
+        .filter(|p| p.eq_ignore_ascii_case("bearer "))
+        .map(|_| &got[7..]);
+    let ok = token.is_some_and(|t| ct_eq(t.as_bytes(), want.as_bytes()));
+    (!ok).then(|| err(StatusCode::UNAUTHORIZED, "bad token", "invalid_api_key"))
+}
+
+/// Auth middleware wired on protected routes so unauthenticated callers are
+/// rejected before Axum buffers or parses up to 32 MiB JSON bodies.
+pub async fn require_auth(
+    St(state): St<Arc<State>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if let Some(e) = authorized(&state, req.headers()) {
+        return e;
+    }
+    next.run(req).await
 }
 
 /// Binding 127.0.0.1 keeps other machines out but not a web page: DNS rebinding
@@ -124,13 +152,10 @@ fn default_agy_context(id: &str) -> u64 {
     }
 }
 
-pub async fn models(St(state): St<Arc<State>>, headers: HeaderMap) -> Response {
+pub async fn models(St(state): St<Arc<State>>) -> Response {
     // supported_parameters is deliberately short and honest: temperature, top_p,
     // seed, n and logprobs have no CLI equivalent, so we advertise their absence
     // instead of silently ignoring them.
-    if let Some(e) = authorized(&state, &headers) {
-        return e;
-    }
     let mut data: Vec<Value> = if state.claude_enabled {
         MODELS
             .iter()
@@ -185,11 +210,7 @@ pub async fn models(St(state): St<Arc<State>>, headers: HeaderMap) -> Response {
 
 const AGY_QUOTA_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
-pub async fn status(St(state): St<Arc<State>>, headers: HeaderMap) -> Response {
-    if let Some(e) = authorized(&state, &headers) {
-        return e;
-    }
-
+pub async fn status(St(state): St<Arc<State>>) -> Response {
     let in_use = |b: Backend| state.max_concurrent.saturating_sub(state.slots.available(b));
 
     let claude_installed = state.claude_enabled;
@@ -224,10 +245,23 @@ pub async fn status(St(state): St<Arc<State>>, headers: HeaderMap) -> Response {
             let quota = match cached {
                 Some(val) => val,
                 None => {
-                    let fresh = crate::agy::fetch_usage().await;
-                    *state.agy_quota_cache.lock().await =
-                        Some((std::time::Instant::now(), fresh.clone()));
-                    fresh
+                    let _refresh = state.agy_quota_refresh.lock().await;
+                    let rechecked = {
+                        let cache = state.agy_quota_cache.lock().await;
+                        match cache.as_ref() {
+                            Some((ts, val)) if ts.elapsed() < AGY_QUOTA_TTL => Some(val.clone()),
+                            _ => None,
+                        }
+                    };
+                    match rechecked {
+                        Some(val) => val,
+                        None => {
+                            let fresh = crate::agy::fetch_usage().await;
+                            *state.agy_quota_cache.lock().await =
+                                Some((std::time::Instant::now(), fresh.clone()));
+                            fresh
+                        }
+                    }
                 }
             };
             (true, quota.is_some(), Some(a.project.as_str()), quota)
@@ -285,7 +319,7 @@ fn err_type(code: &str) -> &'static str {
         "rate_limit_exceeded" => "rate_limit_error",
         "invalid_api_key" => "authentication_error",
         "upstream_error" | "spawn_failed" | "write_failed" | "timeout" | "backend_unavailable"
-        | "agent_action_refused" => "server_error",
+        | "agent_action_refused" | "unavailable" => "server_error",
         "forbidden_host" => "permission_error",
         _ => "invalid_request_error",
     }
@@ -295,9 +329,12 @@ fn err(status: StatusCode, msg: &str, code: &str) -> Response {
     (status, Json(json!({"error": {"message": msg, "type": err_type(code), "code": code}}))).into_response()
 }
 
+fn sse_err(msg: &str, code: &str) -> String {
+    json!({"error": {"message": msg, "type": err_type(code), "code": code}}).to_string()
+}
+
 pub async fn chat(
     St(state): St<Arc<State>>,
-    headers: HeaderMap,
     // Rejected here rather than by the extractor: axum's own rejection is plain
     // text, and a client parsing every failure as an OpenAI error chokes on it
     // at the first malformed body.
@@ -307,9 +344,6 @@ pub async fn chat(
         Ok(b) => b,
         Err(e) => return err(StatusCode::BAD_REQUEST, &e.body_text(), "invalid_request"),
     };
-    if let Some(e) = authorized(&state, &headers) {
-        return e;
-    }
     let Some(messages) = body.get("messages").and_then(Value::as_array).filter(|m| !m.is_empty())
     else {
         return err(StatusCode::BAD_REQUEST, "messages required", "missing_messages");
@@ -346,6 +380,7 @@ pub async fn chat(
     let Ok(permit) = state.slots.for_backend(backend).acquire_owned().await else {
         return err(StatusCode::SERVICE_UNAVAILABLE, "shutting down", "unavailable");
     };
+    let started = std::time::Instant::now();
     let prepared = match crate::multimodal::prepare(messages, backend).await {
         Ok(p) => p,
         Err((m, code)) => return err(StatusCode::BAD_REQUEST, &m, code),
@@ -359,8 +394,8 @@ pub async fn chat(
         }
         Err(e) => return err(StatusCode::BAD_GATEWAY, &format!("spawn failed: {e}"), "spawn_failed"),
     };
-    let started = std::time::Instant::now();
-    match tokio::time::timeout(state.timeout, backend::feed(&mut child.child, &prompt)).await {
+    let remaining = state.timeout.saturating_sub(started.elapsed());
+    match tokio::time::timeout(remaining, backend::feed(&mut child.child, &prompt)).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => return err(StatusCode::BAD_GATEWAY, &format!("write failed: {e}"), "write_failed"),
         Err(_) => {
@@ -697,7 +732,7 @@ fn stream(
                 Out::Failed(m) => {
                     ended = true;
                     failed = true;
-                    yield Ok(Event::default().data(json!({"error": {"message": m, "code": classify(&m)}}).to_string()));
+                    yield Ok(Event::default().data(sse_err(&m, classify(&m))));
                     break;
                 }
                 Out::Refused(kind) => {
@@ -710,15 +745,15 @@ fn stream(
         // Only clean completions flush remaining text, commit the session, and
         // emit a finish_reason chunk; error paths emit their error and [DONE].
         if let Some(kind) = refused {
-            yield Ok(Event::default().data(json!({"error": {"message": refusal(&kind), "code": "agent_action_refused"}}).to_string()));
+            yield Ok(Event::default().data(sse_err(&refusal(&kind), "agent_action_refused")));
         } else if timed_out {
             let m = format!("timed out after {}s", rd.deadline.as_secs());
-            yield Ok(Event::default().data(json!({"error": {"message": m, "code": "timeout"}}).to_string()));
+            yield Ok(Event::default().data(sse_err(&m, "timeout")));
         } else if failed {
             // Error event already emitted above.
         } else if !ended {
             let m = last_words(errs).await;
-            yield Ok(Event::default().data(json!({"error": {"message": m, "code": classify(&m)}}).to_string()));
+            yield Ok(Event::default().data(sse_err(&m, classify(&m))));
         } else {
             if let Some(sentinel::Event::Text(t)) = sent.finish() {
                 delivered_content.push_str(&t);
@@ -844,19 +879,34 @@ fn with_quota(mut r: Response, quota: Option<String>) -> Response {
 }
 
 fn has_http_429(m: &str) -> bool {
-    let bytes = m.as_bytes();
-    let mut i = 0;
-    while let Some(pos) = m[i..].find("429") {
-        let start = i + pos;
-        let end = start + 3;
-        let before_ok = start == 0 || !bytes[start - 1].is_ascii_digit();
-        let after_ok = end == bytes.len() || !bytes[end].is_ascii_digit();
-        if before_ok && after_ok {
-            return true;
-        }
-        i = start + 1;
+    let lower = m.to_ascii_lowercase();
+    let trimmed = lower.trim();
+    if trimmed == "429" {
+        return true;
     }
-    false
+    const PATTERNS: &[&str] = &[
+        "http 429",
+        "status 429",
+        "status: 429",
+        "status=429",
+        "code 429",
+        "code: 429",
+        "code=429",
+        "error 429",
+        "429 too many",
+    ];
+    let bytes = lower.as_bytes();
+    PATTERNS.iter().any(|pat| {
+        let mut i = 0;
+        while let Some(pos) = lower[i..].find(pat) {
+            let end = i + pos + pat.len();
+            if end == bytes.len() || !bytes[end].is_ascii_digit() {
+                return true;
+            }
+            i += pos + 1;
+        }
+        false
+    })
 }
 
 /// Order matters: a context overflow says "limit" too, and misreading it as a
@@ -984,6 +1034,49 @@ mod tests {
         assert_eq!(err_type("unsupported_modality"), "invalid_request_error");
         assert_eq!(err_type("invalid_attachment"), "invalid_request_error");
         assert_eq!(err_type("agent_action_refused"), "server_error");
+        assert_eq!(err_type("unavailable"), "server_error");
+        let sse: Value = serde_json::from_str(&sse_err("boom", "timeout")).unwrap();
+        assert_eq!(sse["error"]["type"], "server_error");
+        assert_eq!(sse["error"]["code"], "timeout");
+        assert_eq!(sse["error"]["message"], "boom");
+    }
+
+    #[test]
+    fn has_http_429_matches_status_codes_without_false_positives() {
+        for pos in [
+            "429",
+            "  429  ",
+            "HTTP 429 Too Many Requests",
+            "status 429",
+            "status: 429",
+            "status=429",
+            "code 429",
+            "code: 429",
+            "code=429",
+            "error 429 from upstream",
+            "429 Too Many Requests",
+        ] {
+            assert!(has_http_429(pos), "expected true for `{pos}`");
+        }
+        for neg in [
+            "line 429: syntax error",
+            "429 tokens remaining",
+            "request req_14290 failed",
+            "HTTP 4290 unknown",
+            "status: 4291",
+            "port 429 closed",
+        ] {
+            assert!(!has_http_429(neg), "expected false for `{neg}`");
+        }
+    }
+
+    #[test]
+    fn ct_eq_matches_exact_bytes() {
+        assert!(ct_eq(b"", b""));
+        assert!(ct_eq(b"secret-token", b"secret-token"));
+        assert!(!ct_eq(b"secret-token", b"secret-tokeN"));
+        assert!(!ct_eq(b"secret-token", b"secret"));
+        assert!(!ct_eq(b"secret", b"secret-token"));
     }
 
     #[test]

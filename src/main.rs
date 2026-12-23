@@ -64,6 +64,8 @@ pub struct State {
     pub claude_quota: std::sync::Mutex<Option<serde_json::Value>>,
     /// Cached `agy usage` output for `/status` (60s TTL).
     pub agy_quota_cache: tokio::sync::Mutex<Option<(std::time::Instant, Option<serde_json::Value>)>>,
+    /// Serializes `agy usage` refreshes on cache miss (single-flight).
+    pub agy_quota_refresh: tokio::sync::Mutex<()>,
 }
 
 fn main() {
@@ -190,21 +192,33 @@ async fn serve() {
         max_concurrent: max,
         slots: BackendSlots::new(max),
         cwd,
-        token: std::env::var("LLMPIPE_TOKEN").ok(),
+        token: std::env::var("LLMPIPE_TOKEN").ok().filter(|s| !s.is_empty()),
         timeout: std::time::Duration::from_secs(
-            std::env::var("LLMPIPE_TIMEOUT_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(600),
+            std::env::var("LLMPIPE_TIMEOUT_SECS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .filter(|n| *n > 0)
+                .unwrap_or(600),
         ),
         claude_enabled,
         codex,
         agy,
         claude_quota: std::sync::Mutex::new(None),
         agy_quota_cache: tokio::sync::Mutex::new(None),
+        agy_quota_refresh: tokio::sync::Mutex::new(()),
     });
 
-    let app = Router::new()
+    let protected = Router::new()
         .route("/v1/chat/completions", post(openai::chat))
         .route("/v1/models", get(openai::models))
         .route("/status", get(openai::status))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            openai::require_auth,
+        ));
+
+    let app = Router::new()
+        .merge(protected)
         .route("/healthz", get(|| async { "ok" }))
         .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
         .layer(axum::middleware::from_fn(openai::local_only))

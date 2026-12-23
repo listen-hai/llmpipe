@@ -63,12 +63,19 @@ struct MainWindowView: View {
         }
     }
 
+    private enum ProviderPillState {
+        case connected(String)
+        case notConnected
+        case notInstalled
+    }
+
     @State private var selectedTab: SidebarTab = .overview
     @State private var showingSetupWizard: Bool = false
 
     // Overview state
     @State private var copiedEndpoint: Bool = false
     @State private var copiedResetTask: Task<Void, Never>?
+    @State private var pulseActive: Bool = false
 
     // Providers state
     @State private var claudeTokenDraft: String = ""
@@ -84,6 +91,20 @@ struct MainWindowView: View {
 
     private static let settingsLabelWidth: CGFloat = 128
 
+    private var hasUnsavedChanges: Bool {
+        let saved = controller.savedConfig
+        if portText.trimmingCharacters(in: .whitespacesAndNewlines) != String(saved.port) { return true }
+        if maxConcurrentText.trimmingCharacters(in: .whitespacesAndNewlines) != String(saved.maxConcurrent) { return true }
+        if timeoutText.trimmingCharacters(in: .whitespacesAndNewlines) != String(saved.timeoutSecs) { return true }
+        if llmpipeHomeText.trimmingCharacters(in: .whitespacesAndNewlines) != saved.llmpipeHome { return true }
+        if tokenText.trimmingCharacters(in: .whitespacesAndNewlines) != saved.token { return true }
+        return false
+    }
+
+    private var overlayStateKey: String {
+        "\(controller.isBusy)|\(controller.busyMessage ?? "")|\(controller.toastMessage ?? "")|\(controller.errorMessage ?? "")"
+    }
+
     var body: some View {
         Group {
             if !controller.isInstalled || showingSetupWizard {
@@ -97,12 +118,13 @@ struct MainWindowView: View {
                 dashboardView
             }
         }
-        .frame(width: 640, height: 460)
+        .frame(width: 640, height: 468)
         .onAppear {
             if !controller.isInstalled {
                 showingSetupWizard = true
             }
             syncDraftFromConfig()
+            pulseActive = controller.isRunning
             controller.refreshNow()
             Task { await controller.refreshProviderAuthStatus() }
         }
@@ -110,6 +132,9 @@ struct MainWindowView: View {
             if !installed {
                 showingSetupWizard = true
             }
+        }
+        .onChange(of: controller.isRunning) { running in
+            pulseActive = running
         }
         .onChange(of: selectedTab) { tab in
             if tab == .settings {
@@ -157,46 +182,129 @@ struct MainWindowView: View {
     private var dashboardView: some View {
         HStack(spacing: 0) {
             sidebarView
-                .frame(width: 160)
+                .frame(width: 162)
                 .frame(maxHeight: .infinity)
-                .background(Color(nsColor: .controlBackgroundColor).opacity(0.65))
+                .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))
 
             Divider()
 
-            VStack(spacing: 0) {
-                bannersView
+            ZStack(alignment: .bottomTrailing) {
                 contentPane
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                floatingOverlayStack
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(nsColor: .windowBackgroundColor))
         }
     }
 
+    // MARK: - Floating Toast & Status Overlay (Zero Layout Shift)
+
+    private var floatingOverlayStack: some View {
+        VStack(alignment: .trailing, spacing: 8) {
+            if controller.isBusy, let busy = controller.busyMessage {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(busy)
+                        .font(.caption.weight(.medium))
+                        .foregroundColor(.primary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .stroke(Color.primary.opacity(0.10), lineWidth: 0.5)
+                )
+                .shadow(color: .black.opacity(0.12), radius: 10, x: 0, y: 4)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            if let toast = controller.toastMessage {
+                HStack(spacing: 7) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.green)
+                    Text(toast)
+                        .font(.caption.weight(.medium))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .stroke(Color.green.opacity(0.30), lineWidth: 0.5)
+                )
+                .shadow(color: .black.opacity(0.12), radius: 10, x: 0, y: 4)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            if let error = controller.errorMessage {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.orange)
+                        .padding(.top, 1)
+
+                    Text(error)
+                        .font(.caption)
+                        .foregroundColor(.primary)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Button {
+                        controller.clearError()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(.secondary)
+                            .padding(2)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .frame(maxWidth: 360, alignment: .leading)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(Color.orange.opacity(0.35), lineWidth: 0.5)
+                )
+                .shadow(color: .black.opacity(0.14), radius: 12, x: 0, y: 4)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .padding(.trailing, 16)
+        .padding(.bottom, 16)
+        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: overlayStateKey)
+    }
+
     // MARK: - Sidebar
 
     private var sidebarView: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // App identity & status badge
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 9) {
                     Image(nsImage: NSApp.applicationIconImage)
                         .resizable()
                         .interpolation(.high)
                         .frame(width: 28, height: 28)
 
                     Text("LLMPipe")
-                        .font(.headline)
+                        .font(.system(size: 14, weight: .semibold))
                         .lineLimit(1)
                 }
 
                 statusBadgePill
             }
             .padding(.horizontal, 14)
-            .padding(.top, 16)
+            .padding(.top, 18)
             .padding(.bottom, 16)
 
-            // Navigation items
             VStack(spacing: 3) {
                 ForEach(SidebarTab.allCases) { tab in
                     sidebarItem(tab)
@@ -210,7 +318,6 @@ struct MainWindowView: View {
                 .padding(.horizontal, 12)
                 .padding(.bottom, 12)
 
-            // Bottom quick action
             VStack(alignment: .leading, spacing: 8) {
                 if controller.isRunning {
                     Button {
@@ -237,6 +344,7 @@ struct MainWindowView: View {
                 if let last = controller.lastUpdated {
                     Text("Updated \(Self.timeFormatter.string(from: last))")
                         .font(.caption2)
+                        .monospacedDigit()
                         .foregroundColor(.secondary)
                         .frame(maxWidth: .infinity, alignment: .center)
                 }
@@ -264,7 +372,7 @@ struct MainWindowView: View {
             .foregroundColor(isSelected ? .accentColor : .primary)
             .background(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(isSelected ? Color.accentColor.opacity(0.14) : Color.clear)
+                    .fill(isSelected ? Color.accentColor.opacity(0.13) : Color.clear)
             )
             .contentShape(Rectangle())
         }
@@ -272,18 +380,19 @@ struct MainWindowView: View {
     }
 
     private var statusBadgePill: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 6) {
             Circle()
                 .fill(statusDotColor)
-                .frame(width: 7, height: 7)
+                .frame(width: 6.5, height: 6.5)
             Text(verbatim: statusBadgeText)
                 .font(.caption.weight(.medium))
+                .monospacedDigit()
                 .foregroundColor(statusDotColor == .gray ? .secondary : .primary)
                 .lineLimit(1)
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 3)
-        .background(statusDotColor.opacity(0.14))
+        .padding(.vertical, 3.5)
+        .background(statusDotColor.opacity(0.12))
         .clipShape(Capsule())
     }
 
@@ -295,6 +404,19 @@ struct MainWindowView: View {
             return "Stopped"
         case .unauthorized:
             return "Auth Error"
+        case .notInstalled:
+            return "Not Set Up"
+        }
+    }
+
+    private var overviewHeadlineText: String {
+        switch controller.connectionState {
+        case .running(let status):
+            return "Running on :\(status.port)"
+        case .stopped:
+            return "Gateway Stopped"
+        case .unauthorized:
+            return "Unauthorized on :\(controller.activePort)"
         case .notInstalled:
             return "Not Set Up"
         }
@@ -318,81 +440,6 @@ struct MainWindowView: View {
         }
     }
 
-    // MARK: - Top Banners
-
-    @ViewBuilder
-    private var bannersView: some View {
-        VStack(spacing: 6) {
-            if controller.isBusy, let busy = controller.busyMessage {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text(busy)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    Spacer()
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(Color.secondary.opacity(0.1))
-                .cornerRadius(8)
-            }
-
-            if let toast = controller.toastMessage {
-                HStack(spacing: 8) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundColor(.green)
-                        .font(.callout)
-                    Text(toast)
-                        .font(.callout.weight(.medium))
-                        .foregroundColor(.primary)
-                        .lineLimit(2)
-                    Spacer()
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(Color.green.opacity(0.14))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .stroke(Color.green.opacity(0.3), lineWidth: 1)
-                )
-                .cornerRadius(8)
-            }
-
-            if let error = controller.errorMessage {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundColor(.orange)
-                        .font(.callout)
-                        .padding(.top, 1)
-                    Text(error)
-                        .font(.caption)
-                        .foregroundColor(.primary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 4)
-                    Button {
-                        controller.clearError()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundColor(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(Color.orange.opacity(0.14))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .stroke(Color.orange.opacity(0.3), lineWidth: 1)
-                )
-                .cornerRadius(8)
-            }
-        }
-        .padding(.horizontal, 20)
-        .padding(.top, (controller.isBusy || controller.toastMessage != nil || controller.errorMessage != nil) ? 14 : 0)
-    }
-
     // MARK: - Content Router
 
     @ViewBuilder
@@ -411,7 +458,7 @@ struct MainWindowView: View {
 
     private var overviewPane: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 18) {
                 HStack {
                     Text("Overview")
                         .font(.title3.weight(.semibold))
@@ -427,99 +474,136 @@ struct MainWindowView: View {
                 }
 
                 // Gateway Hero Card
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 14) {
                     HStack(spacing: 10) {
-                        Circle()
-                            .fill(statusDotColor)
-                            .frame(width: 10, height: 10)
+                        ZStack {
+                            if controller.isRunning {
+                                Circle()
+                                    .fill(statusDotColor.opacity(0.32))
+                                    .frame(width: 9, height: 9)
+                                    .scaleEffect(pulseActive ? 2.1 : 1.0)
+                                    .opacity(pulseActive ? 0.0 : 0.7)
+                                    .animation(
+                                        .easeOut(duration: 2.0).repeatForever(autoreverses: false),
+                                        value: pulseActive
+                                    )
+                            }
+                            Circle()
+                                .fill(statusDotColor)
+                                .frame(width: 9, height: 9)
+                        }
+                        .frame(width: 14, height: 14)
 
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(controller.isRunning ? "Gateway Running" : "Gateway Stopped")
+                            Text(verbatim: overviewHeadlineText)
                                 .font(.headline)
-                            Text("Local OpenAI-compatible endpoint")
+                                .monospacedDigit()
+                            Text("Local OpenAI-compatible gateway")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
 
                         Spacer()
 
-                        Button("Restart") {
-                            Task { await controller.restartGateway() }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(controller.isBusy)
-
-                        Button("Open Logs") {
-                            controller.openLog()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-
-                    HStack(spacing: 8) {
-                        Text(verbatim: controller.openAIBaseURL)
-                            .font(.system(.callout, design: .monospaced))
-                            .textSelection(.enabled)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-
-                        Spacer()
-
-                        Button {
-                            copyEndpoint()
-                        } label: {
-                            if copiedEndpoint {
-                                Label("Copied ✓", systemImage: "checkmark")
-                                    .foregroundColor(.green)
+                        HStack(spacing: 6) {
+                            if controller.isRunning {
+                                Button("Stop") {
+                                    Task { await controller.stopGateway() }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(controller.isBusy)
                             } else {
-                                Label("Copy", systemImage: "doc.on.doc")
+                                Button("Start") {
+                                    Task { await controller.startGateway() }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .disabled(controller.isBusy)
                             }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .background(Color.secondary.opacity(0.08))
-                    .cornerRadius(7)
-                }
-                .padding(14)
-                .background(Color(nsColor: .controlBackgroundColor))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .stroke(Color.secondary.opacity(0.16), lineWidth: 1)
-                )
-                .cornerRadius(10)
 
-                // Low-quota banner (<= 20%)
+                            Button("Restart") {
+                                Task { await controller.restartGateway() }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(controller.isBusy)
+
+                            Button("Logs") {
+                                controller.openLog()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+
+                    // Clickable Endpoint Pill
+                    Button {
+                        copyEndpoint()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Text(verbatim: controller.openAIBaseURL)
+                                .font(.system(.callout, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundColor(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+
+                            Spacer()
+
+                            HStack(spacing: 4) {
+                                Image(systemName: copiedEndpoint ? "checkmark" : "doc.on.doc")
+                                    .font(.system(size: 11, weight: .medium))
+                                Text(copiedEndpoint ? "Copied" : "Copy")
+                                    .font(.caption.weight(.medium))
+                            }
+                            .foregroundColor(copiedEndpoint ? .green : .secondary)
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 8)
+                        .background(Color.primary.opacity(0.04))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(
+                                    copiedEndpoint ? Color.green.opacity(0.35) : Color.primary.opacity(0.08),
+                                    lineWidth: 0.5
+                                )
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Click to copy OpenAI-compatible base URL")
+                }
+                .calmCard()
+
+                // Low-quota inline notice (<= 20%)
                 if let entries = controller.currentStatus?.lowQuotaEntries(threshold: 20), !entries.isEmpty {
                     lowQuotaBanner(entries: entries)
                 }
 
-                // Quotas Table Card
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Quotas")
-                        .font(.subheadline.weight(.semibold))
+                // Quotas Card
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("QUOTAS")
+                        .font(.system(size: 11, weight: .semibold))
+                        .tracking(0.5)
                         .foregroundColor(.secondary)
 
                     VStack(spacing: 0) {
                         quotaRow(provider: .claude, status: controller.currentStatus?.claude)
-                        Divider().padding(.vertical, 10)
+                        Divider()
+                            .opacity(0.5)
+                            .padding(.vertical, 11)
                         quotaRow(provider: .codex, status: controller.currentStatus?.codex)
-                        Divider().padding(.vertical, 10)
+                        Divider()
+                            .opacity(0.5)
+                            .padding(.vertical, 11)
                         quotaRow(provider: .agy, status: controller.currentStatus?.agy)
                     }
-                    .padding(14)
-                    .background(Color(nsColor: .controlBackgroundColor))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10)
-                            .stroke(Color.secondary.opacity(0.16), lineWidth: 1)
-                    )
-                    .cornerRadius(10)
+                    .calmCard()
                 }
             }
-            .padding(20)
+            .padding(22)
         }
     }
 
@@ -531,38 +615,40 @@ struct MainWindowView: View {
             .joined(separator: ", ")
         return HStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .font(.callout)
+                .font(.caption.weight(.semibold))
                 .foregroundColor(tint)
             Text(verbatim: "Low quota: \(summary)")
-                .font(.callout.weight(.medium))
+                .font(.caption.weight(.medium))
+                .monospacedDigit()
                 .foregroundColor(.primary)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(tint.opacity(0.14))
+        .padding(.vertical, 9)
+        .background(tint.opacity(0.10))
         .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(tint.opacity(0.3), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(tint.opacity(0.28), lineWidth: 0.5)
         )
-        .cornerRadius(8)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private func quotaRow(provider: BackendProvider, status: BackendStatus?) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Circle()
                     .fill(providerDotColor(for: status))
-                    .frame(width: 8, height: 8)
+                    .frame(width: 7, height: 7)
 
                 Text(provider.displayName)
                     .font(.callout.weight(.semibold))
 
                 if let status, status.inUse > 0 {
                     Text(verbatim: "\(status.inUse)/\(status.maxConcurrent) active")
-                        .font(.system(.caption2, design: .monospaced))
+                        .font(.caption2.weight(.medium))
+                        .monospacedDigit()
                         .foregroundColor(.accentColor)
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, 6.5)
                         .padding(.vertical, 2)
                         .background(Color.accentColor.opacity(0.12))
                         .clipShape(Capsule())
@@ -575,25 +661,22 @@ struct MainWindowView: View {
 
             if let status, status.installed, status.loggedIn, let quota = status.quota, !quota.isEmpty {
                 if quota.groups.count == 1, let group = quota.groups.first {
-                    quotaBarView(for: group)
+                    quotaWindowsRow(for: group)
+                        .padding(.leading, 15)
                 } else {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 8) {
                         ForEach(quota.groups) { group in
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack {
-                                    Text(group.title ?? "")
-                                        .font(.caption)
+                            VStack(alignment: .leading, spacing: 4) {
+                                if let title = group.title, !title.isEmpty {
+                                    Text(title)
+                                        .font(.caption2.weight(.medium))
                                         .foregroundColor(.secondary)
-                                    Spacer()
-                                    Text(verbatim: quotaSummaryText(for: group))
-                                        .font(.system(.caption, design: .monospaced))
-                                        .foregroundColor(quotaTextColor(for: group.severity))
                                 }
-                                quotaBarView(for: group)
+                                quotaWindowsRow(for: group)
                             }
                         }
                     }
-                    .padding(.leading, 16)
+                    .padding(.leading, 15)
                 }
             }
         }
@@ -603,9 +686,9 @@ struct MainWindowView: View {
     private func quotaRowTrailing(provider: BackendProvider, status: BackendStatus?) -> some View {
         if let status {
             if !status.installed {
-                Text("CLI not installed")
+                Text("Not installed")
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundColor(.secondary.opacity(0.75))
             } else if !status.loggedIn {
                 Button("Connect") {
                     selectedTab = .providers
@@ -613,54 +696,63 @@ struct MainWindowView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
             } else if let quota = status.quota, !quota.isEmpty {
-                if quota.groups.count == 1, let group = quota.groups.first {
-                    Text(verbatim: quotaSummaryText(for: group))
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundColor(quotaTextColor(for: group.severity))
-                }
+                EmptyView()
             } else {
                 Text("Ready")
-                    .font(.caption)
+                    .font(.caption.weight(.medium))
                     .foregroundColor(.green)
             }
         } else {
             Text("Offline")
                 .font(.caption)
-                .foregroundColor(.secondary)
+                .foregroundColor(.secondary.opacity(0.75))
         }
     }
 
-    private func quotaSummaryText(for group: QuotaGroup) -> String {
-        var parts: [String] = []
-        if let fiveHour = group.fiveHour {
-            parts.append("5h \(Int(floor(fiveHour.clampedPercent)))%")
-        }
-        if let weekly = group.weekly {
-            parts.append("7d \(Int(floor(weekly.clampedPercent)))%")
-        }
-        return parts.joined(separator: " · ")
-    }
-
-    private func quotaBarView(for group: QuotaGroup) -> some View {
-        let pct = min(
-            group.fiveHour?.clampedPercent ?? 100,
-            group.weekly?.clampedPercent ?? 100
-        )
-        return GeometryReader { geo in
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(Color.secondary.opacity(0.16))
-                Capsule()
-                    .fill(quotaColor(for: pct))
-                    .frame(width: max(0, geo.size.width * CGFloat(pct / 100.0)))
+    private func quotaWindowsRow(for group: QuotaGroup) -> some View {
+        HStack(spacing: 16) {
+            if let fiveHour = group.fiveHour {
+                quotaWindowMeter(label: "5h", percent: fiveHour.clampedPercent)
+            }
+            if let weekly = group.weekly {
+                quotaWindowMeter(label: "7d", percent: weekly.clampedPercent)
             }
         }
-        .frame(height: 5)
+    }
+
+    private func quotaWindowMeter(label: String, percent: Double) -> some View {
+        let severity = QuotaSeverity.from(remainingPercent: percent)
+        let rounded = Int(floor(percent))
+        return HStack(spacing: 8) {
+            Text(label)
+                .font(.caption2.weight(.medium))
+                .monospacedDigit()
+                .foregroundColor(.secondary)
+                .frame(width: 18, alignment: .leading)
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.primary.opacity(0.08))
+                    Capsule()
+                        .fill(quotaColor(for: percent))
+                        .frame(width: max(0, geo.size.width * CGFloat(percent / 100.0)))
+                }
+            }
+            .frame(height: 4)
+
+            Text(verbatim: "\(rounded)%")
+                .font(.caption.weight(.medium))
+                .monospacedDigit()
+                .foregroundColor(quotaTextColor(for: severity))
+                .frame(width: 34, alignment: .trailing)
+        }
+        .frame(maxWidth: .infinity)
     }
 
     private func providerDotColor(for status: BackendStatus?) -> Color {
-        guard let status else { return .gray.opacity(0.6) }
-        if !status.installed { return .gray.opacity(0.6) }
+        guard let status else { return .gray.opacity(0.55) }
+        if !status.installed { return .gray.opacity(0.55) }
         guard status.loggedIn else { return .orange }
         switch status.quotaSeverity {
         case .critical: return .red
@@ -688,11 +780,15 @@ struct MainWindowView: View {
     private func copyEndpoint() {
         controller.copyBaseURL()
         copiedResetTask?.cancel()
-        copiedEndpoint = true
+        withAnimation(.easeInOut(duration: 0.15)) {
+            copiedEndpoint = true
+        }
         copiedResetTask = Task {
             try? await Task.sleep(for: .seconds(1.8))
             if !Task.isCancelled {
-                copiedEndpoint = false
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    copiedEndpoint = false
+                }
             }
         }
     }
@@ -721,13 +817,18 @@ struct MainWindowView: View {
                 codexProviderCard
                 agyProviderCard
             }
-            .padding(20)
+            .padding(22)
         }
     }
 
     private var claudeProviderCard: some View {
+        let installed = controller.currentStatus?.claude.installed ?? controller.detectedCLIs.claude
         let configured = controller.hasClaudeToken || (controller.currentStatus?.claude.loggedIn == true)
-        return VStack(alignment: .leading, spacing: 10) {
+        let pillState: ProviderPillState = configured
+            ? .connected("Token saved ✓")
+            : (installed ? .notConnected : .notInstalled)
+
+        return VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 8) {
                 Text("Claude")
                     .font(.headline)
@@ -738,10 +839,7 @@ struct MainWindowView: View {
 
                 Spacer()
 
-                statusCapsule(
-                    text: configured ? "Token saved ✓" : "Not configured",
-                    isConnected: configured
-                )
+                providerStatusPill(pillState)
             }
 
             HStack(spacing: 8) {
@@ -758,6 +856,7 @@ struct MainWindowView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
                 .disabled(
                     claudeTokenDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         || controller.isBusy
@@ -780,19 +879,18 @@ struct MainWindowView: View {
                 Spacer()
             }
         }
-        .padding(14)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(Color.secondary.opacity(0.16), lineWidth: 1)
-        )
-        .cornerRadius(10)
+        .calmCard()
     }
 
     private var codexProviderCard: some View {
+        let installed = controller.currentStatus?.codex.installed ?? controller.detectedCLIs.codex
         let connected = controller.codexSignedIn || (controller.currentStatus?.codex.loggedIn == true)
         let isSigningIn = controller.signingInProvider == .codex
-        return VStack(alignment: .leading, spacing: 10) {
+        let pillState: ProviderPillState = connected
+            ? .connected("Connected ✓")
+            : (installed ? .notConnected : .notInstalled)
+
+        return VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 8) {
                 Text("Codex")
                     .font(.headline)
@@ -803,10 +901,7 @@ struct MainWindowView: View {
 
                 Spacer()
 
-                statusCapsule(
-                    text: connected ? "Connected ✓" : "Not connected",
-                    isConnected: connected
-                )
+                providerStatusPill(pillState)
             }
 
             HStack(spacing: 10) {
@@ -835,31 +930,30 @@ struct MainWindowView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(controller.signingInProvider != nil)
+                        .disabled(controller.signingInProvider != nil || !installed)
                     } else {
                         Button("Sign in in Browser") {
                             Task { await controller.signInCodex() }
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
-                        .disabled(controller.signingInProvider != nil)
+                        .disabled(controller.signingInProvider != nil || !installed)
                     }
                 }
             }
         }
-        .padding(14)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(Color.secondary.opacity(0.16), lineWidth: 1)
-        )
-        .cornerRadius(10)
+        .calmCard()
     }
 
     private var agyProviderCard: some View {
+        let installed = controller.currentStatus?.agy.installed ?? controller.detectedCLIs.agy
         let connected = controller.agySignedIn || (controller.currentStatus?.agy.loggedIn == true)
         let isSigningIn = controller.signingInProvider == .agy
-        return VStack(alignment: .leading, spacing: 10) {
+        let pillState: ProviderPillState = connected
+            ? .connected("Connected ✓")
+            : (installed ? .notConnected : .notInstalled)
+
+        return VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 8) {
                 Text("Agy")
                     .font(.headline)
@@ -870,10 +964,7 @@ struct MainWindowView: View {
 
                 Spacer()
 
-                statusCapsule(
-                    text: connected ? "Connected ✓" : "Not connected",
-                    isConnected: connected
-                )
+                providerStatusPill(pillState)
             }
 
             HStack(spacing: 10) {
@@ -900,34 +991,47 @@ struct MainWindowView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(controller.signingInProvider != nil)
+                        .disabled(controller.signingInProvider != nil || !installed)
                     } else {
                         Button("Sign in in Browser") {
                             Task { await controller.signInAgy() }
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
-                        .disabled(controller.signingInProvider != nil)
+                        .disabled(controller.signingInProvider != nil || !installed)
                     }
                 }
             }
         }
-        .padding(14)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(Color.secondary.opacity(0.16), lineWidth: 1)
-        )
-        .cornerRadius(10)
+        .calmCard()
     }
 
-    private func statusCapsule(text: String, isConnected: Bool) -> some View {
-        Text(text)
+    private func providerStatusPill(_ state: ProviderPillState) -> some View {
+        let text: String
+        let fg: Color
+        let bg: Color
+
+        switch state {
+        case .connected(let label):
+            text = label
+            fg = .green
+            bg = Color.green.opacity(0.13)
+        case .notConnected:
+            text = "Not connected"
+            fg = .secondary
+            bg = Color.primary.opacity(0.06)
+        case .notInstalled:
+            text = "Not installed"
+            fg = .secondary.opacity(0.65)
+            bg = Color.primary.opacity(0.04)
+        }
+
+        return Text(text)
             .font(.caption.weight(.medium))
-            .foregroundColor(isConnected ? .green : .secondary)
-            .padding(.horizontal, 8)
+            .foregroundColor(fg)
+            .padding(.horizontal, 8.5)
             .padding(.vertical, 3)
-            .background((isConnected ? Color.green : Color.secondary).opacity(0.14))
+            .background(bg)
             .clipShape(Capsule())
     }
 
@@ -935,68 +1039,87 @@ struct MainWindowView: View {
 
     private var settingsPane: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 18) {
                 Text("Settings")
                     .font(.title3.weight(.semibold))
 
-                // Form card
-                VStack(alignment: .leading, spacing: 11) {
-                    settingsFieldRow(label: "Port", text: $portText, placeholder: "42069")
-                    settingsFieldRow(label: "Concurrency (1–64)", text: $maxConcurrentText, placeholder: "4")
-                    settingsFieldRow(label: "Timeout (s)", text: $timeoutText, placeholder: "600")
+                // Gateway Section
+                VStack(alignment: .leading, spacing: 8) {
+                    sectionHeader("GATEWAY")
 
-                    HStack(spacing: 10) {
-                        Text("Data Dir")
-                            .font(.callout)
-                            .foregroundColor(.secondary)
-                            .frame(width: Self.settingsLabelWidth, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 11) {
+                        settingsNumericFieldRow(label: "Port", text: $portText, placeholder: "42069")
+                        settingsNumericFieldRow(label: "Concurrency (1–64)", text: $maxConcurrentText, placeholder: "4")
+                        settingsNumericFieldRow(label: "Timeout (s)", text: $timeoutText, placeholder: "600")
 
-                        TextField("~/.llmpipe", text: $llmpipeHomeText)
+                        HStack(spacing: 10) {
+                            Text("Data Dir")
+                                .font(.callout)
+                                .foregroundColor(.secondary)
+                                .frame(width: Self.settingsLabelWidth, alignment: .leading)
+
+                            TextField("~/.llmpipe", text: $llmpipeHomeText)
+                                .textFieldStyle(.roundedBorder)
+
+                            Button("Choose…") {
+                                controller.chooseDataDir(initialPath: llmpipeHomeText) { chosen in
+                                    llmpipeHomeText = chosen
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+
+                        HStack(spacing: 10) {
+                            Text("Bearer Token")
+                                .font(.callout)
+                                .foregroundColor(.secondary)
+                                .frame(width: Self.settingsLabelWidth, alignment: .leading)
+
+                            Group {
+                                if showToken {
+                                    TextField("Optional Bearer token", text: $tokenText)
+                                } else {
+                                    SecureField("Optional Bearer token", text: $tokenText)
+                                }
+                            }
                             .textFieldStyle(.roundedBorder)
 
-                        Button("Choose…") {
-                            controller.chooseDataDir(initialPath: llmpipeHomeText) { chosen in
-                                llmpipeHomeText = chosen
+                            Button {
+                                showToken.toggle()
+                            } label: {
+                                Image(systemName: showToken ? "eye.slash" : "eye")
+                                    .foregroundColor(.secondary)
                             }
+                            .buttonStyle(.borderless)
+                            .help(showToken ? "Hide token" : "Show token")
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
 
-                    HStack(spacing: 10) {
-                        Text("Bearer Token")
-                            .font(.callout)
-                            .foregroundColor(.secondary)
-                            .frame(width: Self.settingsLabelWidth, alignment: .leading)
-
-                        Group {
-                            if showToken {
-                                TextField("Optional Bearer token", text: $tokenText)
-                            } else {
-                                SecureField("Optional Bearer token", text: $tokenText)
+                        HStack {
+                            Spacer()
+                            Button("Save & Restart") {
+                                saveSettings()
                             }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!hasUnsavedChanges || !controller.isInstalled || controller.isBusy)
                         }
-                        .textFieldStyle(.roundedBorder)
-
-                        Button {
-                            showToken.toggle()
-                        } label: {
-                            Image(systemName: showToken ? "eye.slash" : "eye")
-                                .foregroundColor(.secondary)
-                        }
-                        .buttonStyle(.borderless)
-                        .help(showToken ? "Hide token" : "Show token")
+                        .padding(.top, 4)
                     }
+                    .calmCard()
+                }
 
-                    Divider()
-                        .padding(.vertical, 2)
+                // Behavior Section
+                VStack(alignment: .leading, spacing: 8) {
+                    sectionHeader("BEHAVIOR")
 
-                    VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 10) {
                         Toggle("Start Gateway at Login", isOn: Binding(
                             get: { controller.config.runAtLoad },
                             set: { controller.setRunAtLoad($0) }
                         ))
                         .disabled(!controller.isInstalled || controller.isBusy)
+
+                        Divider().opacity(0.45)
 
                         Toggle("Launch App at Login", isOn: Binding(
                             get: { controller.launchBarAtLogin },
@@ -1004,68 +1127,59 @@ struct MainWindowView: View {
                         ))
                         .disabled(!controller.canManageLoginItem)
 
+                        Divider().opacity(0.45)
+
                         Toggle("Low Quota Alerts", isOn: Binding(
                             get: { controller.lowQuotaAlertsEnabled },
                             set: { controller.setLowQuotaAlertsEnabled($0) }
                         ))
                     }
+                    .calmCard()
+                }
 
-                    HStack {
-                        Spacer()
-                        Button("Save & Restart") {
-                            saveSettings()
+                // Maintenance Section
+                VStack(alignment: .leading, spacing: 8) {
+                    sectionHeader("MAINTENANCE")
+
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Reset or Remove")
+                                .font(.callout.weight(.medium))
+                            Text("Clear caches or remove LLMPipe completely.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
                         }
-                        .buttonStyle(.borderedProminent)
+
+                        Spacer()
+
+                        Button("Reset Cache") {
+                            activeAlert = .reset
+                        }
+                        .buttonStyle(.bordered)
                         .disabled(!controller.isInstalled || controller.isBusy)
+
+                        Button("Uninstall") {
+                            activeAlert = .uninstall
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.red)
+                        .disabled(controller.isBusy)
                     }
-                    .padding(.top, 4)
+                    .calmCard()
                 }
-                .padding(14)
-                .background(Color(nsColor: .controlBackgroundColor))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .stroke(Color.secondary.opacity(0.16), lineWidth: 1)
-                )
-                .cornerRadius(10)
-
-                // Danger zone
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Maintenance")
-                            .font(.callout.weight(.medium))
-                        Text("Clear caches or remove LLMPipe completely.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-
-                    Spacer()
-
-                    Button("Reset Cache") {
-                        activeAlert = .reset
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(!controller.isInstalled || controller.isBusy)
-
-                    Button("Uninstall") {
-                        activeAlert = .uninstall
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.red)
-                    .disabled(controller.isBusy)
-                }
-                .padding(14)
-                .background(Color(nsColor: .controlBackgroundColor))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .stroke(Color.secondary.opacity(0.16), lineWidth: 1)
-                )
-                .cornerRadius(10)
             }
-            .padding(20)
+            .padding(22)
         }
     }
 
-    private func settingsFieldRow(label: String, text: Binding<String>, placeholder: String) -> some View {
+    private func sectionHeader(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 11, weight: .semibold))
+            .tracking(0.5)
+            .foregroundColor(.secondary)
+    }
+
+    private func settingsNumericFieldRow(label: String, text: Binding<String>, placeholder: String) -> some View {
         HStack(spacing: 10) {
             Text(label)
                 .font(.callout)
@@ -1073,11 +1187,12 @@ struct MainWindowView: View {
                 .frame(width: Self.settingsLabelWidth, alignment: .leading)
             TextField(placeholder, text: text)
                 .textFieldStyle(.roundedBorder)
+                .monospacedDigit()
         }
     }
 
     private func syncDraftFromConfig() {
-        let cfg = controller.config
+        let cfg = controller.savedConfig
         portText = String(cfg.port)
         maxConcurrentText = String(cfg.maxConcurrent)
         timeoutText = String(cfg.timeoutSecs)
@@ -1100,7 +1215,7 @@ struct MainWindowView: View {
             return
         }
 
-        var updated = controller.config
+        var updated = controller.savedConfig
         updated.port = port
         updated.maxConcurrent = maxConc
         updated.timeoutSecs = timeout
@@ -1108,7 +1223,10 @@ struct MainWindowView: View {
         updated.token = tokenText.trimmingCharacters(in: .whitespacesAndNewlines)
 
         Task {
-            await controller.saveConfigAndRestart(updated)
+            let ok = await controller.saveConfigAndRestart(updated)
+            if ok {
+                syncDraftFromConfig()
+            }
         }
     }
 
@@ -1118,4 +1236,17 @@ struct MainWindowView: View {
         f.timeStyle = .short
         return f
     }()
+}
+
+private extension View {
+    func calmCard(padding: CGFloat = 14) -> some View {
+        self
+            .padding(padding)
+            .background(Color.primary.opacity(0.03))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
 }

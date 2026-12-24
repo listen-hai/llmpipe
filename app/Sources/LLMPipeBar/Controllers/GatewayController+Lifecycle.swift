@@ -103,10 +103,20 @@ extension GatewayController {
         if case .success(let safeRoot) = Self.validateDataDir(effectiveRoot),
            !safeRoot.isEmpty,
            Self.isOwnedDataDir(safeRoot) {
-            try? fm.removeItem(atPath: "\(safeRoot)/codex")
-            try? fm.removeItem(atPath: "\(safeRoot)/cwd")
-            try? fm.removeItem(atPath: "\(safeRoot)/.llmpipe-root")
-            try? fm.removeItem(atPath: "\(safeRoot)/.DS_Store")
+            for item in [
+                "claude",
+                "codex",
+                "cwd",
+                "models-cache.json",
+                "routing.json",
+                "routing.json.bad",
+                "llmpipe.log",
+                "llmpipe.log.1",
+                ".llmpipe-root",
+                ".DS_Store",
+            ] {
+                try? fm.removeItem(atPath: "\(safeRoot)/\(item)")
+            }
             if let contents = try? fm.contentsOfDirectory(atPath: safeRoot), contents.isEmpty {
                 try? fm.removeItem(atPath: safeRoot)
             }
@@ -114,6 +124,12 @@ extension GatewayController {
 
         if canManageLoginItem && SMAppService.mainApp.status == .enabled {
             try? await SMAppService.mainApp.unregister()
+        }
+
+        if let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty {
+            UserDefaults.standard.removePersistentDomain(forName: bundleID)
+            UserDefaults.standard.synchronize()
+            try? fm.removeItem(atPath: "\(home)/Library/Preferences/\(bundleID).plist")
         }
 
         isBusy = false

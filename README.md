@@ -15,9 +15,9 @@
 
 ---
 
-`llmpipe` turns your already-authenticated coding-agent CLIs (`claude`, `codex`, `agy`) into a single local OpenAI-compatible HTTP endpoint (`http://127.0.0.1:42069/v1`) with a native macOS Desktop & Menu Bar app (`LLMPipeBar`).
+`llmpipe` wraps your already-authenticated coding-agent CLIs (`claude`, `codex`, `agy`) behind a single local OpenAI-compatible HTTP endpoint (`http://127.0.0.1:42069/v1`) with a native macOS Desktop & Menu Bar app (`LLMPipeBar`).
 
-Point any OpenAI-compatible chat app or agent framework (Open WebUI, Hermes, Pi, Vercel AI SDK, OpenAI SDKs) at `llmpipe` and switch providers OpenRouter-style via `<backend>/<model>` — spending your existing CLI subscriptions instead of paying per token again.
+It is built for personal, local-only **Bring-Your-Own-Subscription (BYOS)** use: letting your local chat apps and agent frameworks flexibly use the CLI subscriptions you already pay for while keeping risk minimal — official headless CLIs only (no private API reverse engineering, no account pooling), isolated config directories, loopback-only networking, and a fail-closed zero-tool sandbox.
 
 > **When not to use `llmpipe`:** If you already pay per token via official API keys, call provider APIs directly. Direct APIs are faster and semantically lossless. `llmpipe` exists strictly to route local tools through CLI subscriptions you already pay for.
 
@@ -92,6 +92,32 @@ curl http://127.0.0.1:42069/v1/chat/completions \
     "model": "codex/gpt-6.2-sol",
     "messages": [{"role": "user", "content": "Say hello in one sentence."}]
   }'
+```
+
+**Python (`openai` SDK):**
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:42069/v1", api_key="local")
+resp = client.chat.completions.create(
+    model="codex/gpt-6.2-sol",
+    messages=[{"role": "user", "content": "Say hello in one sentence."}],
+)
+print(resp.choices[0].message.content)
+```
+
+**TypeScript (`openai` SDK):**
+
+```ts
+import OpenAI from "openai";
+
+const client = new OpenAI({ baseURL: "http://127.0.0.1:42069/v1", apiKey: "local" });
+const resp = await client.chat.completions.create({
+  model: "claude-sonnet-5",
+  messages: [{ role: "user", content: "Say hello in one sentence." }],
+});
+console.log(resp.choices[0].message.content);
 ```
 
 List discovered models (cached on disk per CLI version; refreshed on demand via `POST /status/refresh` or the app's Refresh button):
@@ -206,6 +232,16 @@ llmpipe/
 ├── scripts/                         # build-app.sh, build-dmg.sh
 └── llmpipectl                       # Source-build install/update/uninstall helper
 ```
+
+## Adding a New Provider (Contributing)
+
+`llmpipe` is structured so adding another headless CLI provider stays small and isolated:
+
+1. Add a variant to `Backend`, append it to `Backend::ALL`, and declare its `BackendSpec` row (default context, modalities, reasoning efforts, concurrency cap) in `src/providers/mod.rs`.
+2. Add `src/providers/<name>.rs` implementing `probe`, `spawn`, `parse`, and `discover_models` reducing output to `providers::Out` (fail-closed on any tool/action event).
+3. Wire `Backend::spawn` / `Backend::parse` in `src/providers/mod.rs` and probe startup in `src/main.rs`.
+
+PRs for new local CLI providers, bug fixes, and tests are welcome. Run `cargo test --locked`, `cargo clippy --all-targets --locked -- -D warnings`, and `swift build --package-path app -Xswiftc -warnings-as-errors` before opening a PR.
 
 ## Known Limits & Compliance
 

@@ -17,7 +17,7 @@
 
 `llmpipe` 把本机已登录的编程代理 CLI（`claude`、`codex`、`agy`）封装成一个统一的本地 OpenAI 兼容 HTTP 端点（`http://127.0.0.1:42069/v1`），并附带原生 macOS 桌面与菜单栏应用（`LLMPipeBar`）。
 
-任何兼容 OpenAI 的聊天客户端或 Agent 框架（Open WebUI、Hermes、Pi、Vercel AI SDK、OpenAI SDK）都可以直接连到 `llmpipe`，像 OpenRouter 一样用 `<backend>/<model>` 切换模型，直接消耗已有的 CLI 订阅额度，而不用再按 token 付 API 费用。
+它专为个人本机 **BYOS（Bring Your Own Subscription）** 场景设计：让你在尽量降低风险的前提下，把已经付费的 CLI 订阅灵活接入各类本地聊天工具与 Agent 框架——仅调用官方无头 CLI（不逆向私有接口、不做多账号池）、独立配置目录隔离、仅限 loopback 监听，以及 fail-closed 零工具沙箱。
 
 > **什么时候不需要 `llmpipe`：** 如果你本来就打算按 token 买官方 API Key，请直接调官方 API——直连更快、参数语义零损耗。`llmpipe` 只为一件事存在：让本地工具复用你已经付费的 CLI 订阅。
 
@@ -92,6 +92,32 @@ curl http://127.0.0.1:42069/v1/chat/completions \
     "model": "codex/gpt-6.2-sol",
     "messages": [{"role": "user", "content": "用一句话打个招呼。"}]
   }'
+```
+
+**Python（`openai` SDK）：**
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:42069/v1", api_key="local")
+resp = client.chat.completions.create(
+    model="codex/gpt-6.2-sol",
+    messages=[{"role": "user", "content": "用一句话打个招呼。"}],
+)
+print(resp.choices[0].message.content)
+```
+
+**TypeScript（`openai` SDK）：**
+
+```ts
+import OpenAI from "openai";
+
+const client = new OpenAI({ baseURL: "http://127.0.0.1:42069/v1", apiKey: "local" });
+const resp = await client.chat.completions.create({
+  model: "claude-sonnet-5",
+  messages: [{ role: "user", content: "用一句话打个招呼。" }],
+});
+console.log(resp.choices[0].message.content);
 ```
 
 查看当前可用模型（按 CLI 版本缓存在本地，仅在点击刷新或调用 `POST /status/refresh` 时更新）：
@@ -206,6 +232,16 @@ llmpipe/
 ├── scripts/                         # build-app.sh、build-dmg.sh
 └── llmpipectl                       # 源码构建安装/更新/卸载脚本
 ```
+
+## 扩展新的 Provider（欢迎贡献）
+
+`llmpipe` 的后端层采用表驱动设计，接入一个新的本地无头 CLI 非常轻量：
+
+1. 在 `src/providers/mod.rs` 为 `Backend` 新增枚举项、加入 `Backend::ALL`，并补充一行 `BackendSpec` 能力描述（默认上下文、输入模态、推理档位、并发上限）。
+2. 新增 `src/providers/<name>.rs`，实现 `probe`、`spawn`、`parse` 和 `discover_models`，将输出统一归约为 `providers::Out`（对任何工具/代理动作 fail-closed 拒绝）。
+3. 在 `src/providers/mod.rs` 接入 `Backend::spawn` / `Backend::parse`，并在 `src/main.rs` 启动时调用 `probe`。
+
+欢迎提交新 Provider、Bug 修复与测试 PR。提交前请确保通过 `cargo test --locked`、`cargo clippy --all-targets --locked -- -D warnings` 与 `swift build --package-path app -Xswiftc -warnings-as-errors`。
 
 ## 已知限制与合规提示
 

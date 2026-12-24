@@ -1,210 +1,218 @@
+<div align="center">
+
 # llmpipe
 
-Serves a local OpenAI-compatible HTTP API backed by your already-authenticated
-`claude`, `codex`, and `agy` CLIs. Local agent frameworks (Hermes, Pi,
-Antigravity) point at `http://127.0.0.1:42069/v1` and get a plain model: text
-and multimodal inputs in, text or `tool_calls` out, executed by *them*.
+**One local OpenAI-compatible gateway over your `claude`, `codex`, and `agy` CLI subscriptions.**
 
-**If you have API keys and want to pay per token, don't use this.** Calling
-provider APIs directly is faster and semantically lossless. llmpipe exists for
-one reason: spending existing CLI subscriptions instead of paying per token
-again.
+[![CI & Release](https://github.com/listen-hai/llmpipe/actions/workflows/release.yml/badge.svg)](https://github.com/listen-hai/llmpipe/actions/workflows/release.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-1.87%2B-orange.svg)](Cargo.toml)
+[![macOS](https://img.shields.io/badge/macOS-13%2B%20Apple%20Silicon-black.svg)](https://github.com/listen-hai/llmpipe/releases)
+
+</div>
+
+---
+
+`llmpipe` turns your already-authenticated coding-agent CLIs (`claude`, `codex`, `agy`) into a single local OpenAI-compatible HTTP endpoint (`http://127.0.0.1:42069/v1`) with a native macOS Desktop & Menu Bar app (`LLMPipeBar`).
+
+Point any OpenAI-compatible chat app or agent framework (ChatWise, Hermes, Open WebUI, Pi, Vercel AI SDK, OpenAI SDKs) at `llmpipe` and switch providers OpenRouter-style via `<backend>/<model>` — spending your existing CLI subscriptions instead of paying per token again.
+
+> **When not to use `llmpipe`:** If you already pay per token via official API keys, call provider APIs directly. Direct APIs are faster and semantically lossless. `llmpipe` exists strictly to route local tools through CLI subscriptions you already pay for.
+
+```mermaid
+flowchart LR
+    C["OpenAI / OpenRouter Client<br/>(ChatWise, Hermes, SDKs)"] -->|POST /v1/chat/completions| G["llmpipe (127.0.0.1:42069)<br/>Aliases · Fallbacks · Fail-Closed"]
+    G -->|"claude/* or bare"| CL["claude CLI<br/>(isolated ~/.llmpipe/claude)"]
+    G -->|"codex/*"| CX["codex CLI<br/>(isolated ~/.llmpipe/codex)"]
+    G -->|"agy/*"| AG["agy CLI<br/>(--project llmpipe)"]
+```
+
+## Highlights
+
+- **Single endpoint, OpenRouter-style routing** — Route to `claude/<model>`, `codex/<model>`, or `agy/<model>` on one local port (`:42069`).
+- **Fail-closed, model-only sandbox** — Built-in agent tools are disabled; any unexpected tool or action event kills the entire child process group (`killpg`) and returns `502` (`agent_action_refused`).
+- **Model aliases & automatic fallbacks** — Map custom model names (e.g. `gpt-4o -> codex/gpt-6.2-sol`) and define ordered fallback chains (`claude/* -> codex/gpt-6.2-sol`) for retryable failures (`429`, `401`, `502`, `503`) across both streaming and non-streaming requests.
+- **Session reuse & prompt trimming** — Fork-based session caching for Claude (measured 4-turn 21K-token cost drop: **$0.392 -> $0.031**), thread/conversation caching for Codex and Agy, and trimmed Codex model catalogs (~5.1K -> ~1.7K prompt tokens).
+- **Multimodal & tool calling** — Base64 `image_url` (Claude & Codex), UTF-8 text files (all backends), native PDF (Claude) / `pdftotext` extraction (Codex & Agy), full OpenAI `tools` + `tool_choice`, and per-backend `reasoning_effort`.
+- **Native macOS Desktop & Menu Bar App** — Zero-dependency SwiftUI app (`LLMPipeBar.app`) with a 3-step Setup Wizard, live quota & low-quota alerts, on-demand refresh, live rotated logs, custom data root (external drive support), and a live Routing editor.
+- **Loopback-only security** — Binds `127.0.0.1`, rejects non-loopback `Host` headers (DNS rebinding defense), supports optional constant-time Bearer auth, and keeps credentials isolated with `0600` permissions.
+
+---
 
 ## Quick Start
 
-### Option 1: macOS App (DMG — no Rust or repo required)
+### Option 1: macOS App (DMG — Recommended)
 
-Prerequisites: macOS 13+ on Apple Silicon (for Intel Macs or Linux, build from
-source below).
+Requires **macOS 13+ on Apple Silicon** (for Intel Macs or Linux, see [Build from Source](#option-2-build-from-source)).
 
-1. Download `LLMPipe-<version>-<arch>.dmg` from GitHub Releases and drag
-   `LLMPipeBar.app` to `/Applications`.
-2. Because releases are ad-hoc signed (no Apple Developer notarization), clear
-   macOS quarantine once before first launch:
+1. Download `LLMPipe-<version>-arm64.dmg` from [GitHub Releases](https://github.com/listen-hai/llmpipe/releases) and drag `LLMPipeBar.app` into `/Applications`.
+2. Because releases are ad-hoc signed (no Apple Developer notarization), clear macOS quarantine once before first launch:
 
    ```bash
    xattr -cr /Applications/LLMPipeBar.app
    open /Applications/LLMPipeBar.app
    ```
 
-3. Follow the Setup Wizard to connect whichever CLIs (`claude`, `codex`, `agy`)
-   are installed on your Mac. This copies the bundled `llmpipe` binary to
-   `~/.local/bin/llmpipe` and registers the LaunchAgent. Ensure `~/.local/bin`
-   is on your `PATH` (or run `~/.local/bin/llmpipe status` directly).
+3. Complete the **Setup Wizard** to connect whichever CLIs (`claude`, `codex`, `agy`) are installed on your machine. The app installs the bundled `llmpipe` binary to `~/.local/bin/llmpipe` and registers the LaunchAgent automatically.
 
-### Option 2: Build from Source
+### Option 2: Build from Source (macOS & Linux)
 
-Build a self-contained macOS `.app` and `.dmg`:
+Build the self-contained macOS `.app` and `.dmg`:
 
 ```bash
 ./scripts/build-dmg.sh
-# produces dist/LLMPipeBar.app, dist/LLMPipe-<version>-<arch>.dmg, and .sha256
+# Outputs: dist/LLMPipeBar.app, dist/LLMPipe-<version>-<arch>.dmg, and .sha256
 ```
 
-Or install the CLI/daemon directly (macOS and Linux):
+Or install the Rust daemon directly (macOS `launchd` / Linux `systemd --user`):
 
 ```bash
-claude setup-token    # long-lived subscription token for the daemon's own use
-./llmpipectl install  # cargo install --locked into ~/.local/bin, prompt for token, register service
+claude setup-token     # Mint a dedicated OAuth token for llmpipe (never touches ~/.claude)
+./llmpipectl install   # Build, install to ~/.local/bin/llmpipe, and start service
 llmpipe status
 ```
 
-`./llmpipectl update` rebuilds and restarts; `./llmpipectl uninstall` is a
-one-command full removal (unregisters the service, deletes all llmpipe-owned
-state under `~/.llmpipe/` and `~/.gemini/config/agents/llmpipe.md`, and removes
-the binary). Without the wrapper, run `cargo install --path . --root ~/.local
---locked` followed by `CLAUDE_CODE_OAUTH_TOKEN=<token> llmpipe install`.
+Use `./llmpipectl update` to rebuild and restart, or `./llmpipectl uninstall` for a clean one-command removal.
+
+---
+
+## Connecting Clients
+
+Configure any OpenAI-compatible client with:
+
+- **Base URL:** `http://127.0.0.1:42069/v1`
+- **API Key:** *(any non-empty string if `LLMPIPE_TOKEN` is unset, or your `LLMPIPE_TOKEN`)*
 
 ```bash
 curl http://127.0.0.1:42069/v1/chat/completions \
   -H 'content-type: application/json' \
-  -d '{"model":"claude-sonnet-5","messages":[{"role":"user","content":"hi"}]}'
+  -d '{
+    "model": "codex/gpt-6.2-sol",
+    "messages": [{"role": "user", "content": "Say hello in one sentence."}]
+  }'
 ```
 
-## Backends & Model Routing
+List discovered models (cached on disk per CLI version; refreshed on demand via `POST /status/refresh` or the app's Refresh button):
 
-| Prefix / Model | CLI Backend | Auth |
-| --- | --- | --- |
-| `claude/<model>` or unprefixed (e.g. `sonnet`, `claude-sonnet-5`) | `claude` | `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token` (isolated `~/.llmpipe/claude`) |
-| `codex/<model>` (e.g. `codex/gpt-6.2-sol`) | `codex` | `CODEX_HOME="$HOME/.llmpipe/codex" codex login` (isolated from `~/.codex`) |
-| `agy/<model>` (e.g. `agy/gemini-4-carbon-medium`) | `agy` | `agy login` (isolated via `--project <LLMPIPE_AGY_PROJECT>`, default `llmpipe`; writes `~/.gemini/config/agents/llmpipe.md`, removed on uninstall) |
+```bash
+curl -s http://127.0.0.1:42069/v1/models | jq -r '.data[].id'
+```
 
-- `/v1/models` advertises supported parameters (`tools`, `tool_choice`, `stream`,
-  `reasoning_effort`) and known models, but is not a gate: any model name is
-  forwarded to its routed CLI unchanged. An empty `model` falls back to
-  `LLMPIPE_MODEL` (default `sonnet`).
-- `codex` and `agy` are optional: if their startup `--version` probe fails,
-  requests to `codex/` or `agy/` return `501`.
+---
 
-## Protocol Features
+## Providers & Routing
 
-- **Session reuse**:
-  - `claude`: A request whose prefix was served before forks that session and
-    sends only the new messages; anything else replays in full. The session id
-    is the prefix hash, so the transcripts under `~/.llmpipe/claude/projects`
-    are the index. Forking avoids concurrent-resume transcript interleaving.
-    Measured over 4 turns of a 21K-token conversation: **$0.392 -> $0.031**.
-  - `codex` and `agy`: In-memory prefix cache (`ThreadCache`) with a concurrency
-    conflict guard that falls back to a fresh run rather than interleaving into
-    an in-flight thread or conversation.
-- **Tool calling & `tool_choice`**:
-  - Tool calls are emitted as `<tool_call>{...}</tool_call>` sentinels and
-    parsed into OpenAI `tool_calls` for the client to execute.
-  - `tool_choice` supports `none` (strips tools), `auto`, `required`, and
-    `{"type": "function", "function": {"name": "..."}}` (filters to the named
-    tool; returns `400` `invalid_tool_choice` if the name is missing or not in
-    `tools`).
-- **Reasoning effort**:
-  - `reasoning_effort` (or OpenRouter-style `reasoning.effort`) accepts `low`,
-    `medium`, `high`, `xhigh`, `max` on `claude` (`--effort`), `none`,
-    `minimal`, `low`, `medium`, `high`, `xhigh`, `max` on `codex`
-    (`-c model_reasoning_effort=...`), and `none`, `low`, `medium`, `high`,
-    `xhigh`, `max` on `agy` (`--effort`). Unsupported values for the routed
-    backend return `400` (`invalid_reasoning_effort`).
-- **Multimodal inputs**:
-  - `messages[].content[]` accepts base64 `data:` URLs (20 MiB decoded cap):
-    - `image_url` (`image/png`, `image/jpeg`, `image/webp`, `image/gif`):
-      forwarded natively to `claude` (`--input-format stream-json`) and `codex`
-      (per-request temp files via `-i`, cleaned up on drop); returns `400`
-      (`unsupported_modality`) on `agy`.
-    - `file`: inlines UTF-8 text files into `<file name="...">...</file>` on all
-      backends, sends PDFs natively to `claude`, and extracts PDF text via
-      `pdftotext` on `codex` and `agy`.
-    - Remote `http(s)://` media URLs, `input_audio`, `video_url`, `input_video`,
-      and unknown part types return `400` (`unsupported_modality`) instead of
-      being silently dropped.
-- **Status & Quota (`GET /status`, `POST /status/refresh`)**:
-  - Loopback-only endpoints (using the same optional Bearer token as `/v1/models`)
-    returning JSON with `port`, `max_concurrent`, per-backend installation,
-    login, active concurrency (`in_use`/`max_concurrent`), and 5h/weekly quota
-    windows for `claude`, `codex`, and `agy` (both `gemini` and `claude_gpt`
-    groups). `GET /status` and `GET /v1/models` are strictly read-only;
-    `POST /status/refresh` triggers an on-demand model and quota refresh.
-- **Model Aliases & Automatic Fallbacks (`GET /routing`, `PUT /routing`)**:
-  - Persisted at `<LLMPIPE_HOME>/routing.json` (`0600`) and hot-reloaded without
-    restarting the daemon. `aliases` maps custom names (advertised in
-    `/v1/models`) to target model strings; `fallbacks` maps exact models,
-    backend wildcards (`claude/*`, `codex/*`, `agy/*`), or `*` to ordered
-    fallback targets used on retryable failures (`backend_unavailable`,
-    `spawn_failed`, `write_failed`, `rate_limit_exceeded`, `unavailable`,
-    `upstream_error`) for both streaming and non-streaming requests.
-- **Diagnostic Response Headers**:
-  - `/v1/chat/completions` responses include `x-llmpipe-request-id` (matching
-    the completion `id` and log line), `x-llmpipe-backend`, `x-llmpipe-model`,
-    and `x-llmpipe-fallback-from` whenever a fallback target served the request.
+### Backends
 
-## Daemon, Auth & Maintenance
+| Prefix / Model | CLI | Auth & Isolation | Modalities |
+| --- | --- | --- | --- |
+| `claude/<model>` or bare (e.g. `claude-sonnet-5`, `sonnet`) | `claude` | `CLAUDE_CODE_OAUTH_TOKEN` in isolated `<LLMPIPE_HOME>/claude` | `text`, `image`, `file` (native PDF) |
+| `codex/<model>` (e.g. `codex/gpt-6.2-sol`) | `codex` | `CODEX_HOME="<LLMPIPE_HOME>/codex" codex login` | `text`, `image`, `file` (`pdftotext`) |
+| `agy/<model>` (e.g. `agy/gemini-4-carbon-medium`) | `agy` | `agy login` (`--project llmpipe`; writes `~/.gemini/config/agents/llmpipe.md`, removed on uninstall) | `text`, `file` (`pdftotext`) |
 
-Subcommands: `install` `uninstall` `start` `stop` `restart` `status` `clean`
-`reset` `serve`.
+- All backends are optional: missing CLIs return `501` for their prefix without affecting others. Set `LLMPIPE_SKIP_CLAUDE=1` to run with `codex`/`agy` only.
+- `/v1/models` advertises known models, aliases, context lengths, and supported parameters, but any unlisted model string is passed through to its routed CLI unchanged.
 
-- **Auth isolation**: Spawned `claude` runs with `~/.llmpipe/claude` and
-  `CLAUDE_CODE_OAUTH_TOKEN`, never touching your interactive `~/.claude` login
-  (whose refresh tokens are single-use). Spawned `agy` uses
-  `--project <LLMPIPE_AGY_PROJECT>` and writes a minimal agent prompt at
-  `~/.gemini/config/agents/llmpipe.md` (removed on uninstall). The service unit — a LaunchAgent plist
-  at `~/Library/LaunchAgents/dev.llmpipe.gateway.plist` on macOS, or a systemd
-  user unit at `~/.config/systemd/user/llmpipe.service` on Linux — stores the
-  token with mode `0600`. See [docs/AUTH.md](docs/AUTH.md) for details.
-- **`llmpipe clean`**: Truncates the log and sweeps cold session transcripts
-  older than `LLMPIPE_KEEP_SESSIONS_SECS` (default 24h).
-- **`llmpipe reset`**: Clears all session transcripts
-  (`~/.llmpipe/claude/projects`), isolated codex rollouts (`$CODEX_HOME/sessions`,
-  never `~/.codex`), `~/.llmpipe/cwd`, and truncates the log while preserving
-  logins, the service unit, and `~/.local/bin/llmpipe`.
-- **`llmpipe uninstall`**: Unregisters the service and deletes the unit, log,
-  `~/.llmpipe/claude`, isolated codex home (never `~/.codex`), `~/.llmpipe/cwd`,
-  `~/.gemini/config/agents/llmpipe.md`, and `~/.llmpipe` if empty. Note that
-  revoking a minted Claude OAuth token server-side is done at `claude.ai ->
-  Settings -> Claude Code -> revoke`.
+### Model Aliases & Automatic Fallbacks (`GET /routing`, `PUT /routing`)
+
+Edit live from **LLMPipeBar -> Settings -> Routing** or via HTTP (persisted atomically to `<LLMPIPE_HOME>/routing.json` with mode `0600`, hot-reloaded with zero restart):
+
+```bash
+curl -X PUT http://127.0.0.1:42069/routing \
+  -H 'content-type: application/json' \
+  -d '{
+    "aliases": {
+      "gpt-4o": "codex/gpt-6.2-sol"
+    },
+    "fallbacks": {
+      "claude/*": ["codex/gpt-6.2-sol", "agy/gemini-4-carbon-medium"]
+    }
+  }'
+```
+
+- **Fallback precedence:** exact resolved model -> exact requested name -> `<backend>/*` -> `*`.
+- **When fallback triggers:** only on pre-content retryable errors (`backend_unavailable`, `spawn_failed`, `write_failed`, `rate_limit_exceeded`, `invalid_api_key`, `unavailable`, `upstream_error`). Never retries on `400`, `agent_action_refused`, or mid-stream after content has been sent.
+
+### Diagnostic Response Headers
+
+Every `/v1/chat/completions` response includes clean observability headers without polluting OpenAI JSON or SSE streams:
+
+- `x-llmpipe-request-id` — matches the completion `id` and `llmpipe.log` entry
+- `x-llmpipe-backend` — backend that actually served the request (`claude`, `codex`, `agy`)
+- `x-llmpipe-model` — resolved model that served the request
+- `x-llmpipe-fallback-from` — present when a fallback target handled the request
+
+---
+
+## Endpoints & CLI Subcommands
+
+| Endpoint | Description |
+| --- | --- |
+| `POST /v1/chat/completions` | OpenAI-compatible chat completions (streaming & non-streaming, tools, multimodal, `reasoning_effort`) |
+| `GET /v1/models` | Advertised models & aliases (read-only, served from memory/disk cache) |
+| `GET /status` | Backend installation, login state, active concurrency, and cached 5h/weekly quota windows (read-only) |
+| `POST /status/refresh` | On-demand refresh of CLI model catalogs and quota windows |
+| `GET /routing` / `PUT /routing` | Read or atomically update model aliases and fallback chains |
+| `GET /healthz` | Lightweight liveness check (`ok`) |
+
+Daemon subcommands: `llmpipe serve | install | uninstall | start | stop | restart | status | clean | reset`.
 
 ### Environment Variables
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `LLMPIPE_HOME` | `~/.llmpipe` | Root data directory for `claude/`, `codex/`, `cwd/`, and `llmpipe.log` (can point to an external drive such as `/Volumes/SSD/llmpipe`; best set at install time) |
+| `LLMPIPE_HOME` | `~/.llmpipe` | Root data directory (`claude/`, `codex/`, `cwd/`, `models-cache.json`, `routing.json`, `llmpipe.log`); can point to an external drive |
 | `LLMPIPE_PORT` | `42069` | Localhost HTTP bind port |
-| `LLMPIPE_MAX_CONCURRENT` | `4` | Max concurrent requests per backend (isolated so one busy backend cannot starve others) |
-| `LLMPIPE_TOKEN` | *(unset)* | Optional Bearer auth token for `/v1/*` and `/status` |
+| `LLMPIPE_MAX_CONCURRENT` | `4` | Max concurrent requests per backend (`agy` is serialized to `1` to prevent CLI store deadlocks) |
+| `LLMPIPE_TOKEN` | *(unset)* | Optional Bearer auth token for `/v1/*`, `/status*`, and `/routing` |
 | `LLMPIPE_MODEL` | `sonnet` | Default model when request omits `model` |
-| `LLMPIPE_TIMEOUT_SECS` | `600` | Per-request timeout in seconds |
-| `LLMPIPE_KEEP_SESSIONS_SECS` | `86400` | Startup sweep cutoff for cold session transcripts |
-| `LLMPIPE_CWD` | `~/.llmpipe/cwd` | Dedicated empty working directory for spawned CLIs |
-| `LLMPIPE_CODEX_HOME` | `~/.llmpipe/codex` | Isolated `CODEX_HOME` for `codex/` models |
+| `LLMPIPE_TIMEOUT_SECS` | `600` | Total per-request timeout in seconds |
+| `LLMPIPE_KEEP_SESSIONS_SECS` | `86400` | Session transcript retention window for startup sweep and `llmpipe clean` |
+| `LLMPIPE_CWD` | `<LLMPIPE_HOME>/cwd` | Dedicated empty working directory for spawned CLIs |
+| `LLMPIPE_CODEX_HOME` | `<LLMPIPE_HOME>/codex` | Isolated `CODEX_HOME` for `codex/` models (personal `~/.codex` is refused) |
 | `LLMPIPE_AGY_PROJECT` | `llmpipe` | `--project` name isolating `agy/` conversations |
-| `LLMPIPE_SKIP_CLAUDE` | *(unset)* | Set to `1` to install and run without a Claude OAuth token (`codex`/`agy` only) |
+| `LLMPIPE_SKIP_CLAUDE` | *(unset)* | Set to `1` to run without a Claude OAuth token (`codex`/`agy` only) |
 
-## Design & Known Limits
-
-Each backend CLI is wrapped strictly as a model, not an agent: built-in tools are
-disabled, a framing prompt instructs the model that it cannot execute actions,
-and `codex`/`agy` parsers fail closed by killing the child process group and
-returning `agent_action_refused` on any unexpected tool/action event. All CLI
-outputs reduce to one shared `providers::Out` event stream.
-
-- `temperature`, `top_p`, `max_tokens`, `stop`, `seed`, `n`, `logprobs` have no
-  CLI equivalent and are ignored.
-- Sentinel-parsed tool calls buffer until the closing `</tool_call>` tag, so
-  tool call arguments do not stream incrementally.
-- ~1.3s process floor per request; each `claude` process is 200-400 MB of Node.
-- Upstream CLIs are unversioned contracts; all binary-specific integration is
-  isolated in `src/providers/claude.rs`, `src/providers/codex.rs`, and
-  `src/providers/agy.rs`.
-- Measurements and design rationale are documented in
-  [docs/FINDINGS.md](docs/FINDINGS.md).
-- Using a consumer subscription to back third-party agent frameworks may be a
-  grey area under provider terms of service; review your plan's terms before
-  relying on this.
+---
 
 ## Repository Layout
 
-- `src/` — Rust gateway (`main.rs`, `session.rs`, `service.rs`,
-  `src/providers/{claude,codex,agy}.rs`, `src/protocol/`)
-- `app/` — macOS SwiftUI menu bar app
-  (`app/Sources/LLMPipeBar/{App,Models,Controllers,Views}/`)
-- `scripts/` — `build-app.sh` and `build-dmg.sh`
-- `docs/` — [AUTH.md](docs/AUTH.md) and [FINDINGS.md](docs/FINDINGS.md)
-- `llmpipectl` — source-build install/update/uninstall helper
+```text
+llmpipe/
+├── src/
+│   ├── main.rs                      # CLI entrypoint, BackendSlots, State, Axum router
+│   ├── service.rs                   # launchd/systemd lifecycle, data root, log rotation, reset/uninstall
+│   ├── session.rs                   # Session caching & transcript sweeping
+│   ├── providers/                   # Model backends (add a provider = 1 file + 1 BackendSpec row)
+│   │   ├── mod.rs                   # Backend enum, BackendSpec, route(), ModelCache, Out, Proc
+│   │   ├── routing.rs               # Aliases, fallback chains, atomic routing.json store
+│   │   ├── claude.rs
+│   │   ├── codex.rs
+│   │   └── agy.rs
+│   └── protocol/                    # OpenAI wire protocol, multimodal, tool sentinels, framing
+│       ├── mod.rs
+│       ├── openai.rs
+│       ├── multimodal.rs
+│       ├── sentinel.rs
+│       └── transcript.rs
+├── app/                             # Native macOS SwiftUI Desktop & Menu Bar app (LLMPipeBar)
+│   └── Sources/LLMPipeBar/
+│       ├── App/                     # Entrypoint, single-instance guard, MenuBarExtra
+│       ├── Models/                  # Config, status, quota, alerts, routing types
+│       ├── Controllers/             # Gateway lifecycle, auth, polling, routing API
+│       └── Views/                   # MainWindow, Overview, Providers, Logs, Settings, SetupWizard
+├── scripts/                         # build-app.sh, build-dmg.sh
+├── docs/                            # AUTH.md, FINDINGS.md
+└── llmpipectl                       # Source-build install/update/uninstall helper
+```
+
+## Known Limits & Compliance
+
+- `temperature`, `top_p`, `max_tokens`, `stop`, `seed`, `n`, and `logprobs` have no CLI equivalent and are ignored (not advertised in `supported_parameters`).
+- Tool calls are parsed via `<tool_call>{...}</tool_call>` sentinels and buffer until the closing tag before emitting OpenAI `tool_calls`.
+- Each request incurs a ~1.3s CLI startup floor; each `claude` process uses ~200–400 MB of Node memory.
+- Upstream CLIs are unversioned contracts; all binary-specific integration is isolated under `src/providers/`. See [docs/AUTH.md](docs/AUTH.md) and [docs/FINDINGS.md](docs/FINDINGS.md) for architecture notes and measurements.
+- Routing consumer coding subscriptions through a local gateway for third-party clients may fall in a grey area under provider terms of service; review your plan's terms before relying on it.
 
 ## License
 

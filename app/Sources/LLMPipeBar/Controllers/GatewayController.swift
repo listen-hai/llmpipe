@@ -20,6 +20,9 @@ final class GatewayController: ObservableObject {
     @Published var codexSignedIn: Bool = false
     @Published var agySignedIn: Bool = false
     @Published var detectedCLIs: (claude: Bool, codex: Bool, agy: Bool) = (false, false, false)
+    @Published var routingConfig: RoutingConfig = .empty
+    @Published var isSavingRouting: Bool = false
+    @Published var hasLoadedRouting: Bool = false
 
     private static let lowQuotaAlertsKey = "llmpipe.lowQuotaAlertsEnabled"
 
@@ -35,6 +38,7 @@ final class GatewayController: ObservableObject {
     private var isPollError: Bool = false
     private var quotaAlertTracker = QuotaAlertTracker()
     private var didRequestNotificationAuth: Bool = false
+    private var routingGeneration: UInt64 = 0
 
     private var canUseNotifications: Bool {
         Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
@@ -268,19 +272,139 @@ final class GatewayController: ObservableObject {
                 }
                 clearPollErrorOnly()
                 handleQuotaAlerts(for: status)
+                if !hasLoadedRouting {
+                    await loadRouting()
+                }
             } else if http.statusCode == 401 || http.statusCode == 403 {
                 connectionState = .unauthorized
+                hasLoadedRouting = false
                 setPollError("Gateway rejected Bearer token (HTTP \(http.statusCode)).")
             } else if !(refreshQuotas && isRunning) {
                 connectionState = .stopped
+                hasLoadedRouting = false
             }
         } catch {
             guard generation == pollGeneration else { return }
             if !(refreshQuotas && isRunning) {
                 connectionState = .stopped
+                hasLoadedRouting = false
             }
         }
         lastUpdated = Date()
+    }
+
+    // MARK: - Routing Rules
+
+    func loadRouting() async {
+        guard let url = config.routingURL else { return }
+
+        routingGeneration &+= 1
+        let gen = routingGeneration
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 12
+        let token = config.token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard gen == routingGeneration else { return }
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                return
+            }
+            let decoded = try JSONDecoder().decode(RoutingConfig.self, from: data)
+            routingConfig = decoded
+            hasLoadedRouting = true
+        } catch {
+            // Silent failure on background/initial load
+        }
+    }
+
+    @discardableResult
+    func saveRouting(_ next: RoutingConfig) async -> Bool {
+        guard !isSavingRouting else { return false }
+        guard let url = config.routingURL else {
+            setCommandError("Invalid gateway routing URL.")
+            return false
+        }
+
+        routingGeneration &+= 1
+        isSavingRouting = true
+        defer { isSavingRouting = false }
+
+        let body: Data
+        do {
+            body = try JSONEncoder().encode(next)
+        } catch {
+            setCommandError("Failed to encode routing rules: \(error.localizedDescription)")
+            return false
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "PUT"
+        request.timeoutInterval = 12
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let token = config.token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        request.httpBody = body
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                setCommandError("Failed to save routing rules: invalid server response.")
+                return false
+            }
+
+            if http.statusCode == 200 {
+                if let decoded = try? JSONDecoder().decode(RoutingConfig.self, from: data) {
+                    routingConfig = decoded
+                } else {
+                    routingConfig = next
+                }
+                hasLoadedRouting = true
+                clearError()
+                showToast("Routing rules saved")
+                return true
+            }
+
+            let detail = Self.parseRoutingErrorMessage(from: data)
+            if http.statusCode == 400, let detail {
+                setCommandError(detail)
+            } else if let detail {
+                setCommandError("Failed to save routing rules (HTTP \(http.statusCode)): \(detail)")
+            } else {
+                setCommandError("Failed to save routing rules (HTTP \(http.statusCode)).")
+            }
+            return false
+        } catch {
+            setCommandError("Failed to save routing rules: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    private static func parseRoutingErrorMessage(from data: Data) -> String? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        if let err = json["error"] as? [String: Any],
+           let msg = err["message"] as? String {
+            let trimmed = msg.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        if let msg = json["error"] as? String {
+            let trimmed = msg.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        if let msg = json["message"] as? String {
+            let trimmed = msg.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return nil
     }
 
     // MARK: - Plist Load & Save

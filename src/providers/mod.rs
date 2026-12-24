@@ -14,6 +14,7 @@
 pub mod agy;
 pub mod claude;
 pub mod codex;
+pub mod routing;
 
 use crate::protocol::multimodal;
 use crate::State;
@@ -77,6 +78,7 @@ pub struct ModelInfo {
 pub struct BackendSpec {
     pub id: &'static str,
     pub default_context: u64,
+    pub supported_parameters: &'static [&'static str],
     pub input_modalities: &'static [&'static str],
     pub supports_native_pdf: bool,
     pub reasoning_efforts: &'static [&'static str],
@@ -94,6 +96,7 @@ impl BackendSpec {
 const CLAUDE_SPEC: BackendSpec = BackendSpec {
     id: "claude",
     default_context: 200_000,
+    supported_parameters: &["tools", "tool_choice", "stream", "reasoning_effort"],
     input_modalities: &["text", "image", "file"],
     supports_native_pdf: true,
     reasoning_efforts: &["low", "medium", "high", "xhigh", "max"],
@@ -110,6 +113,7 @@ const CLAUDE_SPEC: BackendSpec = BackendSpec {
 const CODEX_SPEC: BackendSpec = BackendSpec {
     id: "codex",
     default_context: 272_000,
+    supported_parameters: &["tools", "tool_choice", "stream", "reasoning_effort"],
     input_modalities: &["text", "image", "file"],
     supports_native_pdf: false,
     reasoning_efforts: &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
@@ -125,6 +129,7 @@ const CODEX_SPEC: BackendSpec = BackendSpec {
 const AGY_SPEC: BackendSpec = BackendSpec {
     id: "agy",
     default_context: 1_000_000,
+    supported_parameters: &["tools", "tool_choice", "stream", "reasoning_effort"],
     input_modalities: &["text", "file"],
     supports_native_pdf: false,
     reasoning_efforts: &["none", "low", "medium", "high", "xhigh", "max"],
@@ -614,6 +619,7 @@ mod tests {
             let spec = b.spec();
             assert!(ids.insert(spec.id), "duplicate backend id: {}", spec.id);
             assert!(spec.default_context > 0);
+            assert!(!spec.supported_parameters.is_empty());
             assert!(!spec.input_modalities.is_empty());
             assert!(!spec.reasoning_efforts.is_empty());
             assert!(!spec.default_models.is_empty());

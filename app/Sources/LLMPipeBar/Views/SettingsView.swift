@@ -45,8 +45,35 @@ struct SettingsView: View {
     @State private var tokenText: String = ""
     @State private var showToken: Bool = false
     @State private var activeAlert: DestructiveAlert?
+    @State private var newAliasFrom: String = ""
+    @State private var newAliasTo: String = ""
+    @State private var newFallbackSource: String = ""
+    @State private var newFallbackTargets: String = ""
 
     private static let settingsLabelWidth: CGFloat = 128
+
+    private var canEditRouting: Bool {
+        controller.isRunning && controller.hasLoadedRouting && !controller.isSavingRouting
+    }
+
+    private var canAddAlias: Bool {
+        canEditRouting
+            && !newAliasFrom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !newAliasTo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var parsedNewFallbackTargets: [String] {
+        newFallbackTargets
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    private var canAddFallback: Bool {
+        canEditRouting
+            && !newFallbackSource.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !parsedNewFallbackTargets.isEmpty
+    }
 
     private static func normalizedDataDir(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -137,6 +164,9 @@ struct SettingsView: View {
                     .calmCard()
                 }
 
+                // Routing Section
+                routingSection
+
                 // Behavior Section
                 VStack(alignment: .leading, spacing: 8) {
                     sectionHeader("BEHAVIOR")
@@ -202,6 +232,9 @@ struct SettingsView: View {
         .onAppear {
             controller.loadConfig()
             syncDraftFromConfig()
+            if controller.isRunning {
+                Task { await controller.loadRouting() }
+            }
         }
         .alert(item: $activeAlert) { alert in
             switch alert {
@@ -224,6 +257,213 @@ struct SettingsView: View {
                     secondaryButton: .cancel()
                 )
             }
+        }
+    }
+
+    private var routingSection: some View {
+        let sortedAliases = controller.routingConfig.aliases.keys.sorted()
+        let sortedFallbacks = controller.routingConfig.fallbacks.keys.sorted()
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                sectionHeader("ROUTING")
+                Spacer()
+                if controller.isSavingRouting {
+                    ProgressView()
+                        .controlSize(.small)
+                        .scaleEffect(0.75)
+                } else if !controller.isRunning {
+                    Text("Start the gateway to edit routing rules")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                } else if !controller.hasLoadedRouting {
+                    Text("Loading routing rules...")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 12) {
+                // Model Aliases
+                VStack(alignment: .leading, spacing: 7) {
+                    Text("Model Aliases")
+                        .font(.callout.weight(.medium))
+
+                    if !sortedAliases.isEmpty {
+                        VStack(spacing: 4) {
+                            ForEach(sortedAliases, id: \.self) { alias in
+                                if let target = controller.routingConfig.aliases[alias] {
+                                    routingRuleRow(source: alias, target: target, helpText: "Remove alias") {
+                                        removeAlias(alias)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        TextField("From", text: $newAliasFrom)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(.caption, design: .monospaced))
+                            .disabled(!canEditRouting)
+                            .onSubmit { addAlias() }
+
+                        Text("→")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+
+                        TextField("To", text: $newAliasTo)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(.caption, design: .monospaced))
+                            .disabled(!canEditRouting)
+                            .onSubmit { addAlias() }
+
+                        Button("Add") {
+                            addAlias()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!canAddAlias)
+                    }
+                }
+
+                Divider().opacity(0.45)
+
+                // Fallback Chains
+                VStack(alignment: .leading, spacing: 7) {
+                    Text("Fallback Chains")
+                        .font(.callout.weight(.medium))
+
+                    if !sortedFallbacks.isEmpty {
+                        VStack(spacing: 4) {
+                            ForEach(sortedFallbacks, id: \.self) { source in
+                                if let targets = controller.routingConfig.fallbacks[source] {
+                                    routingRuleRow(
+                                        source: source,
+                                        target: targets.joined(separator: ", "),
+                                        helpText: "Remove fallback"
+                                    ) {
+                                        removeFallback(source)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        TextField("When", text: $newFallbackSource)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(.caption, design: .monospaced))
+                            .disabled(!canEditRouting)
+                            .onSubmit { addFallback() }
+
+                        Text("→")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+
+                        TextField("Fallback(s) (comma-separated)", text: $newFallbackTargets)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(.caption, design: .monospaced))
+                            .disabled(!canEditRouting)
+                            .onSubmit { addFallback() }
+
+                        Button("Add") {
+                            addFallback()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!canAddFallback)
+                    }
+                }
+            }
+            .calmCard()
+        }
+    }
+
+    private func routingRuleRow(
+        source: String,
+        target: String,
+        helpText: String,
+        onDelete: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 6) {
+            Text(source)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundColor(.primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            Text("→")
+                .font(.caption)
+                .foregroundColor(.secondary)
+
+            Text(target)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 4)
+
+            Button(action: onDelete) {
+                Image(systemName: "minus.circle")
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .disabled(!canEditRouting)
+            .help(helpText)
+        }
+        .padding(.vertical, 4)
+        .padding(.horizontal, 8)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+    }
+
+    private func addAlias() {
+        let from = newAliasFrom.trimmingCharacters(in: .whitespacesAndNewlines)
+        let to = newAliasTo.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard canEditRouting, !from.isEmpty, !to.isEmpty else { return }
+
+        var next = controller.routingConfig
+        next.aliases[from] = to
+        Task {
+            if await controller.saveRouting(next) {
+                newAliasFrom = ""
+                newAliasTo = ""
+            }
+        }
+    }
+
+    private func removeAlias(_ alias: String) {
+        guard canEditRouting else { return }
+        var next = controller.routingConfig
+        next.aliases.removeValue(forKey: alias)
+        Task {
+            await controller.saveRouting(next)
+        }
+    }
+
+    private func addFallback() {
+        let source = newFallbackSource.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targets = parsedNewFallbackTargets
+        guard canEditRouting, !source.isEmpty, !targets.isEmpty else { return }
+
+        var next = controller.routingConfig
+        next.fallbacks[source] = targets
+        Task {
+            if await controller.saveRouting(next) {
+                newFallbackSource = ""
+                newFallbackTargets = ""
+            }
+        }
+    }
+
+    private func removeFallback(_ source: String) {
+        guard canEditRouting else { return }
+        var next = controller.routingConfig
+        next.fallbacks.removeValue(forKey: source)
+        Task {
+            await controller.saveRouting(next)
         }
     }
 

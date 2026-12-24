@@ -799,6 +799,10 @@ pub fn uninstall() -> Result<(), String> {
         if std::fs::remove_file(&models_cache).is_ok() {
             println!("removed {models_cache}");
         }
+        let routing_cfg = format!("{root}/routing.json");
+        if std::fs::remove_file(&routing_cfg).is_ok() {
+            println!("removed {routing_cfg}");
+        }
     } else {
         println!("skipped recursive cleanup under {root} (missing {ROOT_MARKER})");
     }

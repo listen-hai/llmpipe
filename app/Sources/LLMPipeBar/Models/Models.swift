@@ -314,6 +314,30 @@ struct GatewayConfig: Equatable, Sendable {
     var statusRefreshURL: URL? {
         URL(string: "http://127.0.0.1:\(port)/status/refresh")
     }
+
+    var routingURL: URL? {
+        URL(string: "http://127.0.0.1:\(port)/routing")
+    }
+}
+
+// MARK: - Routing Configuration
+
+struct RoutingConfig: Equatable, Codable, Sendable {
+    var aliases: [String: String]
+    var fallbacks: [String: [String]]
+
+    static let empty = RoutingConfig(aliases: [:], fallbacks: [:])
+
+    init(aliases: [String: String] = [:], fallbacks: [String: [String]] = [:]) {
+        self.aliases = aliases
+        self.fallbacks = fallbacks
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.aliases = try container.decodeIfPresent([String: String].self, forKey: .aliases) ?? [:]
+        self.fallbacks = try container.decodeIfPresent([String: [String]].self, forKey: .fallbacks) ?? [:]
+    }
 }
 
 enum ConnectionState: Equatable, Sendable {

@@ -61,6 +61,8 @@ pub struct State {
     pub agy: Option<agy::AgyEnv>,
     /// Unified on-disk + in-memory cache of discovered models across all backends.
     pub model_cache: ModelCache,
+    /// On-disk + in-memory model aliases and fallback chains (`<LLMPIPE_HOME>/routing.json`).
+    pub routing: providers::routing::RoutingStore,
     /// Latest parsed quota JSON observed from `claude` responses.
     pub claude_quota: std::sync::Mutex<Option<serde_json::Value>>,
     /// Cached `agy usage` output for `/status`, populated on demand (`POST /status/refresh`).
@@ -105,7 +107,7 @@ fn usage() {
   clean       trim the log and drop transcripts older than a day
   reset       clear all session transcripts, codex rollouts, cwd and log (keeps logins & service)
 
-endpoints: /v1/chat/completions  /v1/models  /status  /status/refresh  /healthz
+endpoints: /v1/chat/completions  /v1/models  /status  /status/refresh  /routing  /healthz
 
 env: LLMPIPE_HOME LLMPIPE_PORT LLMPIPE_MAX_CONCURRENT LLMPIPE_TOKEN LLMPIPE_CWD
      LLMPIPE_TIMEOUT_SECS LLMPIPE_MODEL LLMPIPE_KEEP_SESSIONS_SECS
@@ -152,9 +154,9 @@ async fn serve() {
     let port = env_port();
     let cwd = work_dir();
 
-    let model_cache = ModelCache::load(
-        std::path::PathBuf::from(service::effective_data_dir()).join("models-cache.json"),
-    );
+    let data_root = std::path::PathBuf::from(service::effective_data_dir());
+    let model_cache = ModelCache::load(data_root.join("models-cache.json"));
+    let routing = providers::routing::RoutingStore::load(data_root.join("routing.json"));
 
     let claude_enabled = !service::skip_claude();
     if claude_enabled {
@@ -215,6 +217,7 @@ async fn serve() {
         codex,
         agy,
         model_cache,
+        routing,
         claude_quota: std::sync::Mutex::new(None),
         agy_quota_cache: tokio::sync::Mutex::new(None),
         refresh_lock: tokio::sync::Mutex::new(()),
@@ -225,6 +228,7 @@ async fn serve() {
         .route("/v1/models", get(openai::models))
         .route("/status", get(openai::status))
         .route("/status/refresh", post(openai::status_refresh))
+        .route("/routing", get(openai::get_routing).put(openai::put_routing))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             openai::require_auth,

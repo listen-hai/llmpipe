@@ -120,6 +120,18 @@ curl http://127.0.0.1:42069/v1/chat/completions \
     windows for `claude`, `codex`, and `agy` (both `gemini` and `claude_gpt`
     groups). `GET /status` and `GET /v1/models` are strictly read-only;
     `POST /status/refresh` triggers an on-demand model and quota refresh.
+- **Model Aliases & Automatic Fallbacks (`GET /routing`, `PUT /routing`)**:
+  - Persisted at `<LLMPIPE_HOME>/routing.json` (`0600`) and hot-reloaded without
+    restarting the daemon. `aliases` maps custom names (advertised in
+    `/v1/models`) to target model strings; `fallbacks` maps exact models,
+    backend wildcards (`claude/*`, `codex/*`, `agy/*`), or `*` to ordered
+    fallback targets used on retryable failures (`backend_unavailable`,
+    `spawn_failed`, `write_failed`, `rate_limit_exceeded`, `unavailable`,
+    `upstream_error`) for both streaming and non-streaming requests.
+- **Diagnostic Response Headers**:
+  - `/v1/chat/completions` responses include `x-llmpipe-request-id` (matching
+    the completion `id` and log line), `x-llmpipe-backend`, `x-llmpipe-model`,
+    and `x-llmpipe-fallback-from` whenever a fallback target served the request.
 
 ## Daemon, Auth & Maintenance
 

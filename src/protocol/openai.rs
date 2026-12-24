@@ -106,13 +106,18 @@ fn is_loopback_host(h: &str) -> bool {
     matches!(name.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1")
 }
 
-fn model_entry(id: &str, context_length: u64, input_modalities: &[&str]) -> Value {
+fn model_entry(
+    id: &str,
+    context_length: u64,
+    supported_parameters: &[&str],
+    input_modalities: &[&str],
+) -> Value {
     json!({
         "id": id,
         "object": "model",
         "owned_by": "llmpipe",
         "context_length": context_length,
-        "supported_parameters": ["tools", "tool_choice", "stream", "reasoning_effort"],
+        "supported_parameters": supported_parameters,
         "architecture": {
             "input_modalities": input_modalities,
         },
@@ -121,6 +126,42 @@ fn model_entry(id: &str, context_length: u64, input_modalities: &[&str]) -> Valu
             "completion": "0",
         },
     })
+}
+
+fn backend_enabled(state: &State, b: Backend) -> bool {
+    match b {
+        Backend::Claude => state.claude_enabled,
+        Backend::Codex => state.codex.is_some(),
+        Backend::Agy => state.agy.is_some(),
+    }
+}
+
+fn append_alias_models(
+    data: &mut Vec<Value>,
+    seen: &mut std::collections::HashSet<String>,
+    routing: &providers::routing::RoutingConfig,
+    is_enabled: impl Fn(Backend) -> bool,
+) {
+    for alias in routing.aliases.keys() {
+        if seen.contains(alias) {
+            continue;
+        }
+        let target = routing.resolve_alias(alias);
+        let Ok((backend, _)) = providers::route(target) else {
+            continue;
+        };
+        if !is_enabled(backend) {
+            continue;
+        }
+        let spec = backend.spec();
+        seen.insert(alias.clone());
+        data.push(model_entry(
+            alias,
+            backend.default_context_for(target),
+            spec.supported_parameters,
+            spec.input_modalities,
+        ));
+    }
 }
 
 /// On-demand refresh of discovered models and `agy` quota across enabled
@@ -175,37 +216,67 @@ pub async fn models(St(state): St<Arc<State>>) -> Response {
     // seed, n and logprobs have no CLI equivalent, so we advertise their absence
     // instead of silently ignoring them.
     let mut data: Vec<Value> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for &b in Backend::ALL {
-        let enabled = match b {
-            Backend::Claude => state.claude_enabled,
-            Backend::Codex => state.codex.is_some(),
-            Backend::Agy => state.agy.is_some(),
-        };
-        if !enabled {
+        if !backend_enabled(&state, b) {
             continue;
         }
         let spec = b.spec();
         let cached = state.model_cache.get(b).await;
         if cached.is_empty() {
-            data.extend(spec.default_models.iter().map(|id| {
-                model_entry(id, b.default_context_for(id), spec.input_modalities)
-            }));
+            for &id in spec.default_models {
+                seen.insert(id.to_string());
+                data.push(model_entry(
+                    id,
+                    b.default_context_for(id),
+                    spec.supported_parameters,
+                    spec.input_modalities,
+                ));
+            }
         } else {
-            data.extend(cached.iter().map(|m| {
-                model_entry(
+            for m in &cached {
+                seen.insert(m.id.clone());
+                data.push(model_entry(
                     &m.id,
                     m.context_length.unwrap_or_else(|| b.default_context_for(&m.id)),
+                    spec.supported_parameters,
                     spec.input_modalities,
-                )
-            }));
+                ));
+            }
         }
     }
+
+    let routing = state.routing.snapshot().await;
+    append_alias_models(&mut data, &mut seen, &routing, |b| backend_enabled(&state, b));
 
     Json(json!({
         "object": "list",
         "data": data,
     }))
     .into_response()
+}
+
+pub async fn get_routing(St(state): St<Arc<State>>) -> Response {
+    Json(state.routing.snapshot().await).into_response()
+}
+
+pub async fn put_routing(
+    St(state): St<Arc<State>>,
+    body: Result<Json<providers::routing::RoutingConfig>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Json(next) = match body {
+        Ok(b) => b,
+        Err(e) => return err(StatusCode::BAD_REQUEST, &e.body_text(), "invalid_request"),
+    };
+    match state.routing.replace(next.clone()).await {
+        Ok(()) => Json(next).into_response(),
+        Err(providers::routing::ReplaceError::Invalid(msg)) => {
+            err(StatusCode::BAD_REQUEST, &msg, "invalid_routing_config")
+        }
+        Err(providers::routing::ReplaceError::Persist(msg)) => {
+            err(StatusCode::INTERNAL_SERVER_ERROR, &msg, "routing_persist_failed")
+        }
+    }
 }
 
 pub async fn status(St(state): St<Arc<State>>) -> Response {
@@ -300,7 +371,7 @@ fn err_type(code: &str) -> &'static str {
         "rate_limit_exceeded" => "rate_limit_error",
         "invalid_api_key" => "authentication_error",
         "upstream_error" | "spawn_failed" | "write_failed" | "timeout" | "backend_unavailable"
-        | "agent_action_refused" | "unavailable" => "server_error",
+        | "agent_action_refused" | "unavailable" | "routing_persist_failed" => "server_error",
         "forbidden_host" => "permission_error",
         _ => "invalid_request_error",
     }
@@ -312,6 +383,44 @@ fn err(status: StatusCode, msg: &str, code: &str) -> Response {
 
 fn sse_err(msg: &str, code: &str) -> String {
     json!({"error": {"message": msg, "type": err_type(code), "code": code}}).to_string()
+}
+
+fn is_fallback_code(code: &str) -> bool {
+    matches!(
+        code,
+        "backend_unavailable"
+            | "invalid_api_key"
+            | "spawn_failed"
+            | "write_failed"
+            | "rate_limit_exceeded"
+            | "unavailable"
+            | "upstream_error"
+    )
+}
+
+fn attach_diag_headers(
+    resp: &mut Response,
+    request_id: &str,
+    backend: Backend,
+    resolved_model: &str,
+    fallback_from: Option<&str>,
+) {
+    let headers = resp.headers_mut();
+    if let Ok(v) = axum::http::HeaderValue::from_str(request_id) {
+        headers.insert("x-llmpipe-request-id", v);
+    }
+    headers.insert(
+        "x-llmpipe-backend",
+        axum::http::HeaderValue::from_static(backend.spec().id),
+    );
+    if let Ok(v) = axum::http::HeaderValue::from_str(resolved_model) {
+        headers.insert("x-llmpipe-model", v);
+    }
+    if let Some(from) = fallback_from {
+        if let Ok(v) = axum::http::HeaderValue::from_str(from) {
+            headers.insert("x-llmpipe-fallback-from", v);
+        }
+    }
 }
 
 pub async fn chat(
@@ -339,79 +448,336 @@ pub async fn chat(
     // plain text — the tool loop then just stops, with no error anywhere.
     let declared: Vec<String> = tools.iter().filter_map(tool_name).collect();
     let requested_model = resolve_model(body.get("model").and_then(Value::as_str), default_model());
-    let (backend, model) = match providers::route(requested_model) {
-        Ok((Backend::Claude, _)) if !state.claude_enabled => {
-            return err(StatusCode::NOT_IMPLEMENTED, "claude is disabled", "backend_unavailable")
-        }
-        Ok((Backend::Claude, m)) => (Backend::Claude, map_model(m)),
-        Ok((Backend::Codex, _)) if state.codex.is_none() => {
-            return err(StatusCode::NOT_IMPLEMENTED, "codex is not installed", "backend_unavailable")
-        }
-        Ok((Backend::Codex, m)) => (Backend::Codex, m),
-        Ok((Backend::Agy, _)) if state.agy.is_none() => {
-            return err(StatusCode::NOT_IMPLEMENTED, "agy is not installed", "backend_unavailable")
-        }
-        Ok((Backend::Agy, m)) => (Backend::Agy, m),
-        Err(m) => return err(StatusCode::BAD_REQUEST, &m, "model_not_found"),
-    };
-    let effort = match parse_reasoning_effort(&body, backend) {
-        Ok(e) => e,
-        Err(m) => return err(StatusCode::BAD_REQUEST, &m, "invalid_reasoning_effort"),
-    };
     let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let include_usage = wants_stream_usage(&body);
-    let prep_started = std::time::Instant::now();
-    let prepared = match multimodal::prepare(messages, backend).await {
-        Ok(p) => p,
-        Err((m, code)) => {
-            log_request(requested_model, streaming, StatusCode::BAD_REQUEST.as_u16(), prep_started.elapsed(), None, Some(code));
-            return err(StatusCode::BAD_REQUEST, &m, code);
-        }
-    };
-    let Ok(permit) = state.slots.for_backend(backend).acquire_owned().await else {
-        return err(StatusCode::SERVICE_UNAVAILABLE, "shutting down", "unavailable");
-    };
-    let started = std::time::Instant::now();
+    let request_id = response_id();
 
-    let (mut child, prompt) = match backend.spawn(model, messages, &prepared, &tools, effort, &state) {
-        Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
-            let msg = e.to_string();
-            let code = invalid_input_code(&msg);
-            log_request(requested_model, streaming, StatusCode::BAD_REQUEST.as_u16(), started.elapsed(), None, Some(code));
-            return err(StatusCode::BAD_REQUEST, &msg, code);
+    let routing = state.routing.snapshot().await;
+    let candidates = routing.candidates(requested_model);
+    let primary_target = candidates[0].clone();
+    let request_started = std::time::Instant::now();
+    let mut last_fallback_resp: Option<Response> = None;
+
+    for (idx, candidate) in candidates.iter().enumerate() {
+        let has_more = idx + 1 < candidates.len();
+        let fallback_from = (idx > 0).then_some(primary_target.as_str());
+
+        let (backend, model) = match providers::route(candidate) {
+            Ok((Backend::Claude, _)) if !state.claude_enabled => {
+                if has_more {
+                    continue;
+                }
+                if let Some(prev) = last_fallback_resp {
+                    return prev;
+                }
+                let mut resp = err(StatusCode::NOT_IMPLEMENTED, "claude is disabled", "backend_unavailable");
+                attach_diag_headers(&mut resp, &request_id, Backend::Claude, candidate, fallback_from);
+                return resp;
+            }
+            Ok((Backend::Claude, m)) => (Backend::Claude, map_model(m)),
+            Ok((Backend::Codex, _)) if state.codex.is_none() => {
+                if has_more {
+                    continue;
+                }
+                if let Some(prev) = last_fallback_resp {
+                    return prev;
+                }
+                let mut resp = err(StatusCode::NOT_IMPLEMENTED, "codex is not installed", "backend_unavailable");
+                attach_diag_headers(&mut resp, &request_id, Backend::Codex, candidate, fallback_from);
+                return resp;
+            }
+            Ok((Backend::Codex, m)) => (Backend::Codex, m),
+            Ok((Backend::Agy, _)) if state.agy.is_none() => {
+                if has_more {
+                    continue;
+                }
+                if let Some(prev) = last_fallback_resp {
+                    return prev;
+                }
+                let mut resp = err(StatusCode::NOT_IMPLEMENTED, "agy is not installed", "backend_unavailable");
+                attach_diag_headers(&mut resp, &request_id, Backend::Agy, candidate, fallback_from);
+                return resp;
+            }
+            Ok((Backend::Agy, m)) => (Backend::Agy, m),
+            Err(m) => {
+                if let Some(prev) = last_fallback_resp {
+                    return prev;
+                }
+                return err(StatusCode::BAD_REQUEST, &m, "model_not_found");
+            }
+        };
+
+        let effort = match parse_reasoning_effort(&body, backend) {
+            Ok(e) => e,
+            Err(m) if idx == 0 => {
+                let mut resp = err(StatusCode::BAD_REQUEST, &m, "invalid_reasoning_effort");
+                attach_diag_headers(&mut resp, &request_id, backend, candidate, None);
+                return resp;
+            }
+            Err(_) => None,
+        };
+
+        let prepared = match multimodal::prepare(messages, backend).await {
+            Ok(p) => p,
+            Err((m, code)) => {
+                if idx > 0 && code == "unsupported_modality" {
+                    if has_more {
+                        continue;
+                    }
+                    if let Some(prev) = last_fallback_resp {
+                        return prev;
+                    }
+                }
+                log_request(&request_id, candidate, streaming, StatusCode::BAD_REQUEST.as_u16(), request_started.elapsed(), None, Some(code));
+                let mut resp = err(StatusCode::BAD_REQUEST, &m, code);
+                attach_diag_headers(&mut resp, &request_id, backend, candidate, fallback_from);
+                return resp;
+            }
+        };
+
+        let remaining = state.timeout.saturating_sub(request_started.elapsed());
+        let permit = match tokio::time::timeout(
+            remaining,
+            state.slots.for_backend(backend).acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => {
+                let mut resp = err(StatusCode::SERVICE_UNAVAILABLE, "shutting down", "unavailable");
+                attach_diag_headers(&mut resp, &request_id, backend, candidate, fallback_from);
+                if has_more {
+                    last_fallback_resp = Some(resp);
+                    continue;
+                }
+                return resp;
+            }
+            Err(_) => {
+                let m = format!("timed out after {}s", state.timeout.as_secs());
+                log_request(&request_id, candidate, streaming, StatusCode::GATEWAY_TIMEOUT.as_u16(), request_started.elapsed(), None, Some("timeout"));
+                let mut resp = err(StatusCode::GATEWAY_TIMEOUT, &m, "timeout");
+                attach_diag_headers(&mut resp, &request_id, backend, candidate, fallback_from);
+                return resp;
+            }
+        };
+
+        let (mut child, prompt) = match backend.spawn(model, messages, &prepared, &tools, effort, &state) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+                let msg = e.to_string();
+                let code = invalid_input_code(&msg);
+                log_request(&request_id, candidate, streaming, StatusCode::BAD_REQUEST.as_u16(), request_started.elapsed(), None, Some(code));
+                if idx > 0 {
+                    if has_more {
+                        drop(permit);
+                        continue;
+                    }
+                    if let Some(prev) = last_fallback_resp {
+                        return prev;
+                    }
+                }
+                let mut resp = err(StatusCode::BAD_REQUEST, &msg, code);
+                attach_diag_headers(&mut resp, &request_id, backend, candidate, fallback_from);
+                return resp;
+            }
+            Err(e) => {
+                log_request(&request_id, candidate, streaming, StatusCode::BAD_GATEWAY.as_u16(), request_started.elapsed(), None, Some("spawn_failed"));
+                let mut resp = err(StatusCode::BAD_GATEWAY, &format!("spawn failed: {e}"), "spawn_failed");
+                attach_diag_headers(&mut resp, &request_id, backend, candidate, fallback_from);
+                if has_more {
+                    last_fallback_resp = Some(resp);
+                    drop(permit);
+                    continue;
+                }
+                return resp;
+            }
+        };
+        let remaining = state.timeout.saturating_sub(request_started.elapsed());
+        match tokio::time::timeout(remaining, providers::feed(&mut child.child, &prompt)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                log_request(&request_id, candidate, streaming, StatusCode::BAD_GATEWAY.as_u16(), request_started.elapsed(), None, Some("write_failed"));
+                let mut resp = err(StatusCode::BAD_GATEWAY, &format!("write failed: {e}"), "write_failed");
+                attach_diag_headers(&mut resp, &request_id, backend, candidate, fallback_from);
+                if has_more {
+                    last_fallback_resp = Some(resp);
+                    drop(child);
+                    drop(permit);
+                    continue;
+                }
+                return resp;
+            }
+            Err(_) => {
+                let m = format!("timed out after {}s", state.timeout.as_secs());
+                log_request(&request_id, candidate, streaming, StatusCode::GATEWAY_TIMEOUT.as_u16(), request_started.elapsed(), None, Some("timeout"));
+                let mut resp = err(StatusCode::GATEWAY_TIMEOUT, &m, "timeout");
+                attach_diag_headers(&mut resp, &request_id, backend, candidate, fallback_from);
+                return resp;
+            }
         }
-        Err(e) => {
-            log_request(requested_model, streaming, StatusCode::BAD_GATEWAY.as_u16(), started.elapsed(), None, Some("spawn_failed"));
-            return err(StatusCode::BAD_GATEWAY, &format!("spawn failed: {e}"), "spawn_failed");
+
+        // Take the pipes here, eagerly: the SSE generator body does not run until
+        // the first poll, and anything left owned by it can be dropped first.
+        let out = child.child.stdout.take().expect("piped");
+        let mut reader = Reader {
+            lines: BufReader::new(out).lines(),
+            backend,
+            queue: Default::default(),
+            started: request_started,
+            deadline: state.timeout,
+        };
+        let errs = drain(child.child.stderr.take(), streaming);
+        let response_model = requested_model.to_string();
+
+        if !streaming {
+            let (mut resp, err_code) = collect(
+                child,
+                reader,
+                errs,
+                permit,
+                declared.clone(),
+                request_id.clone(),
+                response_model,
+                candidate.to_string(),
+                state.clone(),
+            )
+            .await;
+            attach_diag_headers(&mut resp, &request_id, backend, candidate, fallback_from);
+            if let Some(code) = err_code {
+                if has_more && is_fallback_code(code) {
+                    last_fallback_resp = Some(resp);
+                    continue;
+                }
+            }
+            return resp;
         }
-    };
-    let remaining = state.timeout.saturating_sub(started.elapsed());
-    match tokio::time::timeout(remaining, providers::feed(&mut child.child, &prompt)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            log_request(requested_model, streaming, StatusCode::BAD_GATEWAY.as_u16(), started.elapsed(), None, Some("write_failed"));
-            return err(StatusCode::BAD_GATEWAY, &format!("write failed: {e}"), "write_failed");
+
+        if !has_more {
+            let mut resp = Sse::new(stream(
+                child,
+                reader,
+                errs,
+                permit,
+                declared,
+                request_id.clone(),
+                response_model,
+                candidate.to_string(),
+                include_usage,
+                None,
+                None,
+                state,
+            ))
+            .into_response();
+            attach_diag_headers(&mut resp, &request_id, backend, candidate, fallback_from);
+            return resp;
         }
-        Err(_) => {
-            let m = format!("timed out after {}s", state.timeout.as_secs());
-            log_request(requested_model, streaming, StatusCode::GATEWAY_TIMEOUT.as_u16(), started.elapsed(), None, Some("timeout"));
-            return err(StatusCode::GATEWAY_TIMEOUT, &m, "timeout");
+
+        // Streaming with fallback available: peek until the first content or
+        // terminal event so retryable startup/rate-limit errors can transparently
+        // switch to the next candidate before committing SSE headers. Cap the
+        // pre-SSE peek at 15s so high-effort reasoning models commit and stream
+        // immediately rather than triggering client TTFB timeouts.
+        let mut errs = Some(errs);
+        let mut prefetched_out: Option<Out> = None;
+        let mut prefetched_usage: Option<Value> = None;
+        let mut prefetched_quota: Option<String> = None;
+        let mut fallback_retry: Option<Response> = None;
+        let mut terminal_err: Option<Response> = None;
+
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                match reader.next(&mut child).await {
+                    Step::Out(Out::Quota(q)) => {
+                        record_claude_quota(&state, &q);
+                        prefetched_quota = Some(q);
+                    }
+                    Step::Out(Out::Usage(u)) => {
+                        prefetched_usage = Some(u);
+                    }
+                    Step::Out(o @ (Out::Text(_) | Out::Done)) => {
+                        prefetched_out = Some(o);
+                        break;
+                    }
+                    Step::Out(Out::Failed(m)) => {
+                        let code = classify(&m);
+                        let status = status_for_code(code);
+                        log_request(&request_id, candidate, true, status.as_u16(), reader.started.elapsed(), extract_usage(prefetched_usage.as_ref()), Some(code));
+                        let mut resp = with_quota(err(status, &m, code), prefetched_quota);
+                        attach_diag_headers(&mut resp, &request_id, backend, candidate, fallback_from);
+                        if is_fallback_code(code) {
+                            fallback_retry = Some(resp);
+                        } else {
+                            terminal_err = Some(resp);
+                        }
+                        break;
+                    }
+                    Step::Out(Out::Refused(kind)) => {
+                        child.kill();
+                        log_request(&request_id, candidate, true, StatusCode::BAD_GATEWAY.as_u16(), reader.started.elapsed(), extract_usage(prefetched_usage.as_ref()), Some("agent_action_refused"));
+                        let mut resp = with_quota(err(StatusCode::BAD_GATEWAY, &refusal(&kind), "agent_action_refused"), prefetched_quota);
+                        attach_diag_headers(&mut resp, &request_id, backend, candidate, fallback_from);
+                        terminal_err = Some(resp);
+                        break;
+                    }
+                    Step::TimedOut => {
+                        let m = format!("timed out after {}s", reader.deadline.as_secs());
+                        log_request(&request_id, candidate, true, StatusCode::GATEWAY_TIMEOUT.as_u16(), reader.started.elapsed(), extract_usage(prefetched_usage.as_ref()), Some("timeout"));
+                        let mut resp = with_quota(err(StatusCode::GATEWAY_TIMEOUT, &m, "timeout"), prefetched_quota);
+                        attach_diag_headers(&mut resp, &request_id, backend, candidate, fallback_from);
+                        terminal_err = Some(resp);
+                        break;
+                    }
+                    Step::Eof => {
+                        let m = last_words(errs.take().expect("errs available")).await;
+                        let code = classify(&m);
+                        let status = status_for_code(code);
+                        log_request(&request_id, candidate, true, status.as_u16(), reader.started.elapsed(), extract_usage(prefetched_usage.as_ref()), Some(code));
+                        let mut resp = with_quota(err(status, &m, code), prefetched_quota);
+                        attach_diag_headers(&mut resp, &request_id, backend, candidate, fallback_from);
+                        if is_fallback_code(code) {
+                            fallback_retry = Some(resp);
+                        } else {
+                            terminal_err = Some(resp);
+                        }
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+
+        if let Some(resp) = fallback_retry {
+            last_fallback_resp = Some(resp);
+            drop(child);
+            drop(permit);
+            continue;
         }
+        if let Some(resp) = terminal_err {
+            return resp;
+        }
+
+        let mut resp = Sse::new(stream(
+            child,
+            reader,
+            errs.take().expect("errs available"),
+            permit,
+            declared,
+            request_id.clone(),
+            response_model,
+            candidate.to_string(),
+            include_usage,
+            prefetched_out,
+            prefetched_usage,
+            state,
+        ))
+        .into_response();
+        attach_diag_headers(&mut resp, &request_id, backend, candidate, fallback_from);
+        return resp;
     }
 
-    // Take the pipes here, eagerly: the SSE generator body does not run until
-    // the first poll, and anything left owned by it can be dropped first.
-    let out = child.child.stdout.take().expect("piped");
-    let reader = Reader { lines: BufReader::new(out).lines(), backend, queue: Default::default(),
-        started, deadline: state.timeout };
-    let errs = drain(child.child.stderr.take(), streaming);
-    let response_model = requested_model.to_string();
-    if streaming {
-        Sse::new(stream(child, reader, errs, permit, declared, response_model, include_usage, state)).into_response()
-    } else {
-        collect(child, reader, errs, permit, declared, response_model, state).await
-    }
+    last_fallback_resp.unwrap_or_else(|| {
+        err(StatusCode::BAD_GATEWAY, "no routing candidates available", "upstream_error")
+    })
 }
 
 fn wants_stream_usage(body: &Value) -> bool {
@@ -587,6 +953,7 @@ static REQUEST_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 /// Emit one compact metadata-only line per `/v1/chat/completions` request
 /// (never prompts, responses, or tokens) and periodically check log rotation.
 fn log_request(
+    request_id: &str,
     model: &str,
     streaming: bool,
     status: u16,
@@ -595,8 +962,9 @@ fn log_request(
     err_code: Option<&str>,
 ) {
     let mut line = format!(
-        "[{}] {} stream={} status={} ms={}",
+        "[{}] id={} {} stream={} status={} ms={}",
         utc_hms(),
+        request_id,
         model,
         streaming,
         status,
@@ -735,8 +1103,12 @@ fn stream(
     errs: tokio::task::JoinHandle<String>,
     permit: tokio::sync::OwnedSemaphorePermit,
     declared: Vec<String>,
+    id: String,
     model: String,
+    log_model: String,
     include_usage: bool,
+    mut prefetched: Option<Out>,
+    prefetched_usage: Option<Value>,
     state: Arc<State>,
 ) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
     async_stream::stream! {
@@ -748,20 +1120,23 @@ fn stream(
         let mut delivered_tool_calls: Vec<Value> = Vec::new();
         let mut ended = false;
         let mut fail_code: Option<&'static str> = None;
-        let mut last_usage: Option<(u64, u64)> = None;
-        let mut pending_usage: Option<Value> = None;
+        let mut last_usage: Option<(u64, u64)> = extract_usage(prefetched_usage.as_ref());
+        let mut pending_usage: Option<Value> = prefetched_usage;
         let mut refused = None;
         let mut timed_out = false;
-        let id = response_id();
         // OpenAI's first chunk announces the role; clients that build the
         // message incrementally expect it before any content.
         yield Ok(Event::default().data(chunk(&id, &model, json!({"role": "assistant", "content": ""}), None)));
 
         loop {
-            let o = match rd.next(&mut child).await {
-                Step::Out(o) => o,
-                Step::TimedOut => { timed_out = true; break }
-                Step::Eof => break,
+            let o = if let Some(first) = prefetched.take() {
+                first
+            } else {
+                match rd.next(&mut child).await {
+                    Step::Out(o) => o,
+                    Step::TimedOut => { timed_out = true; break }
+                    Step::Eof => break,
+                }
             };
             match o {
                 Out::Text(text) => {
@@ -826,21 +1201,21 @@ fn stream(
         // Only clean completions flush remaining text, commit the session, and
         // emit a finish_reason chunk; error paths emit their error and [DONE].
         if let Some(kind) = refused {
-            log_request(&model, true, StatusCode::BAD_GATEWAY.as_u16(), rd.started.elapsed(), last_usage, Some("agent_action_refused"));
+            log_request(&id, &log_model, true, StatusCode::BAD_GATEWAY.as_u16(), rd.started.elapsed(), last_usage, Some("agent_action_refused"));
             yield Ok(Event::default().data(sse_err(&refusal(&kind), "agent_action_refused")));
         } else if timed_out {
-            log_request(&model, true, StatusCode::GATEWAY_TIMEOUT.as_u16(), rd.started.elapsed(), last_usage, Some("timeout"));
+            log_request(&id, &log_model, true, StatusCode::GATEWAY_TIMEOUT.as_u16(), rd.started.elapsed(), last_usage, Some("timeout"));
             let m = format!("timed out after {}s", rd.deadline.as_secs());
             yield Ok(Event::default().data(sse_err(&m, "timeout")));
         } else if let Some(code) = fail_code {
             let status = status_for_code(code);
-            log_request(&model, true, status.as_u16(), rd.started.elapsed(), last_usage, Some(code));
+            log_request(&id, &log_model, true, status.as_u16(), rd.started.elapsed(), last_usage, Some(code));
             // Error event already emitted above.
         } else if !ended {
             let m = last_words(errs).await;
             let code = classify(&m);
             let status = status_for_code(code);
-            log_request(&model, true, status.as_u16(), rd.started.elapsed(), last_usage, Some(code));
+            log_request(&id, &log_model, true, status.as_u16(), rd.started.elapsed(), last_usage, Some(code));
             yield Ok(Event::default().data(sse_err(&m, code)));
         } else {
             if let Some(sentinel::Event::Text(t)) = sent.finish() {
@@ -850,7 +1225,7 @@ fn stream(
             let assistant_msg = build_assistant_message(&delivered_content, &delivered_tool_calls);
             child.commit_session(assistant_msg.as_ref());
             let finish = if calls > 0 { "tool_calls" } else { "stop" };
-            log_request(&model, true, StatusCode::OK.as_u16(), rd.started.elapsed(), last_usage, None);
+            log_request(&id, &log_model, true, StatusCode::OK.as_u16(), rd.started.elapsed(), last_usage, None);
             yield Ok(Event::default().data(chunk(&id, &model, json!({}), Some(finish))));
             if include_usage {
                 if let Some(u) = pending_usage {
@@ -869,15 +1244,18 @@ fn stream(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn collect(
     mut child: Proc,
     mut rd: Reader,
     errs: tokio::task::JoinHandle<String>,
     permit: tokio::sync::OwnedSemaphorePermit,
     declared: Vec<String>,
+    id: String,
     model: String,
+    log_model: String,
     state: Arc<State>,
-) -> Response {
+) -> (Response, Option<&'static str>) {
     let _permit = permit;
     let mut ended = false;
     let mut quota: Option<String> = None;
@@ -901,8 +1279,8 @@ async fn collect(
             Step::Out(Out::Failed(m)) => { ended = true; cli_err = Some(m); break }
             Step::Out(Out::Refused(kind)) => {
                 child.kill();
-                log_request(&model, false, StatusCode::BAD_GATEWAY.as_u16(), rd.started.elapsed(), extract_usage(usage.as_ref()), Some("agent_action_refused"));
-                return with_quota(err(StatusCode::BAD_GATEWAY, &refusal(&kind), "agent_action_refused"), quota);
+                log_request(&id, &log_model, false, StatusCode::BAD_GATEWAY.as_u16(), rd.started.elapsed(), extract_usage(usage.as_ref()), Some("agent_action_refused"));
+                return (with_quota(err(StatusCode::BAD_GATEWAY, &refusal(&kind), "agent_action_refused"), quota), Some("agent_action_refused"));
             }
             Step::TimedOut => { timed_out = true; break }
             Step::Eof => break,
@@ -911,15 +1289,15 @@ async fn collect(
     if let Some(m) = cli_err {
         let code = classify(&m);
         let status = status_for_code(code);
-        log_request(&model, false, status.as_u16(), rd.started.elapsed(), extract_usage(usage.as_ref()), Some(code));
-        return with_quota(err(status, &m, code), quota);
+        log_request(&id, &log_model, false, status.as_u16(), rd.started.elapsed(), extract_usage(usage.as_ref()), Some(code));
+        return (with_quota(err(status, &m, code), quota), Some(code));
     }
     if timed_out {
         // Say who gave up. Blaming the CLI for a deadline we set sends the
         // client looking in the wrong place.
         let m = format!("timed out after {}s", rd.deadline.as_secs());
-        log_request(&model, false, StatusCode::GATEWAY_TIMEOUT.as_u16(), rd.started.elapsed(), extract_usage(usage.as_ref()), Some("timeout"));
-        return with_quota(err(StatusCode::GATEWAY_TIMEOUT, &m, "timeout"), quota);
+        log_request(&id, &log_model, false, StatusCode::GATEWAY_TIMEOUT.as_u16(), rd.started.elapsed(), extract_usage(usage.as_ref()), Some("timeout"));
+        return (with_quota(err(StatusCode::GATEWAY_TIMEOUT, &m, "timeout"), quota), Some("timeout"));
     }
     // No terminal event means the CLI died before answering. Both CLIs exit 0
     // in such cases, so the exit status cannot be trusted either. Returning 200
@@ -929,8 +1307,8 @@ async fn collect(
         let m = last_words(errs).await;
         let code = classify(&m);
         let status = status_for_code(code);
-        log_request(&model, false, status.as_u16(), rd.started.elapsed(), extract_usage(usage.as_ref()), Some(code));
-        return with_quota(err(status, &m, code), quota);
+        log_request(&id, &log_model, false, status.as_u16(), rd.started.elapsed(), extract_usage(usage.as_ref()), Some(code));
+        return (with_quota(err(status, &m, code), quota), Some(code));
     }
 
     let mut sent = sentinel::Sentinel::default();
@@ -957,15 +1335,22 @@ async fn collect(
     };
     let logged_usage = extract_usage(usage.as_ref());
     let usage = usage.unwrap_or_else(|| json!({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}));
-    log_request(&model, false, StatusCode::OK.as_u16(), rd.started.elapsed(), logged_usage, None);
-    with_quota(Json(json!({
-        "id": response_id(),
-        "object": "chat.completion",
-        "created": now(),
-        "model": model,
-        "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
-        "usage": usage,
-    })).into_response(), quota)
+    log_request(&id, &log_model, false, StatusCode::OK.as_u16(), rd.started.elapsed(), logged_usage, None);
+    (
+        with_quota(
+            Json(json!({
+                "id": id,
+                "object": "chat.completion",
+                "created": now(),
+                "model": model,
+                "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
+                "usage": usage,
+            }))
+            .into_response(),
+            quota,
+        ),
+        None,
+    )
 }
 
 /// Subscription quota is a utilization ratio over rolling windows, not a token
@@ -1104,7 +1489,12 @@ mod tests {
 
     #[test]
     fn model_entry_has_openrouter_metadata() {
-        let entry = model_entry("codex/gpt-6.2-sol", 500_000, &["text", "image", "file"]);
+        let entry = model_entry(
+            "codex/gpt-6.2-sol",
+            500_000,
+            Backend::Codex.spec().supported_parameters,
+            &["text", "image", "file"],
+        );
         assert_eq!(entry["id"], "codex/gpt-6.2-sol");
         assert_eq!(entry["object"], "model");
         assert_eq!(entry["owned_by"], "llmpipe");
@@ -1116,10 +1506,82 @@ mod tests {
         let agy_entry = model_entry(
             "agy/gemini-4-neon-high",
             Backend::Agy.default_context_for("agy/gemini-4-neon-high"),
+            Backend::Agy.spec().supported_parameters,
             Backend::Agy.spec().input_modalities,
         );
         assert_eq!(agy_entry["context_length"], 1_000_000);
         assert_eq!(agy_entry["architecture"]["input_modalities"], json!(["text", "file"]));
+    }
+
+    #[test]
+    fn fallback_codes_exclude_non_retryable_errors() {
+        for retryable in [
+            "backend_unavailable",
+            "invalid_api_key",
+            "spawn_failed",
+            "write_failed",
+            "rate_limit_exceeded",
+            "unavailable",
+            "upstream_error",
+        ] {
+            assert!(is_fallback_code(retryable), "expected fallback for `{retryable}`");
+        }
+        for fatal in [
+            "agent_action_refused",
+            "context_length_exceeded",
+            "invalid_request",
+            "unsupported_modality",
+            "timeout",
+        ] {
+            assert!(!is_fallback_code(fatal), "expected no fallback for `{fatal}`");
+        }
+    }
+
+    #[test]
+    fn diag_headers_attach_with_and_without_fallback() {
+        let mut primary = StatusCode::OK.into_response();
+        attach_diag_headers(&mut primary, "chatcmpl-abc", Backend::Claude, "claude-sonnet-5", None);
+        assert_eq!(primary.headers().get("x-llmpipe-request-id").unwrap(), "chatcmpl-abc");
+        assert_eq!(primary.headers().get("x-llmpipe-backend").unwrap(), "claude");
+        assert_eq!(primary.headers().get("x-llmpipe-model").unwrap(), "claude-sonnet-5");
+        assert!(primary.headers().get("x-llmpipe-fallback-from").is_none());
+
+        let mut fallback = StatusCode::OK.into_response();
+        attach_diag_headers(
+            &mut fallback,
+            "chatcmpl-def",
+            Backend::Codex,
+            "codex/gpt-6.2-sol",
+            Some("claude-opus-5"),
+        );
+        assert_eq!(fallback.headers().get("x-llmpipe-request-id").unwrap(), "chatcmpl-def");
+        assert_eq!(fallback.headers().get("x-llmpipe-backend").unwrap(), "codex");
+        assert_eq!(fallback.headers().get("x-llmpipe-model").unwrap(), "codex/gpt-6.2-sol");
+        assert_eq!(fallback.headers().get("x-llmpipe-fallback-from").unwrap(), "claude-opus-5");
+    }
+
+    #[test]
+    fn alias_advertisement_respects_enabled_backends_and_deduplicates() {
+        let mut routing = providers::routing::RoutingConfig::default();
+        routing.aliases.insert("fast".into(), "claude-haiku-4-5".into());
+        routing.aliases.insert("gemini-big".into(), "agy/gemini-4-neon-medium".into());
+        routing.aliases.insert("codex-best".into(), "codex/gpt-6.2-sol".into());
+        // Duplicate of an already-listed model ID should not be emitted twice.
+        routing.aliases.insert("claude-sonnet-5".into(), "claude-opus-5".into());
+
+        let mut data = Vec::new();
+        let mut seen = std::collections::HashSet::from(["claude-sonnet-5".to_string()]);
+        append_alias_models(&mut data, &mut seen, &routing, |b| b != Backend::Codex);
+
+        let ids: Vec<&str> = data.iter().filter_map(|v| v["id"].as_str()).collect();
+        assert_eq!(ids, vec!["fast", "gemini-big"]);
+
+        assert_eq!(data[0]["context_length"], 200_000);
+        assert_eq!(data[0]["architecture"]["input_modalities"], json!(["text", "image", "file"]));
+        assert_eq!(data[0]["supported_parameters"], json!(["tools", "tool_choice", "stream", "reasoning_effort"]));
+
+        assert_eq!(data[1]["context_length"], 1_000_000);
+        assert_eq!(data[1]["architecture"]["input_modalities"], json!(["text", "file"]));
     }
 
     /// A context overflow that says "limit" must not be retryable — the client

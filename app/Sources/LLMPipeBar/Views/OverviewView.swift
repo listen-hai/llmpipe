@@ -97,12 +97,6 @@ struct OverviewView: View {
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                             .disabled(controller.isBusy)
-
-                            Button("Logs") {
-                                selectedTab = .logs
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
                         }
                     }
 

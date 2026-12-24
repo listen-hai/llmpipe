@@ -17,13 +17,13 @@
 
 `llmpipe` turns your already-authenticated coding-agent CLIs (`claude`, `codex`, `agy`) into a single local OpenAI-compatible HTTP endpoint (`http://127.0.0.1:42069/v1`) with a native macOS Desktop & Menu Bar app (`LLMPipeBar`).
 
-Point any OpenAI-compatible chat app or agent framework (ChatWise, Hermes, Open WebUI, Pi, Vercel AI SDK, OpenAI SDKs) at `llmpipe` and switch providers OpenRouter-style via `<backend>/<model>` — spending your existing CLI subscriptions instead of paying per token again.
+Point any OpenAI-compatible chat app or agent framework (Open WebUI, Hermes, Pi, Vercel AI SDK, OpenAI SDKs) at `llmpipe` and switch providers OpenRouter-style via `<backend>/<model>` — spending your existing CLI subscriptions instead of paying per token again.
 
 > **When not to use `llmpipe`:** If you already pay per token via official API keys, call provider APIs directly. Direct APIs are faster and semantically lossless. `llmpipe` exists strictly to route local tools through CLI subscriptions you already pay for.
 
 ```mermaid
 flowchart LR
-    C["OpenAI / OpenRouter Client<br/>(ChatWise, Hermes, SDKs)"] -->|POST /v1/chat/completions| G["llmpipe (127.0.0.1:42069)<br/>Aliases · Fallbacks · Fail-Closed"]
+    C["OpenAI / OpenRouter Client<br/>(Open WebUI, Hermes, SDKs)"] -->|POST /v1/chat/completions| G["llmpipe (127.0.0.1:42069)<br/>Aliases · Fallbacks · Fail-Closed"]
     G -->|"claude/* or bare"| CL["claude CLI<br/>(isolated ~/.llmpipe/claude)"]
     G -->|"codex/*"| CX["codex CLI<br/>(isolated ~/.llmpipe/codex)"]
     G -->|"agy/*"| AG["agy CLI<br/>(--project llmpipe)"]

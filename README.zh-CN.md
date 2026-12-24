@@ -17,13 +17,13 @@
 
 `llmpipe` 把本机已登录的编程代理 CLI（`claude`、`codex`、`agy`）封装成一个统一的本地 OpenAI 兼容 HTTP 端点（`http://127.0.0.1:42069/v1`），并附带原生 macOS 桌面与菜单栏应用（`LLMPipeBar`）。
 
-任何兼容 OpenAI 的聊天客户端或 Agent 框架（ChatWise、Hermes、Open WebUI、Pi、Vercel AI SDK、OpenAI SDK）都可以直接连到 `llmpipe`，像 OpenRouter 一样用 `<backend>/<model>` 切换模型，直接消耗已有的 CLI 订阅额度，而不用再按 token 付 API 费用。
+任何兼容 OpenAI 的聊天客户端或 Agent 框架（Open WebUI、Hermes、Pi、Vercel AI SDK、OpenAI SDK）都可以直接连到 `llmpipe`，像 OpenRouter 一样用 `<backend>/<model>` 切换模型，直接消耗已有的 CLI 订阅额度，而不用再按 token 付 API 费用。
 
 > **什么时候不需要 `llmpipe`：** 如果你本来就打算按 token 买官方 API Key，请直接调官方 API——直连更快、参数语义零损耗。`llmpipe` 只为一件事存在：让本地工具复用你已经付费的 CLI 订阅。
 
 ```mermaid
 flowchart LR
-    C["OpenAI / OpenRouter 客户端<br/>(ChatWise, Hermes, SDK)"] -->|POST /v1/chat/completions| G["llmpipe (127.0.0.1:42069)<br/>模型别名 · 自动回退 · Fail-Closed"]
+    C["OpenAI / OpenRouter 客户端<br/>(Open WebUI, Hermes, SDK)"] -->|POST /v1/chat/completions| G["llmpipe (127.0.0.1:42069)<br/>模型别名 · 自动回退 · Fail-Closed"]
     G -->|"claude/* 或无前缀"| CL["claude CLI<br/>(独立 ~/.llmpipe/claude)"]
     G -->|"codex/*"| CX["codex CLI<br/>(独立 ~/.llmpipe/codex)"]
     G -->|"agy/*"| AG["agy CLI<br/>(--project llmpipe)"]

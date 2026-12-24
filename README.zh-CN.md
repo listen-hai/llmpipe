@@ -204,7 +204,6 @@ llmpipe/
 │       ├── Controllers/             # 生命周期、认证、轮询与路由 API 控制层
 │       └── Views/                   # 主窗口、总览、Providers、实时日志、设置、引导向导
 ├── scripts/                         # build-app.sh、build-dmg.sh
-├── docs/                            # AUTH.md、FINDINGS.md
 └── llmpipectl                       # 源码构建安装/更新/卸载脚本
 ```
 
@@ -213,7 +212,7 @@ llmpipe/
 - `temperature`、`top_p`、`max_tokens`、`stop`、`seed`、`n`、`logprobs` 在底层 CLI 中无对应参数，会被忽略（也不会在 `supported_parameters` 中谎报支持）。
 - 工具调用通过 `<tool_call>{...}</tool_call>` 哨兵解析，需缓存至闭合标签后输出 OpenAI `tool_calls`，参数不逐字流式吐出。
 - 每次请求约有 ~1.3s 的进程启动开销；单个 `claude` 进程约占 200–400 MB 内存。
-- 上游 CLI 属于非版本化契约，所有 CLI 适配细节均隔离在 `src/providers/` 内；更多设计依据与实测数据见 [docs/AUTH.md](docs/AUTH.md) 与 [docs/FINDINGS.md](docs/FINDINGS.md)。
+- 上游 CLI 属于非版本化契约，所有 CLI 适配细节均隔离在 `src/providers/` 内。
 - 将个人消费级订阅通过本地网关提供给第三方客户端可能处于部分服务商条款的灰色地带，请在评估自身账号条款后再使用。
 
 ## 开源协议

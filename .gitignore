@@ -4,6 +4,7 @@ dist/
 .DS_Store
 OAUTH_TOKEN
 
-# research notes, kept out of the repo
+# research notes and local docs, kept out of the repo
 BACKENDS.md
 COMPLIANCE.md
+docs/

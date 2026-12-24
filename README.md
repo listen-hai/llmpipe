@@ -204,7 +204,6 @@ llmpipe/
 │       ├── Controllers/             # Gateway lifecycle, auth, polling, routing API
 │       └── Views/                   # MainWindow, Overview, Providers, Logs, Settings, SetupWizard
 ├── scripts/                         # build-app.sh, build-dmg.sh
-├── docs/                            # AUTH.md, FINDINGS.md
 └── llmpipectl                       # Source-build install/update/uninstall helper
 ```
 
@@ -213,7 +212,7 @@ llmpipe/
 - `temperature`, `top_p`, `max_tokens`, `stop`, `seed`, `n`, and `logprobs` have no CLI equivalent and are ignored (not advertised in `supported_parameters`).
 - Tool calls are parsed via `<tool_call>{...}</tool_call>` sentinels and buffer until the closing tag before emitting OpenAI `tool_calls`.
 - Each request incurs a ~1.3s CLI startup floor; each `claude` process uses ~200–400 MB of Node memory.
-- Upstream CLIs are unversioned contracts; all binary-specific integration is isolated under `src/providers/`. See [docs/AUTH.md](docs/AUTH.md) and [docs/FINDINGS.md](docs/FINDINGS.md) for architecture notes and measurements.
+- Upstream CLIs are unversioned contracts; all binary-specific integration is isolated under `src/providers/`.
 - Routing consumer coding subscriptions through a local gateway for third-party clients may fall in a grey area under provider terms of service; review your plan's terms before relying on it.
 
 ## License

@@ -9,6 +9,8 @@
 [![Rust](https://img.shields.io/badge/rust-1.87%2B-orange.svg)](Cargo.toml)
 [![macOS](https://img.shields.io/badge/macOS-13%2B%20Apple%20Silicon-black.svg)](https://github.com/listen-hai/llmpipe/releases)
 
+**English** · [简体中文](README.zh-CN.md)
+
 </div>
 
 ---

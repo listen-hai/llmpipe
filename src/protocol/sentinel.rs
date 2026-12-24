@@ -5,9 +5,10 @@
 //! ` "Osaka", "unit": "c"}}\n</tool_call>`), so we buffer from the open tag
 //! until the close tag before deciding text-vs-call.
 
-/// Matched as a prefix, not a whole tag: prior turns are rendered back with an
-/// `id=` attribute, so the model sees that form and reproduces it. Requiring the
-/// bare tag made those calls parse as plain text and silently end the tool loop.
+/// Tag prefix for `<tool_call>` and `<tool_call id="...">` (prior turns are
+/// rendered back with an `id=` attribute, so the model can reproduce that form).
+/// Must be followed immediately by `>` or ASCII whitespace so unrelated tags
+/// like `<tool_calls>` pass through as plain text.
 const OPEN: &str = "<tool_call";
 const CLOSE: &str = "</tool_call>";
 
@@ -38,10 +39,25 @@ impl Sentinel {
             } else {
                 match self.buf.find(OPEN) {
                     Some(i) => {
+                        let after = i + OPEN.len();
+                        let Some(&next) = self.buf.as_bytes().get(after) else {
+                            // Need one more byte to tell `<tool_call>` / `<tool_call ...>`
+                            // apart from unrelated tags like `<tool_calls>`.
+                            if i > 0 {
+                                out.push(Event::Text(self.buf.drain(..i).collect::<String>()));
+                            }
+                            break;
+                        };
+                        if next != b'>' && !next.is_ascii_whitespace() {
+                            // Not a `<tool_call>` tag (e.g. `<tool_calls>`): emit through
+                            // the prefix as plain text and keep scanning the rest.
+                            out.push(Event::Text(self.buf.drain(..after).collect::<String>()));
+                            continue;
+                        }
                         // Skip whatever attributes follow the tag name. The '>'
                         // may not have arrived yet, so wait rather than treating
                         // a split tag as text.
-                        let Some(gt) = self.buf[i..].find('>') else {
+                        let Some(gt) = self.buf[after..].find('>') else {
                             if i > 0 {
                                 out.push(Event::Text(self.buf.drain(..i).collect::<String>()));
                             }
@@ -50,7 +66,7 @@ impl Sentinel {
                         if i > 0 {
                             out.push(Event::Text(self.buf[..i].to_string()));
                         }
-                        self.buf.drain(..i + gt + 1);
+                        self.buf.drain(..after + gt + 1);
                         self.in_call = true;
                     }
                     None => {
@@ -159,6 +175,33 @@ mod tests {
     fn multibyte_tail_is_safe() {
         // partial_tail must not slice inside a UTF-8 sequence.
         assert_eq!(run(&["日本語"]), vec![Event::Text("日本語".into())]);
+    }
+
+    #[test]
+    fn similar_tag_names_pass_through_as_plain_text() {
+        let joined = |chunks: &[&str]| -> String {
+            let evs = run(chunks);
+            assert!(
+                evs.iter().all(|e| matches!(e, Event::Text(_))),
+                "unexpected tool call in {evs:?}"
+            );
+            evs.into_iter()
+                .map(|e| match e {
+                    Event::Text(t) => t,
+                    Event::Call(_) => unreachable!(),
+                })
+                .collect()
+        };
+        assert_eq!(joined(&["<tool_calls>foo</tool_calls>"]), "<tool_calls>foo</tool_calls>");
+        assert_eq!(joined(&["<tool_call", "s>foo</tool_calls>"]), "<tool_calls>foo</tool_calls>");
+        assert_eq!(
+            run(&["<tool_calls>foo</tool_calls> <tool_call>{\"a\":1}</tool_call>"]),
+            vec![
+                Event::Text("<tool_call".into()),
+                Event::Text("s>foo</tool_calls> ".into()),
+                Event::Call("{\"a\":1}".into()),
+            ]
+        );
     }
 }
 

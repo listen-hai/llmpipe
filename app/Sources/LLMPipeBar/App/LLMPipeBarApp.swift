@@ -160,11 +160,13 @@ struct LLMPipeBarApp: App {
     }
 
     private var menuBarIcon: some View {
-        if appDelegate.openMainWindow == nil {
-            registerOpenMainWindow()
-        }
-        return Image(nsImage: MenuBarGlyph.image(isRunning: controller.isRunning, severity: controller.worstQuotaSeverity))
+        Image(nsImage: MenuBarGlyph.image(isRunning: controller.isRunning, severity: controller.worstQuotaSeverity))
             .accessibilityLabel(menuBarAccessibilityLabel)
+            .onAppear {
+                if appDelegate.openMainWindow == nil {
+                    registerOpenMainWindow()
+                }
+            }
     }
 
     private var menuBarAccessibilityLabel: String {

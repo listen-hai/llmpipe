@@ -19,8 +19,10 @@ struct ProvidersView: View {
                         .font(.title3.weight(.semibold))
                     Spacer()
                     Button {
-                        controller.refreshNow()
-                        Task { await controller.refreshProviderAuthStatus() }
+                        Task {
+                            await controller.refreshStatus(refreshQuotas: true)
+                            await controller.refreshProviderAuthStatus()
+                        }
                     } label: {
                         Label("Refresh", systemImage: "arrow.clockwise")
                     }
@@ -144,20 +146,8 @@ struct ProvidersView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer()
-                    if connected {
-                        Button("Sign in in Browser") {
-                            Task { await controller.signInCodex() }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(controller.signingInProvider != nil || !installed)
-                    } else {
-                        Button("Sign in in Browser") {
-                            Task { await controller.signInCodex() }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(controller.signingInProvider != nil || !installed)
+                    signInButton(connected: connected, installed: installed) {
+                        Task { await controller.signInCodex() }
                     }
                 }
             }
@@ -205,25 +195,30 @@ struct ProvidersView: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
                     Spacer()
-                    if connected {
-                        Button("Sign in in Browser") {
-                            Task { await controller.signInAgy() }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(controller.signingInProvider != nil || !installed)
-                    } else {
-                        Button("Sign in in Browser") {
-                            Task { await controller.signInAgy() }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(controller.signingInProvider != nil || !installed)
+                    signInButton(connected: connected, installed: installed) {
+                        Task { await controller.signInAgy() }
                     }
                 }
             }
         }
         .calmCard()
+    }
+
+    @ViewBuilder
+    private func signInButton(connected: Bool, installed: Bool, action: @escaping () -> Void) -> some View {
+        let label = connected ? "Re-sign in" : "Sign in in Browser"
+        let disabled = controller.signingInProvider != nil || !installed
+        if connected {
+            Button(label, action: action)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(disabled)
+        } else {
+            Button(label, action: action)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(disabled)
+        }
     }
 
     private func providerStatusPill(_ state: ProviderPillState) -> some View {

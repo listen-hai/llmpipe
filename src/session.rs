@@ -219,7 +219,7 @@ fn fingerprint(messages: &[Value], tools: &[Value], model: &str) -> String {
 /// the other out), and `uninstall` can remove the whole directory. The CLI
 /// creates it on first run.
 pub fn config_dir() -> String {
-    format!("{}/claude", crate::service::data_dir())
+    format!("{}/claude", crate::service::effective_data_dir())
 }
 
 /// Claude Code stores transcripts at
@@ -302,9 +302,42 @@ fn exists(cwd: &str, sid: &str) -> bool {
     transcript(cwd, sid).exists()
 }
 
-fn claude_completed() -> &'static Mutex<HashMap<String, String>> {
-    static CLAUDE_COMPLETED: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-    CLAUDE_COMPLETED.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+struct ClaudeCompletedCache {
+    next_seq: u64,
+    entries: HashMap<String, (u64, String)>,
+}
+
+impl ClaudeCompletedCache {
+    fn get(&self, fp: &str) -> Option<String> {
+        self.entries.get(fp).map(|(_, sid)| sid.clone())
+    }
+
+    #[cfg(test)]
+    fn remove(&mut self, fp: &str) {
+        self.entries.remove(fp);
+    }
+
+    fn insert(&mut self, fp: String, sid: String, max_entries: usize) {
+        if !self.entries.contains_key(&fp) && self.entries.len() >= max_entries {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (seq, _))| *seq)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.entries.insert(fp, (seq, sid));
+    }
+}
+
+fn claude_completed() -> &'static Mutex<ClaudeCompletedCache> {
+    static CLAUDE_COMPLETED: OnceLock<Mutex<ClaudeCompletedCache>> = OnceLock::new();
+    CLAUDE_COMPLETED.get_or_init(|| Mutex::new(ClaudeCompletedCache::default()))
 }
 
 fn plan_rendered_with_state(
@@ -331,7 +364,7 @@ fn plan_rendered_with_state(
         let completed_fp = finalize_completed_fp(fingerprint_state(&raw_messages[..k], tools, model));
         let mapped = {
             let map = claude_completed().lock().unwrap_or_else(|e| e.into_inner());
-            map.get(&completed_fp).cloned()
+            map.get(&completed_fp)
         };
         let parent = match mapped {
             Some(mapped_sid) if exists(cwd, &mapped_sid) => mapped_sid,
@@ -394,12 +427,7 @@ impl Drop for ClaudeSidGuard {
                 let _ = std::fs::copy(&src, &dst);
             }
             let mut map = claude_completed().lock().unwrap_or_else(|e| e.into_inner());
-            if !map.contains_key(completed_fp) && map.len() >= MAX_CACHED_THREADS {
-                if let Some(evict) = map.keys().next().cloned() {
-                    map.remove(&evict);
-                }
-            }
-            map.insert(completed_fp.clone(), self.sid.clone());
+            map.insert(completed_fp.clone(), self.sid.clone(), MAX_CACHED_THREADS);
         }
         let mut reserved = reserved_claude_sids().lock().unwrap_or_else(|e| e.into_inner());
         reserved.remove(&self.sid);
@@ -1009,11 +1037,40 @@ mod layout {
     #[test]
     fn transcript_path_matches_the_cli_layout() {
         let p = transcript("/Users/x/.llmpipe/cwd", "abc");
-        assert!(
-            p.ends_with(".llmpipe/claude/projects/-Users-x--llmpipe-cwd/abc.jsonl"),
+        assert_eq!(
+            p,
+            Path::new(&config_dir()).join("projects/-Users-x--llmpipe-cwd/abc.jsonl"),
             "{}",
             p.display()
         );
+        assert!(
+            p.ends_with("claude/projects/-Users-x--llmpipe-cwd/abc.jsonl"),
+            "{}",
+            p.display()
+        );
+    }
+
+    #[test]
+    fn claude_completed_cache_evicts_oldest_entry() {
+        let mut cache = ClaudeCompletedCache::default();
+        cache.insert("fp0".into(), "sid0".into(), 3);
+        cache.insert("fp1".into(), "sid1".into(), 3);
+        cache.insert("fp2".into(), "sid2".into(), 3);
+
+        // Inserting a 4th distinct key evicts the oldest ("fp0").
+        cache.insert("fp3".into(), "sid3".into(), 3);
+        assert_eq!(cache.get("fp0"), None);
+        assert_eq!(cache.get("fp1").as_deref(), Some("sid1"));
+        assert_eq!(cache.get("fp2").as_deref(), Some("sid2"));
+        assert_eq!(cache.get("fp3").as_deref(), Some("sid3"));
+
+        // Updating "fp1" refreshes its age so "fp2" becomes the oldest and gets evicted next.
+        cache.insert("fp1".into(), "sid1-new".into(), 3);
+        cache.insert("fp4".into(), "sid4".into(), 3);
+        assert_eq!(cache.get("fp2"), None);
+        assert_eq!(cache.get("fp1").as_deref(), Some("sid1-new"));
+        assert_eq!(cache.get("fp3").as_deref(), Some("sid3"));
+        assert_eq!(cache.get("fp4").as_deref(), Some("sid4"));
     }
 }
 

@@ -6,25 +6,91 @@ extension GatewayController {
 
     // MARK: - CLI Detection & Provider Auth Status
 
-    nonisolated static func findExecutable(_ name: String) -> String? {
-        let fm = FileManager.default
+    nonisolated static func enrichedSearchPaths(
+        existingPath: String? = ProcessInfo.processInfo.environment["PATH"]
+    ) -> [String] {
         let home = NSHomeDirectory()
-        var dirs = [
-            "/opt/homebrew/bin",
-            "/usr/local/bin",
-            "\(home)/.local/bin",
-            "/usr/bin",
-        ]
-        if let envPath = ProcessInfo.processInfo.environment["PATH"] {
-            for component in envPath.split(separator: ":") {
-                let dir = String(component)
-                if !dir.isEmpty && !dirs.contains(dir) {
-                    dirs.append(dir)
-                }
+        var dirs: [String] = []
+        var seen: Set<String> = []
+
+        func appendUnique(_ dir: String) {
+            guard !dir.isEmpty, seen.insert(dir).inserted else { return }
+            dirs.append(dir)
+        }
+
+        if let existingPath {
+            for component in existingPath.split(separator: ":") {
+                appendUnique(String(component))
             }
         }
 
-        for dir in dirs {
+        for dir in [
+            "\(home)/.local/bin",
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "\(home)/.volta/bin",
+            "\(home)/.fnm/current/bin",
+            "\(home)/.asdf/shims",
+            "\(home)/.mise/shims",
+        ] {
+            appendUnique(dir)
+        }
+
+        if let nvmBin = newestNVMNodeBin(home: home) {
+            appendUnique(nvmBin)
+        }
+
+        appendUnique("/usr/bin")
+        appendUnique("/bin")
+
+        return dirs
+    }
+
+    nonisolated static func enrichedPATH(
+        existingPath: String? = ProcessInfo.processInfo.environment["PATH"]
+    ) -> String {
+        enrichedSearchPaths(existingPath: existingPath).joined(separator: ":")
+    }
+
+    private nonisolated static func newestNVMNodeBin(home: String) -> String? {
+        let fm = FileManager.default
+        let versionsDir = "\(home)/.nvm/versions/node"
+        guard let entries = try? fm.contentsOfDirectory(atPath: versionsDir) else {
+            return nil
+        }
+
+        func semverKey(_ name: String) -> (Int, Int, Int) {
+            let trimmed = name.hasPrefix("v") ? String(name.dropFirst()) : name
+            let parts = trimmed.split(separator: ".").compactMap { Int($0) }
+            return (
+                parts.count > 0 ? parts[0] : -1,
+                parts.count > 1 ? parts[1] : -1,
+                parts.count > 2 ? parts[2] : -1
+            )
+        }
+
+        let sorted = entries.sorted { lhs, rhs in
+            let lKey = semverKey(lhs)
+            let rKey = semverKey(rhs)
+            if lKey != rKey {
+                return lKey > rKey
+            }
+            return lhs.localizedStandardCompare(rhs) == .orderedDescending
+        }
+
+        for entry in sorted {
+            let binDir = "\(versionsDir)/\(entry)/bin"
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: binDir, isDirectory: &isDir), isDir.boolValue {
+                return binDir
+            }
+        }
+        return nil
+    }
+
+    nonisolated static func findExecutable(_ name: String) -> String? {
+        let fm = FileManager.default
+        for dir in enrichedSearchPaths() {
             let candidate = "\(dir)/\(name)"
             if fm.isExecutableFile(atPath: candidate) {
                 return candidate
@@ -79,45 +145,37 @@ extension GatewayController {
             return
         }
 
-        let codexHome: String
-        if let dataDir {
-            let root: String
-            switch Self.validateDataDir(dataDir) {
-            case .success(let validated):
-                root = validated.isEmpty ? "\(NSHomeDirectory())/.llmpipe" : validated
-            case .failure(let err):
-                setCommandError(err.message)
-                return
-            }
-            let fm = FileManager.default
-            do {
-                try fm.createDirectory(
-                    atPath: root,
-                    withIntermediateDirectories: true,
-                    attributes: [.posixPermissions: 0o700]
-                )
-                let marker = (root as NSString).appendingPathComponent(".llmpipe-root")
-                if !fm.fileExists(atPath: marker) {
-                    try "llmpipe\n".write(toFile: marker, atomically: true, encoding: .utf8)
-                }
-            } catch {
-                setCommandError("Could not prepare data directory: \(error.localizedDescription)")
-                return
-            }
-            codexHome = "\(root)/codex"
-        } else {
-            let root = config.effectiveDataDir
-            let fm = FileManager.default
-            try? fm.createDirectory(
+        let rawDataDir = dataDir ?? config.llmpipeHome
+        let root: String
+        switch Self.validateDataDir(rawDataDir) {
+        case .success(let validated):
+            root = validated.isEmpty ? "\(NSHomeDirectory())/.llmpipe" : validated
+        case .failure(let err):
+            setCommandError(err.message)
+            return
+        }
+
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(
                 atPath: root,
                 withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o700]
             )
             let marker = (root as NSString).appendingPathComponent(".llmpipe-root")
             if !fm.fileExists(atPath: marker) {
-                try? "llmpipe\n".write(toFile: marker, atomically: true, encoding: .utf8)
+                try "llmpipe\n".write(toFile: marker, atomically: true, encoding: .utf8)
             }
-            codexHome = currentStatus?.codex.home ?? "\(root)/codex"
+        } catch {
+            setCommandError("Could not prepare data directory: \(error.localizedDescription)")
+            return
+        }
+
+        let codexHome: String
+        if dataDir == nil, let statusHome = currentStatus?.codex.home, !statusHome.isEmpty {
+            codexHome = statusHome
+        } else {
+            codexHome = "\(root)/codex"
         }
 
         do {
@@ -268,9 +326,7 @@ extension GatewayController {
         process.arguments = arguments
 
         var env = ProcessInfo.processInfo.environment
-        let home = NSHomeDirectory()
-        let extraPath = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-        env["PATH"] = env["PATH"].map { "\($0):\(extraPath)" } ?? extraPath
+        env["PATH"] = Self.enrichedPATH(existingPath: env["PATH"])
         for (k, v) in extraEnv {
             env[k] = v
         }
@@ -387,11 +443,9 @@ extension GatewayController {
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
 
-        // Ensure common user binary locations are in PATH for launchd/app-bundle runs.
+        // Ensure common user binary and version-manager locations are in PATH for launchd/app-bundle runs.
         var env = ProcessInfo.processInfo.environment
-        let home = NSHomeDirectory()
-        let extraPath = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-        env["PATH"] = env["PATH"].map { "\($0):\(extraPath)" } ?? extraPath
+        env["PATH"] = Self.enrichedPATH(existingPath: env["PATH"])
         for key in unsetEnv {
             env.removeValue(forKey: key)
         }

@@ -17,8 +17,10 @@ struct MainWindowView: View {
                 SetupWizardView(controller: controller) {
                     showingSetupWizard = false
                     selectedTab = .overview
-                    controller.refreshNow()
-                    Task { await controller.refreshProviderAuthStatus() }
+                    Task {
+                        await controller.refreshStatus(refreshQuotas: true)
+                        await controller.refreshProviderAuthStatus()
+                    }
                 }
             } else {
                 dashboardView
@@ -29,8 +31,10 @@ struct MainWindowView: View {
             if !controller.isInstalled {
                 showingSetupWizard = true
             }
-            controller.refreshNow()
-            Task { await controller.refreshProviderAuthStatus() }
+            Task {
+                await controller.refreshStatus(refreshQuotas: true)
+                await controller.refreshProviderAuthStatus()
+            }
         }
         .onChange(of: controller.isInstalled) { installed in
             if !installed {

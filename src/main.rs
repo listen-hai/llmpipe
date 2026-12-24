@@ -132,7 +132,8 @@ fn work_dir() -> String {
     let cwd = std::env::var("LLMPIPE_CWD")
         .ok()
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| format!("{}/cwd", service::data_dir()));
+        .or_else(|| service::unit_env("LLMPIPE_CWD"))
+        .unwrap_or_else(|| format!("{}/cwd", service::effective_data_dir()));
     std::fs::create_dir_all(&cwd).expect("create work dir");
     std::fs::canonicalize(&cwd).map(|p| p.to_string_lossy().into_owned()).unwrap_or(cwd)
 }
@@ -152,7 +153,7 @@ async fn serve() {
     let cwd = work_dir();
 
     let model_cache = ModelCache::load(
-        std::path::PathBuf::from(service::data_dir()).join("models-cache.json"),
+        std::path::PathBuf::from(service::effective_data_dir()).join("models-cache.json"),
     );
 
     let claude_enabled = !service::skip_claude();

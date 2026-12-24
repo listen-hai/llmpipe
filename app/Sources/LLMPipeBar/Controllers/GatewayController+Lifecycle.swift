@@ -86,6 +86,13 @@ extension GatewayController {
                 setCommandError(msg)
                 return
             }
+        } else {
+            let uid = Darwin.getuid()
+            _ = await Self.runProcess(
+                executable: "/bin/launchctl",
+                arguments: ["bootout", "gui/\(uid)/dev.llmpipe.gateway"]
+            )
+            try? FileManager.default.removeItem(atPath: plistPath)
         }
 
         // Remove installed binary and any residual state only inside an owned data root.
@@ -251,7 +258,8 @@ extension GatewayController {
     }
 
     /// Copies the bundled `llmpipe` binary atomically to `~/.local/bin/llmpipe` (`0755`)
-    /// whenever `~/.local/bin/llmpipe` is missing or its SHA-256 digest differs from the bundled binary.
+    /// when `~/.local/bin/llmpipe` is missing, or when its SHA-256 digest differs and the
+    /// installed binary is not newer than the bundled binary.
     /// Returns `~/.local/bin/llmpipe` when a bundled binary is present, or `nil` otherwise.
     private func syncBundledBinaryIfNeeded() throws -> String? {
         guard let bundledURL = bundledLLMPipeURL() else {
@@ -304,7 +312,15 @@ extension GatewayController {
               let installedDigest = Self.sha256Digest(of: installedURL) else {
             return true
         }
-        return bundledDigest != installedDigest
+        guard bundledDigest != installedDigest else {
+            return false
+        }
+        if let bundledMtime = (try? fm.attributesOfItem(atPath: bundledURL.path))?[.modificationDate] as? Date,
+           let installedMtime = (try? fm.attributesOfItem(atPath: installedURL.path))?[.modificationDate] as? Date,
+           installedMtime > bundledMtime {
+            return false
+        }
+        return true
     }
 
     private nonisolated static func sha256Digest(of url: URL) -> SHA256Digest? {

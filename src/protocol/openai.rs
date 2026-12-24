@@ -30,10 +30,10 @@ const MODELS: &[(&str, &str)] = &[
     ("claude-haiku-4-5", "haiku"),
 ];
 
-/// A request without a model gets `LLMPIPE_MODEL`, else `sonnet`.
+/// Map a Claude model id (or empty `claude/` suffix) to its CLI alias.
 fn map_model(requested: &str) -> &str {
     if requested.is_empty() {
-        return default_model();
+        return "sonnet";
     }
     MODELS
         .iter()
@@ -289,7 +289,7 @@ fn record_claude_quota(state: &State, raw: &str) {
 }
 
 fn default_model() -> &'static str {
-    // Leaked once: the value never changes for the life of the process.
+    // Initialized once via `OnceLock`: the value never changes for the life of the process.
     static DEFAULT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     DEFAULT.get_or_init(|| std::env::var("LLMPIPE_MODEL").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "sonnet".into()))
 }
@@ -358,24 +358,28 @@ pub async fn chat(
         Ok(e) => e,
         Err(m) => return err(StatusCode::BAD_REQUEST, &m, "invalid_reasoning_effort"),
     };
+    let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let include_usage = wants_stream_usage(&body);
+    let prep_started = std::time::Instant::now();
+    let prepared = match multimodal::prepare(messages, backend).await {
+        Ok(p) => p,
+        Err((m, code)) => {
+            log_request(requested_model, streaming, StatusCode::BAD_REQUEST.as_u16(), prep_started.elapsed(), None, Some(code));
+            return err(StatusCode::BAD_REQUEST, &m, code);
+        }
+    };
     let Ok(permit) = state.slots.for_backend(backend).acquire_owned().await else {
         return err(StatusCode::SERVICE_UNAVAILABLE, "shutting down", "unavailable");
     };
     let started = std::time::Instant::now();
-    let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    let prepared = match multimodal::prepare(messages, backend).await {
-        Ok(p) => p,
-        Err((m, code)) => {
-            log_request(requested_model, streaming, StatusCode::BAD_REQUEST.as_u16(), started.elapsed(), None, Some(code));
-            return err(StatusCode::BAD_REQUEST, &m, code);
-        }
-    };
 
     let (mut child, prompt) = match backend.spawn(model, messages, &prepared, &tools, effort, &state) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
-            log_request(requested_model, streaming, StatusCode::BAD_REQUEST.as_u16(), started.elapsed(), None, Some("context_length_exceeded"));
-            return err(StatusCode::BAD_REQUEST, &e.to_string(), "context_length_exceeded");
+            let msg = e.to_string();
+            let code = invalid_input_code(&msg);
+            log_request(requested_model, streaming, StatusCode::BAD_REQUEST.as_u16(), started.elapsed(), None, Some(code));
+            return err(StatusCode::BAD_REQUEST, &msg, code);
         }
         Err(e) => {
             log_request(requested_model, streaming, StatusCode::BAD_GATEWAY.as_u16(), started.elapsed(), None, Some("spawn_failed"));
@@ -404,9 +408,36 @@ pub async fn chat(
     let errs = drain(child.child.stderr.take(), streaming);
     let response_model = requested_model.to_string();
     if streaming {
-        Sse::new(stream(child, reader, errs, permit, declared, response_model, state)).into_response()
+        Sse::new(stream(child, reader, errs, permit, declared, response_model, include_usage, state)).into_response()
     } else {
         collect(child, reader, errs, permit, declared, response_model, state).await
+    }
+}
+
+fn wants_stream_usage(body: &Value) -> bool {
+    body.pointer("/stream_options/include_usage")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn invalid_input_code(msg: &str) -> &'static str {
+    let m = msg.to_ascii_lowercase();
+    if m.contains("context length")
+        || m.contains("context window")
+        || m.contains("too long")
+        || (m.contains("prompt") && (m.contains("exceeds") || m.contains("limit")))
+    {
+        "context_length_exceeded"
+    } else {
+        "invalid_request"
+    }
+}
+
+fn status_for_code(code: &str) -> StatusCode {
+    match code {
+        "rate_limit_exceeded" => StatusCode::TOO_MANY_REQUESTS,
+        "invalid_api_key" => StatusCode::UNAUTHORIZED,
+        _ => StatusCode::BAD_GATEWAY,
     }
 }
 
@@ -697,6 +728,7 @@ fn refusal(kind: &str) -> String {
     format!("the CLI tried to act (`{kind}` item); llmpipe serves it as a model only, so the request was stopped")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream(
     mut child: Proc,
     mut rd: Reader,
@@ -704,6 +736,7 @@ fn stream(
     permit: tokio::sync::OwnedSemaphorePermit,
     declared: Vec<String>,
     model: String,
+    include_usage: bool,
     state: Arc<State>,
 ) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
     async_stream::stream! {
@@ -716,6 +749,7 @@ fn stream(
         let mut ended = false;
         let mut fail_code: Option<&'static str> = None;
         let mut last_usage: Option<(u64, u64)> = None;
+        let mut pending_usage: Option<Value> = None;
         let mut refused = None;
         let mut timed_out = false;
         let id = response_id();
@@ -761,20 +795,13 @@ fn stream(
                 Out::Quota(q) => {
                     record_claude_quota(&state, &q);
                 }
-                // Clients need prompt_tokens to see the context growing and
-                // decide when to compact; without it they never do.
+                // Buffer usage until after the final finish_reason chunk (emitted
+                // only when `stream_options.include_usage` is true, per OpenAI spec).
                 Out::Usage(u) => {
                     if let Some(pair) = extract_usage(Some(&u)) {
                         last_usage = Some(pair);
                     }
-                    yield Ok(Event::default().data(json!({
-                        "id": id,
-                        "object": "chat.completion.chunk",
-                        "created": now(),
-                        "model": model,
-                        "choices": [],
-                        "usage": u,
-                    }).to_string()));
+                    pending_usage = Some(u);
                 }
                 // A terminal event ends the read: a command the CLI backgrounded
                 // can hold stdout open long after the turn is over.
@@ -806,13 +833,13 @@ fn stream(
             let m = format!("timed out after {}s", rd.deadline.as_secs());
             yield Ok(Event::default().data(sse_err(&m, "timeout")));
         } else if let Some(code) = fail_code {
-            let status = if code == "rate_limit_exceeded" { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::BAD_GATEWAY };
+            let status = status_for_code(code);
             log_request(&model, true, status.as_u16(), rd.started.elapsed(), last_usage, Some(code));
             // Error event already emitted above.
         } else if !ended {
             let m = last_words(errs).await;
             let code = classify(&m);
-            let status = if code == "rate_limit_exceeded" { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::BAD_GATEWAY };
+            let status = status_for_code(code);
             log_request(&model, true, status.as_u16(), rd.started.elapsed(), last_usage, Some(code));
             yield Ok(Event::default().data(sse_err(&m, code)));
         } else {
@@ -825,6 +852,18 @@ fn stream(
             let finish = if calls > 0 { "tool_calls" } else { "stop" };
             log_request(&model, true, StatusCode::OK.as_u16(), rd.started.elapsed(), last_usage, None);
             yield Ok(Event::default().data(chunk(&id, &model, json!({}), Some(finish))));
+            if include_usage {
+                if let Some(u) = pending_usage {
+                    yield Ok(Event::default().data(json!({
+                        "id": id,
+                        "object": "chat.completion.chunk",
+                        "created": now(),
+                        "model": model,
+                        "choices": [],
+                        "usage": u,
+                    }).to_string()));
+                }
+            }
         }
         yield Ok(Event::default().data("[DONE]"));
     }
@@ -871,7 +910,7 @@ async fn collect(
     }
     if let Some(m) = cli_err {
         let code = classify(&m);
-        let status = if code == "rate_limit_exceeded" { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::BAD_GATEWAY };
+        let status = status_for_code(code);
         log_request(&model, false, status.as_u16(), rd.started.elapsed(), extract_usage(usage.as_ref()), Some(code));
         return with_quota(err(status, &m, code), quota);
     }
@@ -889,11 +928,7 @@ async fn collect(
     if !ended {
         let m = last_words(errs).await;
         let code = classify(&m);
-        let status = if code == "rate_limit_exceeded" {
-            StatusCode::TOO_MANY_REQUESTS
-        } else {
-            StatusCode::BAD_GATEWAY
-        };
+        let status = status_for_code(code);
         log_request(&model, false, status.as_u16(), rd.started.elapsed(), extract_usage(usage.as_ref()), Some(code));
         return with_quota(err(status, &m, code), quota);
     }
@@ -1020,11 +1055,32 @@ mod tests {
     /// to accept or reject, so a new model never needs a change here.
     #[test]
     fn unlisted_models_pass_through() {
-        assert_eq!(map_model(""), default_model());
+        assert_eq!(map_model(""), "sonnet");
         assert_eq!(map_model("claude-haiku-4-5"), "haiku");
         assert_eq!(map_model("fable"), "fable");
         assert_eq!(map_model("opus[1m]"), "opus[1m]");
         assert_eq!(map_model("claude-opus-5-1"), "claude-opus-5-1");
+    }
+
+    #[test]
+    fn stream_options_and_error_mappings() {
+        assert!(!wants_stream_usage(&json!({})));
+        assert!(!wants_stream_usage(&json!({"stream_options": {}})));
+        assert!(!wants_stream_usage(&json!({"stream_options": {"include_usage": false}})));
+        assert!(wants_stream_usage(&json!({"stream_options": {"include_usage": true}})));
+
+        assert_eq!(
+            invalid_input_code("rendered prompt (200001 bytes) exceeds agy CLI argument limit (200000 bytes)"),
+            "context_length_exceeded"
+        );
+        assert_eq!(
+            invalid_input_code("rendered prompt contains NUL byte, which agy CLI arguments cannot carry"),
+            "invalid_request"
+        );
+
+        assert_eq!(status_for_code("invalid_api_key"), StatusCode::UNAUTHORIZED);
+        assert_eq!(status_for_code("rate_limit_exceeded"), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(status_for_code("upstream_error"), StatusCode::BAD_GATEWAY);
     }
 
     #[test]

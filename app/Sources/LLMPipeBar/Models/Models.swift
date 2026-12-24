@@ -101,7 +101,7 @@ struct GatewayStatus: Equatable, Sendable {
         providerStatuses.map(\.1.quotaSeverity).max() ?? .normal
     }
 
-    func lowQuotaEntries(threshold: Double = 10) -> [LowQuotaEntry] {
+    func lowQuotaEntries(threshold: Double = 20) -> [LowQuotaEntry] {
         providerStatuses.compactMap { provider, status in
             guard let pct = status.activeMinRemainingPercent, pct <= threshold else { return nil }
             return LowQuotaEntry(provider: provider, remainingPercent: pct)
@@ -118,9 +118,9 @@ struct GatewayStatus: Equatable, Sendable {
         let maxConcurrent = intValue(root["max_concurrent"]) ?? GatewayConfig.defaultMaxConcurrent
         let backends = root["backends"] as? [String: Any] ?? [:]
 
-        let claude = parseBackend(backends["claude"] as? [String: Any], kind: .claude, defaultMax: maxConcurrent)
-        let codex = parseBackend(backends["codex"] as? [String: Any], kind: .codex, defaultMax: maxConcurrent)
-        let agy = parseBackend(backends["agy"] as? [String: Any], kind: .agy, defaultMax: maxConcurrent)
+        let claude = parseBackend(backends["claude"] as? [String: Any], provider: .claude, defaultMax: maxConcurrent)
+        let codex = parseBackend(backends["codex"] as? [String: Any], provider: .codex, defaultMax: maxConcurrent)
+        let agy = parseBackend(backends["agy"] as? [String: Any], provider: .agy, defaultMax: maxConcurrent)
 
         return GatewayStatus(
             port: port,
@@ -131,15 +131,9 @@ struct GatewayStatus: Equatable, Sendable {
         )
     }
 
-    private enum BackendKind {
-        case claude
-        case codex
-        case agy
-    }
-
     private static func parseBackend(
         _ dict: [String: Any]?,
-        kind: BackendKind,
+        provider: BackendProvider,
         defaultMax: Int
     ) -> BackendStatus {
         guard let dict else {
@@ -161,7 +155,7 @@ struct GatewayStatus: Equatable, Sendable {
 
         let quota: BackendQuota?
         if let rawQuota = dict["quota"] as? [String: Any] {
-            switch kind {
+            switch provider {
             case .claude:
                 quota = parseClaudeQuota(rawQuota)
             case .codex:
@@ -188,11 +182,11 @@ struct GatewayStatus: Equatable, Sendable {
     private static func parseClaudeQuota(_ raw: [String: Any]) -> BackendQuota? {
         let windows = (raw["unifiedWindows"] as? [String: Any]) ?? raw
 
-        let fiveHour = parseUnifiedWindow(
+        let fiveHour = parseClaudeWindow(
             firstDict(in: windows, keys: ["5h", "five_hour", "5_hour", "fiveHour", "primary"])
         ) ?? parseFlatWindow(raw, prefix: "five_hour")
 
-        let weekly = parseUnifiedWindow(
+        let weekly = parseClaudeWindow(
             firstDict(in: windows, keys: ["7d", "weekly", "7_day", "seven_day", "sevenDay", "secondary"])
         ) ?? parseFlatWindow(raw, prefix: "weekly")
 
@@ -201,14 +195,14 @@ struct GatewayStatus: Equatable, Sendable {
         return BackendQuota(groups: [group])
     }
 
-    private static func parseUnifiedWindow(_ win: [String: Any]?) -> QuotaWindow? {
+    private static func parseClaudeWindow(_ win: [String: Any]?) -> QuotaWindow? {
         guard let win else { return nil }
         let remaining: Double?
         if let rem = doubleValue(win["remaining_percent"] ?? win["remainingPercent"]) {
             remaining = rem
         } else if let util = doubleValue(win["utilization"]) {
-            // Claude reports utilization as a 0.0...1.0 ratio; guard against 0...100 values too.
-            remaining = util <= 1.0 ? (1.0 - util) * 100.0 : (100.0 - util)
+            // Claude reports utilization as a 0.0...1.0 ratio.
+            remaining = (1.0 - util) * 100.0
         } else if let used = doubleValue(win["used_percent"] ?? win["usedPercent"]) {
             remaining = 100.0 - used
         } else {
@@ -251,10 +245,13 @@ struct GatewayStatus: Equatable, Sendable {
     }
 
     private static func parseFlatWindow(_ dict: [String: Any], prefix: String) -> QuotaWindow? {
-        guard let rem = doubleValue(dict["\(prefix)_remaining_percent"]), rem.isFinite else {
-            return nil
+        if let rem = doubleValue(dict["\(prefix)_remaining_percent"]), rem.isFinite {
+            return QuotaWindow(remainingPercent: min(max(rem, 0), 100))
         }
-        return QuotaWindow(remainingPercent: min(max(rem, 0), 100))
+        if let used = doubleValue(dict["\(prefix)_used_percent"]), used.isFinite {
+            return QuotaWindow(remainingPercent: min(max(100.0 - used, 0), 100))
+        }
+        return nil
     }
 
     private static func firstDict(in dict: [String: Any], keys: [String]) -> [String: Any]? {

@@ -18,8 +18,12 @@ pub fn skip_claude() -> bool {
     skip_claude_val(env_var(SKIP_CLAUDE).as_deref())
 }
 
-fn home() -> String {
-    std::env::var("HOME").expect("HOME")
+fn home_opt() -> Option<String> {
+    env_var("HOME")
+}
+
+fn home() -> Result<String, String> {
+    home_opt().ok_or_else(|| "HOME is not set".to_string())
 }
 
 fn resolve_path(raw: &str, user_home: &str) -> String {
@@ -40,23 +44,35 @@ fn resolve_data_dir(raw: Option<&str>, user_home: &str) -> String {
     }
 }
 
-/// Root data directory from `LLMPIPE_HOME` (expands `~` and resolves relative
-/// paths against `current_dir`), defaulting to `{HOME}/.llmpipe`.
-pub fn data_dir() -> String {
-    let user_home = std::env::var("HOME").unwrap_or_default();
-    resolve_data_dir(env_var("LLMPIPE_HOME").as_deref(), &user_home)
-}
-
 fn effective_data_dir_for(user_home: &str) -> String {
     let raw = env_var("LLMPIPE_HOME").or_else(|| unit_env_value("LLMPIPE_HOME"));
     resolve_data_dir(raw.as_deref(), user_home)
 }
 
-/// Effective root data directory for maintenance commands: prefers `LLMPIPE_HOME`
-/// from the environment, else from the installed service unit, else `{HOME}/.llmpipe`.
-fn effective_data_dir() -> String {
-    let user_home = std::env::var("HOME").unwrap_or_default();
+/// Canonical root data directory: prefers `LLMPIPE_HOME` from the environment,
+/// else from the installed service unit, else `{HOME}/.llmpipe`.
+pub fn effective_data_dir() -> String {
+    let user_home = home_opt().unwrap_or_default();
     effective_data_dir_for(&user_home)
+}
+
+/// Alias for `effective_data_dir()` kept for internal callers.
+pub fn data_dir() -> String {
+    effective_data_dir()
+}
+
+fn resolve_install_home(
+    env_home: Option<&str>,
+    unit_home: Option<&str>,
+    user_home: &str,
+) -> (String, Option<String>) {
+    let explicit = env_home
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| unit_home.map(str::trim).filter(|v| !v.is_empty()));
+    let resolved = resolve_data_dir(explicit, user_home);
+    let persist = explicit.map(|_| resolved.clone());
+    (resolved, persist)
 }
 
 /// Unit-first root resolution for destructive maintenance (`uninstall`, `reset`).
@@ -143,9 +159,17 @@ fn env_var(k: &str) -> Option<String> {
 /// startup and the supervisor restarts it forever.
 fn inherited_path() -> String {
     let mut p = std::env::var("PATH").unwrap_or_default();
-    for extra in [format!("{}/.local/bin", home()), "/opt/homebrew/bin".into(), "/usr/local/bin".into()] {
+    let mut extras = Vec::with_capacity(3);
+    if let Some(h) = home_opt() {
+        extras.push(format!("{h}/.local/bin"));
+    }
+    extras.push("/opt/homebrew/bin".into());
+    extras.push("/usr/local/bin".into());
+    for extra in extras {
         if !p.split(':').any(|d| d == extra) {
-            p.push(':');
+            if !p.is_empty() {
+                p.push(':');
+            }
             p.push_str(&extra);
         }
     }
@@ -158,10 +182,10 @@ fn inherited_path() -> String {
 /// than silently dropping the token. `CLAUDE_CODE_OAUTH_TOKEN` rides along the
 /// same way: the spawned CLI inherits it and authenticates with that static
 /// token instead of the user's keychain login.
-fn env_block(port: u16) -> String {
+fn env_block(port: u16, persist_home: Option<&str>) -> String {
     let mut out = sys::env_line("LLMPIPE_PORT", &port.to_string());
-    if env_var("LLMPIPE_HOME").is_some() {
-        out.push_str(&sys::env_line("LLMPIPE_HOME", &data_dir()));
+    if let Some(home_dir) = persist_home {
+        out.push_str(&sys::env_line("LLMPIPE_HOME", home_dir));
     }
     for k in [
         "LLMPIPE_TOKEN",
@@ -191,9 +215,10 @@ mod sys {
     pub const NAME: &str = "launchd";
     pub const HINT: &str = "";
     const LABEL: &str = "dev.llmpipe.gateway";
+    const STOP_TIMEOUT_SECS: u64 = 15;
 
-    pub fn unit_path() -> String {
-        format!("{}/Library/LaunchAgents/{LABEL}.plist", home())
+    pub fn unit_path() -> Result<String, String> {
+        Ok(format!("{}/Library/LaunchAgents/{LABEL}.plist", home()?))
     }
 
     /// Paths and tokens are interpolated into the plist, so they must be escaped.
@@ -229,8 +254,49 @@ mod sys {
         )
     }
 
+    pub fn parse_bool_key(unit: &str, k: &str) -> Option<bool> {
+        let needle = key(k);
+        let idx = unit.find(&needle)?;
+        let rest = unit[idx + needle.len()..].trim_start();
+        if rest.starts_with("<true/>") || rest.starts_with("<true />") {
+            Some(true)
+        } else if rest.starts_with("<false/>") || rest.starts_with("<false />") {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct UnitOpts {
+        pub run_at_load: bool,
+        pub keep_alive: bool,
+    }
+
+    impl Default for UnitOpts {
+        fn default() -> Self {
+            Self { run_at_load: true, keep_alive: true }
+        }
+    }
+
+    pub fn parse_unit_opts(existing_unit: Option<&str>) -> UnitOpts {
+        let defaults = UnitOpts::default();
+        let Some(unit) = existing_unit else {
+            return defaults;
+        };
+        UnitOpts {
+            run_at_load: parse_bool_key(unit, "RunAtLoad").unwrap_or(defaults.run_at_load),
+            keep_alive: parse_bool_key(unit, "KeepAlive").unwrap_or(defaults.keep_alive),
+        }
+    }
+
     /// KeepAlive restarts on crash; RunAtLoad starts it now and at login.
-    pub fn unit(env: &str, log: &str) -> String {
+    /// When reinstalling over an existing plist, preserve its RunAtLoad and
+    /// KeepAlive booleans unless explicitly overridden.
+    pub fn unit(env: &str, log: &str, existing_unit: Option<&str>) -> String {
+        let opts = parse_unit_opts(existing_unit);
+        let run_at_load = if opts.run_at_load { "<true/>" } else { "<false/>" };
+        let keep_alive = if opts.keep_alive { "<true/>" } else { "<false/>" };
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -240,8 +306,8 @@ mod sys {
   <key>ProgramArguments</key><array><string>{exe}</string><string>serve</string></array>
   <key>EnvironmentVariables</key><dict>
 {env}  </dict>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
+  <key>RunAtLoad</key>{run_at_load}
+  <key>KeepAlive</key>{keep_alive}
   <key>StandardOutPath</key><string>{log}</string>
   <key>StandardErrorPath</key><string>{log}</string>
 </dict>
@@ -259,43 +325,96 @@ mod sys {
         format!("{}/{LABEL}", domain())
     }
 
-    /// `launchctl print` is the only call that reports whether the job is
-    /// loaded AND running; `list` conflates "absent" with "loaded but stopped".
-    pub fn running() -> bool {
+    pub(super) fn parse_print_running(stdout: &str) -> bool {
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if let Some(state) = trimmed.strip_prefix("state = ") {
+                if state.trim() == "running" {
+                    return true;
+                }
+            }
+            if let Some(pid) = trimmed.strip_prefix("pid = ") {
+                if pid.trim().parse::<u32>().is_ok_and(|n| n > 0) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// True when the job is loaded in the launchd domain (even if stopped).
+    pub fn loaded() -> bool {
         run("launchctl", &["print", &target()]).is_ok()
     }
 
-    /// `bootout` returns before launchd has actually released the label, so a
-    /// following `bootstrap` fails with EIO. Wait for the domain to forget it.
-    fn wait_gone() {
-        for _ in 0..50 {
-            if !running() {
-                return;
+    /// True when the job is loaded in launchd AND currently running
+    /// (`state = running` or a positive `pid` in `launchctl print` stdout).
+    pub fn running() -> bool {
+        let Ok(out) = std::process::Command::new("launchctl")
+            .args(["print", &target()])
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        parse_print_running(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    /// `bootout` returns before launchd has actually released the label and
+    /// drained the process, so a following `bootstrap` fails with EIO or
+    /// `restart` sees the draining process as "already running". Wait up to
+    /// 15s for the job to be neither loaded nor running.
+    fn wait_gone() -> Result<(), String> {
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(STOP_TIMEOUT_SECS);
+        loop {
+            if !loaded() && !running() {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "gateway did not stop within {STOP_TIMEOUT_SECS}s; retry after active requests finish"
+                ));
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
 
-    /// (Re)load the unit file and start it: install is idempotent.
+    /// (Re)load the unit file: install is idempotent.
     pub fn register() -> Result<(), String> {
-        let _ = run("launchctl", &["bootout", &target()]);
-        wait_gone();
-        run("launchctl", &["bootstrap", &domain(), &unit_path()])
+        let path = unit_path()?;
+        if loaded() || running() {
+            let _ = run("launchctl", &["bootout", &target()]);
+            wait_gone()?;
+        }
+        run("launchctl", &["bootstrap", &domain(), &path])
     }
     pub fn unregister() {
         let _ = run("launchctl", &["bootout", &target()]);
-        wait_gone();
+        let _ = wait_gone();
     }
-    /// `stop` boots the job out of the domain entirely (the only way to beat
-    /// KeepAlive), so start must bootstrap it back rather than kickstart a job
-    /// that is no longer loaded.
+    /// Ensures the job is loaded and running: bootstraps the plist if not
+    /// loaded, then kickstarts it if not yet running (e.g. `RunAtLoad=false`).
     pub fn start() -> Result<(), String> {
-        run("launchctl", &["bootstrap", &domain(), &unit_path()])
+        let path = unit_path()?;
+        if !loaded() {
+            run("launchctl", &["bootstrap", &domain(), &path])?;
+        }
+        if !running() {
+            run("launchctl", &["kickstart", &target()])?;
+        }
+        Ok(())
     }
     pub fn stop() -> Result<(), String> {
-        run("launchctl", &["bootout", &target()])?;
-        wait_gone();
-        Ok(())
+        if let Err(e) = run("launchctl", &["bootout", &target()]) {
+            if !loaded() && !running() {
+                return Ok(());
+            }
+            return Err(e);
+        }
+        wait_gone()
     }
 }
 
@@ -307,9 +426,10 @@ mod sys {
     pub const NAME: &str = "systemd";
     pub const HINT: &str = "\nuser units stop at logout unless: loginctl enable-linger $USER";
     const UNIT: &str = "llmpipe";
+    const STOP_TIMEOUT_SECS: u64 = 15;
 
-    pub fn unit_path() -> String {
-        format!("{}/.config/systemd/user/{UNIT}.service", home())
+    pub fn unit_path() -> Result<String, String> {
+        Ok(format!("{}/.config/systemd/user/{UNIT}.service", home()?))
     }
 
     /// Inside double quotes systemd honours C-style escapes, so only the two
@@ -349,13 +469,17 @@ mod sys {
         None
     }
 
-    /// Restart=always is KeepAlive; WantedBy=default.target is RunAtLoad.
-    pub fn unit(env: &str, log: &str) -> String {
+    pub(super) fn unit_body(exe_path: &str, env: &str, log: &str) -> String {
         format!(
-            "[Unit]\nDescription=llmpipe gateway\n\n[Service]\nExecStart={exe} serve\n{env}Restart=always\nRestartSec=1\nStandardOutput=append:{log}\nStandardError=append:{log}\n\n[Install]\nWantedBy=default.target\n",
-            exe = exe(),
+            "[Unit]\nDescription=llmpipe gateway\n\n[Service]\nExecStart=\"{exe}\" serve\n{env}Restart=always\nRestartSec=1\nStandardOutput=append:{log}\nStandardError=append:{log}\n\n[Install]\nWantedBy=default.target\n",
+            exe = esc(exe_path),
             log = log
         )
+    }
+
+    /// Restart=always is KeepAlive; WantedBy=default.target is RunAtLoad.
+    pub fn unit(env: &str, log: &str, _existing_unit: Option<&str>) -> String {
+        unit_body(&exe(), env, log)
     }
 
     fn ctl(args: &[&str]) -> Result<(), String> {
@@ -364,6 +488,9 @@ mod sys {
         run("systemctl", &full)
     }
 
+    pub fn loaded() -> bool {
+        running()
+    }
     pub fn running() -> bool {
         ctl(&["is-active", "--quiet", UNIT]).is_ok()
     }
@@ -380,12 +507,25 @@ mod sys {
         ctl(&["start", UNIT])
     }
     pub fn stop() -> Result<(), String> {
-        ctl(&["stop", UNIT])
+        ctl(&["stop", UNIT])?;
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(STOP_TIMEOUT_SECS);
+        loop {
+            if !running() {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "gateway did not stop within {STOP_TIMEOUT_SECS}s; retry after active requests finish"
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 }
 
 fn registered() -> bool {
-    std::path::Path::new(&sys::unit_path()).exists()
+    sys::unit_path().is_ok_and(|p| std::path::Path::new(&p).exists())
 }
 
 fn validate_install_backends(
@@ -423,10 +563,19 @@ pub fn install(port: u16) -> Result<(), String> {
         skip_claude(),
         || run("claude", &["--version"]),
     )?;
-    let root = data_dir();
-    ensure_safe_install_dir(&root, &home())?;
+    let h = home()?;
+    let unit_path = sys::unit_path()?;
+    let existing_unit = std::fs::read_to_string(&unit_path).ok();
+    let existing_home = existing_unit
+        .as_deref()
+        .and_then(|u| sys::parse_env_value(u, "LLMPIPE_HOME"));
+    let (root, persist_home) = resolve_install_home(
+        env_var("LLMPIPE_HOME").as_deref(),
+        existing_home.as_deref(),
+        &h,
+    );
+    ensure_safe_install_dir(&root, &h)?;
     let log = format!("{root}/llmpipe.log");
-    let unit_path = sys::unit_path();
     if let Some(dir) = std::path::Path::new(&unit_path).parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
@@ -448,7 +597,12 @@ pub fn install(port: u16) -> Result<(), String> {
             .mode(0o600)
             .open(&unit_path)
             .map_err(|e| e.to_string())?;
-        f.write_all(sys::unit(&env_block(port), &log).as_bytes()).map_err(|e| e.to_string())?;
+        let unit_contents = sys::unit(
+            &env_block(port, persist_home.as_deref()),
+            &log,
+            existing_unit.as_deref(),
+        );
+        f.write_all(unit_contents.as_bytes()).map_err(|e| e.to_string())?;
         // create() leaves an existing file's mode alone.
         std::fs::set_permissions(&unit_path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).map_err(|e| e.to_string())?;
     }
@@ -594,7 +748,8 @@ pub(crate) fn is_managed_llmpipe_dir(path: &str, user_home: &str) -> bool {
 
 pub fn uninstall() -> Result<(), String> {
     // Resolve paths from the unit before unregistering and deleting it.
-    let h = home();
+    let h = home()?;
+    let unit_path = sys::unit_path()?;
     let root = maintenance_data_dir(&h)?;
     validate_data_dir(&root, &h)?;
     let owned = is_owned_data_dir(&root, &h);
@@ -606,7 +761,7 @@ pub fn uninstall() -> Result<(), String> {
     let log_backup = format!("{root}/llmpipe.log.1");
 
     sys::unregister();
-    match std::fs::remove_file(sys::unit_path()) {
+    match std::fs::remove_file(&unit_path) {
         Ok(_) => println!("unregistered from {}", sys::NAME),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!("not registered"),
         Err(e) => return Err(e.to_string()),
@@ -689,7 +844,7 @@ pub fn start() -> Result<(), String> {
 }
 
 pub fn stop() -> Result<(), String> {
-    if !sys::running() {
+    if !sys::running() && !sys::loaded() {
         println!("already stopped");
         return Ok(());
     }
@@ -746,7 +901,7 @@ fn clear_dir(path: &std::path::Path) -> Result<bool, String> {
 /// `llmpipe reset` — clear all session transcripts, codex rollouts, cwd, and
 /// truncate the log while preserving logins, the service unit, and the binary.
 pub fn reset() -> Result<(), String> {
-    let h = home();
+    let h = home()?;
     let root = maintenance_data_dir(&h)?;
     validate_data_dir(&root, &h)?;
     let owned = is_owned_data_dir(&root, &h);
@@ -822,13 +977,60 @@ pub fn reset() -> Result<(), String> {
     }
 }
 
+const DEFAULT_KEEP_SESSIONS_SECS: u64 = 24 * 3600;
+
+fn parse_keep_sessions_secs(env_val: Option<&str>, unit_val: Option<&str>) -> u64 {
+    env_val
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or_else(|| unit_val.and_then(|s| s.trim().parse::<u64>().ok()))
+        .unwrap_or(DEFAULT_KEEP_SESSIONS_SECS)
+}
+
+fn keep_sessions_secs() -> u64 {
+    parse_keep_sessions_secs(
+        env_var("LLMPIPE_KEEP_SESSIONS_SECS").as_deref(),
+        unit_env_value("LLMPIPE_KEEP_SESSIONS_SECS").as_deref(),
+    )
+}
+
+fn format_keep_window(secs: u64) -> String {
+    if secs > 0 && secs.is_multiple_of(3600) {
+        format!("{}h", secs / 3600)
+    } else if secs > 0 && secs.is_multiple_of(60) {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
 /// `llmpipe clean` — reclaim what the daemon leaves behind, without touching
 /// sessions that could still be resumed.
 pub fn clean(cwd: &str) -> Result<(), String> {
     let freed = truncate_log()?;
-    let swept = crate::session::sweep(cwd, std::time::Duration::from_secs(24 * 3600));
-    println!("log: freed {} KB", freed / 1024);
-    println!("sessions: swept {swept} cold transcripts (kept anything from the last 24h)");
+    let keep_secs = keep_sessions_secs();
+    let keep = std::time::Duration::from_secs(keep_secs);
+    let swept = crate::session::sweep(cwd, keep);
+
+    let user_home = home_opt().unwrap_or_default();
+    let root = effective_data_dir_for(&user_home);
+    let codex_home = match env_var("LLMPIPE_CODEX_HOME").or_else(|| unit_env_value("LLMPIPE_CODEX_HOME")) {
+        Some(v) => resolve_path(&v, &user_home),
+        None => format!("{root}/codex"),
+    };
+    let codex_swept = if is_managed_under(&codex_home, &root, &user_home) {
+        crate::session::sweep_dir(std::path::Path::new(&codex_home).join("sessions").as_path(), keep)
+    } else {
+        0
+    };
+
+    println!("log: freed {}", human(freed));
+    println!(
+        "sessions: swept {swept} cold transcripts (kept anything from the last {})",
+        format_keep_window(keep_secs)
+    );
+    if codex_swept > 0 {
+        println!("codex: swept {codex_swept} cold sessions");
+    }
     Ok(())
 }
 
@@ -844,12 +1046,20 @@ pub fn status(port: u16, cwd: &str) {
 }
 
 fn unit_has(k: &str) -> bool {
-    std::fs::read_to_string(sys::unit_path()).is_ok_and(|u| sys::has_key(&u, k))
+    sys::unit_path()
+        .ok()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .is_some_and(|u| sys::has_key(&u, k))
 }
 
 fn unit_env_value(k: &str) -> Option<String> {
-    let unit = std::fs::read_to_string(sys::unit_path()).ok()?;
+    let path = sys::unit_path().ok()?;
+    let unit = std::fs::read_to_string(path).ok()?;
     sys::parse_env_value(&unit, k)
+}
+
+pub fn unit_env(k: &str) -> Option<String> {
+    unit_env_value(k)
 }
 
 /// How the spawned CLI authenticates. It runs under its own config dir with no
@@ -1140,5 +1350,105 @@ mod units {
         // Unit env round-trip for LLMPIPE_SKIP_CLAUDE.
         let line = sys::env_line(SKIP_CLAUDE, "1");
         assert!(skip_claude_val(sys::parse_env_value(&line, SKIP_CLAUDE).as_deref()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parse_print_running_distinguishes_loaded_stopped_from_running() {
+        let running_sample = "\
+gui/501/dev.llmpipe.gateway = {
+\tactive count = 1
+\ttype = LaunchAgent
+\tstate = running
+\tpid = 48291
+}";
+        assert!(sys::parse_print_running(running_sample));
+
+        let pid_only_sample = "\
+gui/501/dev.llmpipe.gateway = {
+\tstate = spawning
+\tpid = 42
+}";
+        assert!(sys::parse_print_running(pid_only_sample));
+
+        let stopped_sample = "\
+gui/501/dev.llmpipe.gateway = {
+\tactive count = 0
+\ttype = LaunchAgent
+\tstate = not running
+}";
+        assert!(!sys::parse_print_running(stopped_sample));
+
+        let waiting_zero_pid = "\
+gui/501/dev.llmpipe.gateway = {
+\tstate = waiting
+\tpid = 0
+}";
+        assert!(!sys::parse_print_running(waiting_zero_pid));
+
+        assert!(!sys::parse_print_running(""));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unit_preserves_run_at_load_and_keep_alive_from_existing_plist() {
+        let fresh = sys::unit("", "/tmp/llmpipe.log", None);
+        assert_eq!(sys::parse_bool_key(&fresh, "RunAtLoad"), Some(true));
+        assert_eq!(sys::parse_bool_key(&fresh, "KeepAlive"), Some(true));
+
+        let disabled_plist = "\
+<dict>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>KeepAlive</key><false />
+</dict>";
+        let reinstalled = sys::unit("", "/tmp/llmpipe.log", Some(disabled_plist));
+        assert_eq!(sys::parse_bool_key(&reinstalled, "RunAtLoad"), Some(false));
+        assert_eq!(sys::parse_bool_key(&reinstalled, "KeepAlive"), Some(false));
+
+        let mixed_plist = "<dict><key>RunAtLoad</key><false/><key>KeepAlive</key><true/></dict>";
+        let mixed = sys::unit("", "/tmp/llmpipe.log", Some(mixed_plist));
+        assert_eq!(sys::parse_bool_key(&mixed, "RunAtLoad"), Some(false));
+        assert_eq!(sys::parse_bool_key(&mixed, "KeepAlive"), Some(true));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn systemd_unit_quotes_and_escapes_exec_start() {
+        let body = sys::unit_body("/opt/my \"bin\"/llmpipe", "", "/tmp/llmpipe.log");
+        assert!(body.contains("ExecStart=\"/opt/my \\\"bin\\\"/llmpipe\" serve\n"));
+    }
+
+    #[test]
+    fn resolve_install_home_inherits_existing_unit_and_allows_env_override() {
+        let user_home = "/Users/example";
+        assert_eq!(
+            resolve_install_home(None, Some("/Volumes/SSD/llmpipe"), user_home),
+            ("/Volumes/SSD/llmpipe".into(), Some("/Volumes/SSD/llmpipe".into()))
+        );
+        assert_eq!(
+            resolve_install_home(
+                Some("/Volumes/New/llmpipe"),
+                Some("/Volumes/SSD/llmpipe"),
+                user_home
+            ),
+            ("/Volumes/New/llmpipe".into(), Some("/Volumes/New/llmpipe".into()))
+        );
+        assert_eq!(
+            resolve_install_home(None, None, user_home),
+            ("/Users/example/.llmpipe".into(), None)
+        );
+    }
+
+    #[test]
+    fn keep_sessions_secs_prefers_env_then_unit_then_default() {
+        assert_eq!(parse_keep_sessions_secs(Some("3600"), Some("7200")), 3600);
+        assert_eq!(parse_keep_sessions_secs(None, Some("7200")), 7200);
+        assert_eq!(parse_keep_sessions_secs(Some("bad"), Some("7200")), 7200);
+        assert_eq!(parse_keep_sessions_secs(Some("bad"), Some("nope")), DEFAULT_KEEP_SESSIONS_SECS);
+        assert_eq!(parse_keep_sessions_secs(None, None), DEFAULT_KEEP_SESSIONS_SECS);
+        assert_eq!(format_keep_window(24 * 3600), "24h");
+        assert_eq!(format_keep_window(1800), "30m");
+        assert_eq!(format_keep_window(45), "45s");
     }
 }

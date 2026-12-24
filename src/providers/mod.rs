@@ -78,7 +78,6 @@ pub struct BackendSpec {
     pub id: &'static str,
     pub default_context: u64,
     pub input_modalities: &'static [&'static str],
-    pub supports_images: bool,
     pub supports_native_pdf: bool,
     pub reasoning_efforts: &'static [&'static str],
     pub max_concurrency_cap: Option<usize>,
@@ -86,11 +85,16 @@ pub struct BackendSpec {
     pub default_models: &'static [&'static str],
 }
 
+impl BackendSpec {
+    pub fn supports_images(&self) -> bool {
+        self.input_modalities.contains(&"image")
+    }
+}
+
 const CLAUDE_SPEC: BackendSpec = BackendSpec {
     id: "claude",
     default_context: 200_000,
     input_modalities: &["text", "image", "file"],
-    supports_images: true,
     supports_native_pdf: true,
     reasoning_efforts: &["low", "medium", "high", "xhigh", "max"],
     max_concurrency_cap: None,
@@ -107,7 +111,6 @@ const CODEX_SPEC: BackendSpec = BackendSpec {
     id: "codex",
     default_context: 272_000,
     input_modalities: &["text", "image", "file"],
-    supports_images: true,
     supports_native_pdf: false,
     reasoning_efforts: &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
     max_concurrency_cap: None,
@@ -123,7 +126,6 @@ const AGY_SPEC: BackendSpec = BackendSpec {
     id: "agy",
     default_context: 1_000_000,
     input_modalities: &["text", "file"],
-    supports_images: false,
     supports_native_pdf: false,
     reasoning_efforts: &["none", "low", "medium", "high", "xhigh", "max"],
     max_concurrency_cap: Some(1),
@@ -289,37 +291,35 @@ pub async fn run_probe_cmd(
             .spawn()?,
         None,
     );
-    let pid = proc.child.id();
     let mut out = proc.child.stdout.take().expect("stdout piped");
     let mut err = proc.child.stderr.take().expect("stderr piped");
     let res = tokio::time::timeout(timeout, async {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         tokio::try_join!(out.read_to_end(&mut stdout), err.read_to_end(&mut stderr))?;
+        if let Some(pid) = proc.child.id() {
+            // Wait briefly for the leader to become an unreaped zombie so we
+            // preserve its real exit status while still owning its pgid.
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+            while !leader_exited(pid) && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // SAFETY: the leader has not been reaped yet, so `pid` (and its
+            // pgid) cannot have been reused; an empty group returns ESRCH.
+            unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+        }
         let status = proc.child.wait().await?;
         Ok::<Output, std::io::Error>(Output { status, stdout, stderr })
     })
     .await;
     match res {
-        Ok(Ok(output)) => {
-            if let Some(pid) = pid {
-                // SAFETY: killpg only sends a signal; an empty group fails with ESRCH.
-                unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
-            }
-            Ok(output)
-        }
+        Ok(Ok(output)) => Ok(output),
         Ok(Err(e)) => {
             proc.kill();
-            if let Some(pid) = pid {
-                unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
-            }
             Err(e)
         }
         Err(_) => {
             proc.kill();
-            if let Some(pid) = pid {
-                unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
-            }
             Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!("timed out after {}s", timeout.as_secs()),
@@ -618,12 +618,15 @@ mod tests {
             assert!(!spec.reasoning_efforts.is_empty());
             assert!(!spec.default_models.is_empty());
             assert_eq!(
-                spec.supports_images,
+                spec.supports_images(),
                 spec.input_modalities.contains(&"image"),
-                "{} supports_images must match input_modalities",
+                "{} supports_images() must match input_modalities",
                 spec.id
             );
         }
+        assert!(Backend::Claude.spec().supports_images());
+        assert!(Backend::Codex.spec().supports_images());
+        assert!(!Backend::Agy.spec().supports_images());
         assert_eq!(Backend::Agy.spec().max_concurrency_cap, Some(1));
         assert_eq!(Backend::Claude.spec().max_concurrency_cap, None);
         assert_eq!(Backend::Codex.spec().max_concurrency_cap, None);
@@ -664,5 +667,25 @@ mod tests {
         for m in ["anthropic/claude-opus-5", "openai/gpt-4o", "Claude/opus"] {
             assert!(route(m).is_err(), "{m}");
         }
+    }
+
+    #[tokio::test]
+    async fn run_probe_cmd_preserves_exit_status_and_handles_timeout() {
+        let ok = run_probe_cmd("sh", &[], &["-c", "printf hello; printf err >&2"], Duration::from_secs(5))
+            .await
+            .expect("probe succeeds");
+        assert!(ok.status.success());
+        assert_eq!(ok.stdout, b"hello");
+        assert_eq!(ok.stderr, b"err");
+
+        let nonzero = run_probe_cmd("sh", &[], &["-c", "exit 42"], Duration::from_secs(5))
+            .await
+            .expect("nonzero exit still returns Output");
+        assert_eq!(nonzero.status.code(), Some(42));
+
+        let err = run_probe_cmd("sh", &[], &["-c", "sleep 10"], Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }
 }

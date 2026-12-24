@@ -256,7 +256,7 @@ pub fn spawn(
     let mut cmd = Command::new("codex");
     cmd.env("CODEX_HOME", &env.home);
     if checkout.resume_id.is_some() {
-        cmd.args(["exec", "resume", "--json", "--skip-git-repo-check"])
+        cmd.args(["exec", "--ignore-user-config", "resume", "--json", "--skip-git-repo-check"])
             .args(["-c", "sandbox_mode=read-only"]);
     } else {
         cmd.args(["exec", "--json", "--ignore-user-config", "--skip-git-repo-check"])

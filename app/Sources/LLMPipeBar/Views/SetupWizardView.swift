@@ -20,8 +20,6 @@ struct SetupWizardView: View {
 
     @State private var detectedCLIs: (claude: Bool, codex: Bool, agy: Bool) = (false, false, false)
     @State private var selectClaude: Bool = false
-    @State private var selectCodex: Bool = false
-    @State private var selectAgy: Bool = false
     @State private var codexSignedIn: Bool = false
     @State private var agySignedIn: Bool = false
 
@@ -227,7 +225,7 @@ struct SetupWizardView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Set up LLMPipe")
                         .font(.title2.weight(.semibold))
-                    Text("Choose which local CLI providers to connect.")
+                    Text("Claude is optional; installed Codex and Agy CLIs are auto-detected.")
                         .font(.callout)
                         .foregroundColor(.secondary)
                 }
@@ -248,17 +246,15 @@ struct SetupWizardView: View {
                     found: detectedCLIs.claude,
                     isSelected: $selectClaude
                 )
-                backendChoiceRow(
+                detectedProviderRow(
                     title: "Codex",
                     cliName: "codex",
-                    found: detectedCLIs.codex,
-                    isSelected: $selectCodex
+                    found: detectedCLIs.codex
                 )
-                backendChoiceRow(
+                detectedProviderRow(
                     title: "Agy",
                     cliName: "agy",
-                    found: detectedCLIs.agy,
-                    isSelected: $selectAgy
+                    found: detectedCLIs.agy
                 )
 
                 if !hasAnyDetectedCLI {
@@ -336,13 +332,42 @@ struct SetupWizardView: View {
         }
     }
 
-    // MARK: - Step 2: Connect Selected Backends
+    private func detectedProviderRow(
+        title: String,
+        cliName: String,
+        found: Bool
+    ) -> some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: found ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 13))
+                    .foregroundColor(found ? .green : .secondary.opacity(0.45))
+                    .frame(width: 16, alignment: .center)
+                Text(title)
+                    .font(.callout.weight(.medium))
+                Text("\(cliName) CLI")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                if found {
+                    Text("· Auto-detected")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            }
 
-    private var selectedBackends: [BackendProvider] {
+            Spacer()
+
+            foundBadge(found: found)
+        }
+    }
+
+    // MARK: - Step 2: Connect Detected Backends
+
+    private var connectableBackends: [BackendProvider] {
         var list: [BackendProvider] = []
         if selectClaude { list.append(.claude) }
-        if selectCodex { list.append(.codex) }
-        if selectAgy { list.append(.agy) }
+        if detectedCLIs.codex { list.append(.codex) }
+        if detectedCLIs.agy { list.append(.agy) }
         return list
     }
 
@@ -356,15 +381,15 @@ struct SetupWizardView: View {
                     .foregroundColor(.secondary)
             }
 
-            if selectedBackends.isEmpty {
-                Text("No providers selected. You can start the gateway now and connect providers later.")
+            if connectableBackends.isEmpty {
+                Text("No providers to connect. You can start the gateway now and connect providers later.")
                     .font(.callout)
                     .foregroundColor(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .wizardCard()
             } else {
                 VStack(spacing: 12) {
-                    ForEach(selectedBackends) { backend in
+                    ForEach(connectableBackends) { backend in
                         connectCard(for: backend)
                     }
                 }
@@ -671,12 +696,8 @@ struct SetupWizardView: View {
 
         if autoSelectAllFound {
             selectClaude = detected.claude
-            selectCodex = detected.codex
-            selectAgy = detected.agy
         } else {
             if !detected.claude { selectClaude = false } else if !previous.claude { selectClaude = true }
-            if !detected.codex { selectCodex = false } else if !previous.codex { selectCodex = true }
-            if !detected.agy { selectAgy = false } else if !previous.agy { selectAgy = true }
         }
     }
 

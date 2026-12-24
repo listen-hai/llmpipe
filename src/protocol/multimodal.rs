@@ -1,6 +1,6 @@
 //! OpenRouter-compatible multimodal input parsing and preparation.
 //!
-//! Runs at the HTTP boundary under the backend concurrency slot:
+//! Runs at the HTTP boundary before acquiring a backend concurrency slot:
 //! validates `messages[].content[]` parts, decodes base64 `data:` URLs with a
 //! 20 MiB cap, inlines text files (and `pdftotext`-extracted PDFs for backends
 //! without native PDF input), collects binary image/PDF attachments indexed by
@@ -24,8 +24,12 @@ const MAX_BASE64_LEN: usize = (MAX_ATTACHMENT_BYTES / 3 + 1) * 4;
 const MAX_PDF_TEXT_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum stderr bytes buffered from `pdftotext` (64 KiB).
 const MAX_PDF_ERR_BYTES: usize = 64 * 1024;
-/// Maximum total non-text attachments per request.
+/// Maximum non-text attachments in a single message.
 const MAX_ATTACHMENTS: usize = 16;
+/// Upper bound on total non-text attachments across a full multi-turn history,
+/// high enough that long chats with historical images do not brick while still
+/// bounding decode and `pdftotext` work.
+const MAX_TOTAL_ATTACHMENTS: usize = 128;
 
 /// Per-request temporary directory for backends that read media from disk.
 /// Removed automatically when dropped (after `Proc::drop` kills the CLI group).
@@ -308,7 +312,7 @@ pub async fn prepare(
     let mut out_messages = Vec::with_capacity(messages.len());
     let mut images = Vec::new();
     let mut pdfs = Vec::new();
-    let mut attachments = 0usize;
+    let mut total_attachments = 0usize;
 
     for (idx, msg) in messages.iter().enumerate() {
         let parts = match msg.get("content") {
@@ -324,23 +328,31 @@ pub async fn prepare(
                 ));
             }
         };
+        let mut msg_attachments = 0usize;
         let mut new_parts = Vec::with_capacity(parts.len());
         for part in parts {
             match part.get("type").and_then(Value::as_str) {
                 Some("text") => new_parts.push(part.clone()),
                 None if part.get("text").is_some() => new_parts.push(part.clone()),
                 Some("image_url") => {
-                    attachments += 1;
-                    if attachments > MAX_ATTACHMENTS {
-                        return Err((
-                            format!("too many attachments (max {MAX_ATTACHMENTS})"),
-                            "invalid_attachment",
-                        ));
-                    }
-                    if !backend.spec().supports_images {
+                    if !backend.spec().supports_images() {
                         return Err((
                             format!("{} backend does not support image_url attachments", backend.spec().id),
                             "unsupported_modality",
+                        ));
+                    }
+                    msg_attachments += 1;
+                    if msg_attachments > MAX_ATTACHMENTS {
+                        return Err((
+                            format!("too many attachments in a single message (max {MAX_ATTACHMENTS})"),
+                            "invalid_attachment",
+                        ));
+                    }
+                    total_attachments += 1;
+                    if total_attachments > MAX_TOTAL_ATTACHMENTS {
+                        return Err((
+                            format!("too many attachments across conversation (max {MAX_TOTAL_ATTACHMENTS})"),
+                            "invalid_attachment",
                         ));
                     }
                     let Some(url) = part
@@ -385,10 +397,17 @@ pub async fn prepare(
                     new_parts.push(json!({"type": "text", "text": "[attached image]"}));
                 }
                 Some("file") => {
-                    attachments += 1;
-                    if attachments > MAX_ATTACHMENTS {
+                    msg_attachments += 1;
+                    if msg_attachments > MAX_ATTACHMENTS {
                         return Err((
-                            format!("too many attachments (max {MAX_ATTACHMENTS})"),
+                            format!("too many attachments in a single message (max {MAX_ATTACHMENTS})"),
+                            "invalid_attachment",
+                        ));
+                    }
+                    total_attachments += 1;
+                    if total_attachments > MAX_TOTAL_ATTACHMENTS {
+                        return Err((
+                            format!("too many attachments across conversation (max {MAX_TOTAL_ATTACHMENTS})"),
                             "invalid_attachment",
                         ));
                     }
@@ -663,6 +682,42 @@ mod tests {
             .await
             .err()
             .expect("excess attachments rejected");
+        assert_eq!(err.1, "invalid_attachment");
+    }
+
+    #[tokio::test]
+    async fn multi_turn_historical_images_succeed_past_per_message_cap() {
+        let turns = MAX_ATTACHMENTS + 4;
+        let mut msgs = Vec::with_capacity(turns * 2);
+        for i in 0..turns {
+            msgs.push(json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": format!("turn {i}")},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+                ]
+            }));
+            msgs.push(json!({"role": "assistant", "content": "ok"}));
+        }
+        let prep = prepare(&msgs, Backend::Codex)
+            .await
+            .expect("multi-turn history with >16 historical images should succeed");
+        assert_eq!(prep.images.len(), turns);
+        assert_eq!(prep.images.last().unwrap().0, (turns - 1) * 2);
+
+        // Total safety cap across the entire conversation is still enforced.
+        let excess: Vec<Value> = (0..=MAX_TOTAL_ATTACHMENTS)
+            .map(|_| {
+                json!({
+                    "role": "user",
+                    "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}]
+                })
+            })
+            .collect();
+        let err = prepare(&excess, Backend::Claude)
+            .await
+            .err()
+            .expect("excess total attachments rejected");
         assert_eq!(err.1, "invalid_attachment");
     }
 

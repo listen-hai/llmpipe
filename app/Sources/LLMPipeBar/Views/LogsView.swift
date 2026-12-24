@@ -12,7 +12,7 @@ struct LogsView: View {
                 Text("Logs")
                     .font(.title3.weight(.semibold))
 
-                Text(verbatim: "\(Self.formatLogBytes(logSizeBytes)) · auto-rotates at 5 MB")
+                Text(verbatim: "\(Self.formatLogBytes(logSizeBytes)) · Rotates at 5 MB")
                     .font(.caption2.weight(.medium))
                     .monospacedDigit()
                     .foregroundColor(.secondary)

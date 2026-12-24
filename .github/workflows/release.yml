@@ -14,6 +14,11 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Run Rust tests
         run: cargo test --locked
@@ -32,6 +37,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Verify tag matches Cargo.toml version
         run: |
@@ -40,6 +47,12 @@ jobs:
             echo "error: tag $GITHUB_REF_NAME does not match Cargo.toml version v${VERSION}" >&2
             exit 1
           fi
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Run Rust tests
+        run: cargo test --locked
 
       - name: Build macOS app & DMG
         run: ./scripts/build-dmg.sh

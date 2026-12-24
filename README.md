@@ -66,8 +66,8 @@ curl http://127.0.0.1:42069/v1/chat/completions \
 | Prefix / Model | CLI Backend | Auth |
 | --- | --- | --- |
 | `claude/<model>` or unprefixed (e.g. `sonnet`, `claude-sonnet-5`) | `claude` | `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token` (isolated `~/.llmpipe/claude`) |
-| `codex/<model>` (e.g. `codex/gpt-5.4`) | `codex` | `CODEX_HOME="$HOME/.llmpipe/codex" codex login` (isolated from `~/.codex`) |
-| `agy/<model>` (e.g. `agy/gemini-3-pro`) | `agy` | `agy login` (isolated via `--project <LLMPIPE_AGY_PROJECT>`, default `llmpipe`) |
+| `codex/<model>` (e.g. `codex/gpt-6.2-sol`) | `codex` | `CODEX_HOME="$HOME/.llmpipe/codex" codex login` (isolated from `~/.codex`) |
+| `agy/<model>` (e.g. `agy/gemini-4-carbon-medium`) | `agy` | `agy login` (isolated via `--project <LLMPIPE_AGY_PROJECT>`, default `llmpipe`; writes `~/.gemini/config/agents/llmpipe.md`, removed on uninstall) |
 
 - `/v1/models` advertises supported parameters (`tools`, `tool_choice`, `stream`,
   `reasoning_effort`) and known models, but is not a gate: any model name is
@@ -128,7 +128,9 @@ Subcommands: `install` `uninstall` `start` `stop` `restart` `status` `clean`
 
 - **Auth isolation**: Spawned `claude` runs with `~/.llmpipe/claude` and
   `CLAUDE_CODE_OAUTH_TOKEN`, never touching your interactive `~/.claude` login
-  (whose refresh tokens are single-use). The service unit — a LaunchAgent plist
+  (whose refresh tokens are single-use). Spawned `agy` uses
+  `--project <LLMPIPE_AGY_PROJECT>` and writes a minimal agent prompt at
+  `~/.gemini/config/agents/llmpipe.md` (removed on uninstall). The service unit — a LaunchAgent plist
   at `~/Library/LaunchAgents/dev.llmpipe.gateway.plist` on macOS, or a systemd
   user unit at `~/.config/systemd/user/llmpipe.service` on Linux — stores the
   token with mode `0600`. See [docs/AUTH.md](docs/AUTH.md) for details.
@@ -158,6 +160,7 @@ Subcommands: `install` `uninstall` `start` `stop` `restart` `status` `clean`
 | `LLMPIPE_CWD` | `~/.llmpipe/cwd` | Dedicated empty working directory for spawned CLIs |
 | `LLMPIPE_CODEX_HOME` | `~/.llmpipe/codex` | Isolated `CODEX_HOME` for `codex/` models |
 | `LLMPIPE_AGY_PROJECT` | `llmpipe` | `--project` name isolating `agy/` conversations |
+| `LLMPIPE_SKIP_CLAUDE` | *(unset)* | Set to `1` to install and run without a Claude OAuth token (`codex`/`agy` only) |
 
 ## Design & Known Limits
 

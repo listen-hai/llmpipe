@@ -48,12 +48,20 @@ struct SettingsView: View {
 
     private static let settingsLabelWidth: CGFloat = 128
 
+    private static func normalizedDataDir(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let path = trimmed.isEmpty
+            ? "\(NSHomeDirectory())/.llmpipe"
+            : (trimmed as NSString).expandingTildeInPath
+        return (path as NSString).standardizingPath
+    }
+
     private var hasUnsavedChanges: Bool {
         let saved = controller.savedConfig
         if portText.trimmingCharacters(in: .whitespacesAndNewlines) != String(saved.port) { return true }
         if maxConcurrentText.trimmingCharacters(in: .whitespacesAndNewlines) != String(saved.maxConcurrent) { return true }
         if timeoutText.trimmingCharacters(in: .whitespacesAndNewlines) != String(saved.timeoutSecs) { return true }
-        if llmpipeHomeText.trimmingCharacters(in: .whitespacesAndNewlines) != saved.llmpipeHome { return true }
+        if Self.normalizedDataDir(llmpipeHomeText) != Self.normalizedDataDir(saved.llmpipeHome) { return true }
         if tokenText.trimmingCharacters(in: .whitespacesAndNewlines) != saved.token { return true }
         return false
     }

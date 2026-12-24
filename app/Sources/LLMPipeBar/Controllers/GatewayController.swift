@@ -68,9 +68,6 @@ final class GatewayController: ObservableObject {
             requestNotificationAuthorizationIfNeeded()
         }
         startPolling()
-        Task { [weak self] in
-            await self?.refreshProviderAuthStatus()
-        }
     }
 
     deinit {
@@ -180,10 +177,15 @@ final class GatewayController: ObservableObject {
     private func startPolling() {
         pollTask?.cancel()
         pollTask = Task { [weak self] in
+            var didInitialAuthRefresh = false
             while !Task.isCancelled {
                 if let controller = self {
                     if !controller.isRefreshingOnDemand {
                         await controller.refreshStatus()
+                        if !didInitialAuthRefresh {
+                            didInitialAuthRefresh = true
+                            await controller.refreshProviderAuthStatus()
+                        }
                     }
                 } else {
                     break

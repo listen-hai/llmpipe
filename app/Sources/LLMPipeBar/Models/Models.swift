@@ -318,6 +318,10 @@ struct GatewayConfig: Equatable, Sendable {
     var routingURL: URL? {
         URL(string: "http://127.0.0.1:\(port)/routing")
     }
+
+    var modelsURL: URL? {
+        URL(string: "http://127.0.0.1:\(port)/v1/models")
+    }
 }
 
 // MARK: - Routing Configuration

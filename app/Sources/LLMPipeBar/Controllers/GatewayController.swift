@@ -21,6 +21,7 @@ final class GatewayController: ObservableObject {
     @Published var agySignedIn: Bool = false
     @Published var detectedCLIs: (claude: Bool, codex: Bool, agy: Bool) = (false, false, false)
     @Published var routingConfig: RoutingConfig = .empty
+    @Published var availableModels: [String] = []
     @Published var isSavingRouting: Bool = false
     @Published var hasLoadedRouting: Bool = false
 
@@ -39,6 +40,7 @@ final class GatewayController: ObservableObject {
     private var quotaAlertTracker = QuotaAlertTracker()
     private var didRequestNotificationAuth: Bool = false
     private var routingGeneration: UInt64 = 0
+    private var modelsGeneration: UInt64 = 0
 
     private var canUseNotifications: Bool {
         Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
@@ -274,26 +276,74 @@ final class GatewayController: ObservableObject {
                 handleQuotaAlerts(for: status)
                 if !hasLoadedRouting {
                     await loadRouting()
+                    await loadAvailableModels()
+                } else if refreshQuotas || availableModels.isEmpty {
+                    await loadAvailableModels()
                 }
             } else if http.statusCode == 401 || http.statusCode == 403 {
                 connectionState = .unauthorized
                 hasLoadedRouting = false
+                availableModels = []
                 setPollError("Gateway rejected Bearer token (HTTP \(http.statusCode)).")
             } else if !(refreshQuotas && isRunning) {
                 connectionState = .stopped
                 hasLoadedRouting = false
+                availableModels = []
             }
         } catch {
             guard generation == pollGeneration else { return }
             if !(refreshQuotas && isRunning) {
                 connectionState = .stopped
                 hasLoadedRouting = false
+                availableModels = []
             }
         }
         lastUpdated = Date()
     }
 
     // MARK: - Routing Rules
+
+    private struct ModelsListResponse: Decodable {
+        struct ModelEntry: Decodable {
+            let id: String
+        }
+        let data: [ModelEntry]
+    }
+
+    func loadAvailableModels() async {
+        guard let url = config.modelsURL else { return }
+
+        modelsGeneration &+= 1
+        let gen = modelsGeneration
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 12
+        let token = config.token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard gen == modelsGeneration else { return }
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                return
+            }
+            let decoded = try JSONDecoder().decode(ModelsListResponse.self, from: data)
+            let aliasKeys = Set(routingConfig.aliases.keys)
+            var seen = Set<String>()
+            var filtered: [String] = []
+            for entry in decoded.data {
+                let id = entry.id.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !id.isEmpty, !aliasKeys.contains(id), seen.insert(id).inserted else { continue }
+                filtered.append(id)
+            }
+            availableModels = filtered
+        } catch {
+            // Silent failure on background/initial load
+        }
+    }
 
     func loadRouting() async {
         guard let url = config.routingURL else { return }
@@ -369,6 +419,7 @@ final class GatewayController: ObservableObject {
                 hasLoadedRouting = true
                 clearError()
                 showToast("Routing rules saved")
+                await loadAvailableModels()
                 return true
             }
 

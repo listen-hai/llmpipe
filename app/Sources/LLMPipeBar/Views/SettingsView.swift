@@ -47,32 +47,82 @@ struct SettingsView: View {
     @State private var activeAlert: DestructiveAlert?
     @State private var newAliasFrom: String = ""
     @State private var newAliasTo: String = ""
-    @State private var newFallbackSource: String = ""
-    @State private var newFallbackTargets: String = ""
+    @State private var newFallbackSource: String = "claude/*"
+    @State private var newFallbackTarget: String = ""
 
     private static let settingsLabelWidth: CGFloat = 128
+
+    private static let fallbackSourcePresets: [(label: String, value: String)] = [
+        ("Any Claude (claude/*)", "claude/*"),
+        ("Any Codex (codex/*)", "codex/*"),
+        ("Any Agy (agy/*)", "agy/*"),
+        ("All models (*)", "*"),
+    ]
 
     private var canEditRouting: Bool {
         controller.isRunning && controller.hasLoadedRouting && !controller.isSavingRouting
     }
 
+    private var effectiveAliasTo: String {
+        if controller.availableModels.contains(newAliasTo) {
+            return newAliasTo
+        }
+        return controller.availableModels.first ?? ""
+    }
+
+    private var effectiveFallbackSource: String {
+        let validSources = Set(Self.fallbackSourcePresets.map(\.value)).union(controller.availableModels)
+        if validSources.contains(newFallbackSource) {
+            return newFallbackSource
+        }
+        return "claude/*"
+    }
+
+    private var fallbackTargetOptions: [String] {
+        let source = effectiveFallbackSource
+        return controller.availableModels.filter { $0 != source }
+    }
+
+    private var effectiveFallbackTarget: String {
+        if fallbackTargetOptions.contains(newFallbackTarget) {
+            return newFallbackTarget
+        }
+        return fallbackTargetOptions.first ?? ""
+    }
+
+    private var aliasToBinding: Binding<String> {
+        Binding(
+            get: { effectiveAliasTo },
+            set: { newAliasTo = $0 }
+        )
+    }
+
+    private var fallbackSourceBinding: Binding<String> {
+        Binding(
+            get: { effectiveFallbackSource },
+            set: { newFallbackSource = $0 }
+        )
+    }
+
+    private var fallbackTargetBinding: Binding<String> {
+        Binding(
+            get: { effectiveFallbackTarget },
+            set: { newFallbackTarget = $0 }
+        )
+    }
+
     private var canAddAlias: Bool {
         canEditRouting
             && !newAliasFrom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !newAliasTo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    private var parsedNewFallbackTargets: [String] {
-        newFallbackTargets
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+            && !effectiveAliasTo.isEmpty
     }
 
     private var canAddFallback: Bool {
-        canEditRouting
-            && !newFallbackSource.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !parsedNewFallbackTargets.isEmpty
+        guard canEditRouting, !effectiveFallbackSource.isEmpty, !effectiveFallbackTarget.isEmpty else {
+            return false
+        }
+        let existing = controller.routingConfig.fallbacks[effectiveFallbackSource] ?? []
+        return existing.count < 4 && !existing.contains(effectiveFallbackTarget)
     }
 
     private static func normalizedDataDir(_ raw: String) -> String {
@@ -232,9 +282,19 @@ struct SettingsView: View {
         .onAppear {
             controller.loadConfig()
             syncDraftFromConfig()
+            syncPickerSelections()
             if controller.isRunning {
-                Task { await controller.loadRouting() }
+                Task {
+                    await controller.loadRouting()
+                    await controller.loadAvailableModels()
+                }
             }
+        }
+        .onChange(of: controller.availableModels) { _ in
+            syncPickerSelections()
+        }
+        .onChange(of: newFallbackSource) { _ in
+            syncPickerSelections()
         }
         .alert(item: $activeAlert) { alert in
             switch alert {
@@ -302,9 +362,10 @@ struct SettingsView: View {
                     }
 
                     HStack(spacing: 6) {
-                        TextField("From", text: $newAliasFrom)
+                        TextField("e.g. gpt-4o", text: $newAliasFrom)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(.caption, design: .monospaced))
+                            .frame(minWidth: 110, maxWidth: 160)
                             .disabled(!canEditRouting)
                             .onSubmit { addAlias() }
 
@@ -312,11 +373,20 @@ struct SettingsView: View {
                             .font(.caption)
                             .foregroundColor(.secondary)
 
-                        TextField("To", text: $newAliasTo)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(.caption, design: .monospaced))
-                            .disabled(!canEditRouting)
-                            .onSubmit { addAlias() }
+                        Picker("", selection: aliasToBinding) {
+                            if controller.availableModels.isEmpty {
+                                Text("No models").tag("")
+                            } else {
+                                ForEach(controller.availableModels, id: \.self) { model in
+                                    Text(model).tag(model)
+                                }
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .controlSize(.small)
+                        .frame(maxWidth: .infinity)
+                        .disabled(!canEditRouting || controller.availableModels.isEmpty)
 
                         Button("Add") {
                             addAlias()
@@ -340,7 +410,7 @@ struct SettingsView: View {
                                 if let targets = controller.routingConfig.fallbacks[source] {
                                     routingRuleRow(
                                         source: source,
-                                        target: targets.joined(separator: ", "),
+                                        target: targets.joined(separator: " → "),
                                         helpText: "Remove fallback"
                                     ) {
                                         removeFallback(source)
@@ -351,21 +421,41 @@ struct SettingsView: View {
                     }
 
                     HStack(spacing: 6) {
-                        TextField("When", text: $newFallbackSource)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(.caption, design: .monospaced))
-                            .disabled(!canEditRouting)
-                            .onSubmit { addFallback() }
+                        Picker("", selection: fallbackSourceBinding) {
+                            ForEach(Self.fallbackSourcePresets, id: \.value) { preset in
+                                Text(preset.label).tag(preset.value)
+                            }
+                            if !controller.availableModels.isEmpty {
+                                Divider()
+                                ForEach(controller.availableModels, id: \.self) { model in
+                                    Text(model).tag(model)
+                                }
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .controlSize(.small)
+                        .frame(maxWidth: .infinity)
+                        .disabled(!canEditRouting)
 
                         Text("→")
                             .font(.caption)
                             .foregroundColor(.secondary)
 
-                        TextField("Fallback(s) (comma-separated)", text: $newFallbackTargets)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(.caption, design: .monospaced))
-                            .disabled(!canEditRouting)
-                            .onSubmit { addFallback() }
+                        Picker("", selection: fallbackTargetBinding) {
+                            if fallbackTargetOptions.isEmpty {
+                                Text("No models").tag("")
+                            } else {
+                                ForEach(fallbackTargetOptions, id: \.self) { model in
+                                    Text(model).tag(model)
+                                }
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .controlSize(.small)
+                        .frame(maxWidth: .infinity)
+                        .disabled(!canEditRouting || fallbackTargetOptions.isEmpty)
 
                         Button("Add") {
                             addFallback()
@@ -419,9 +509,15 @@ struct SettingsView: View {
         .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
     }
 
+    private func syncPickerSelections() {
+        newAliasTo = effectiveAliasTo
+        newFallbackSource = effectiveFallbackSource
+        newFallbackTarget = effectiveFallbackTarget
+    }
+
     private func addAlias() {
         let from = newAliasFrom.trimmingCharacters(in: .whitespacesAndNewlines)
-        let to = newAliasTo.trimmingCharacters(in: .whitespacesAndNewlines)
+        let to = effectiveAliasTo
         guard canEditRouting, !from.isEmpty, !to.isEmpty else { return }
 
         var next = controller.routingConfig
@@ -429,7 +525,6 @@ struct SettingsView: View {
         Task {
             if await controller.saveRouting(next) {
                 newAliasFrom = ""
-                newAliasTo = ""
             }
         }
     }
@@ -444,17 +539,17 @@ struct SettingsView: View {
     }
 
     private func addFallback() {
-        let source = newFallbackSource.trimmingCharacters(in: .whitespacesAndNewlines)
-        let targets = parsedNewFallbackTargets
-        guard canEditRouting, !source.isEmpty, !targets.isEmpty else { return }
+        let source = effectiveFallbackSource
+        let target = effectiveFallbackTarget
+        guard canEditRouting, !source.isEmpty, !target.isEmpty else { return }
 
         var next = controller.routingConfig
-        next.fallbacks[source] = targets
+        var chain = next.fallbacks[source] ?? []
+        guard chain.count < 4, !chain.contains(target) else { return }
+        chain.append(target)
+        next.fallbacks[source] = chain
         Task {
-            if await controller.saveRouting(next) {
-                newFallbackSource = ""
-                newFallbackTargets = ""
-            }
+            await controller.saveRouting(next)
         }
     }
 

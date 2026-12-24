@@ -677,12 +677,12 @@ pub async fn chat(
         // switch to the next candidate before committing SSE headers. Cap the
         // pre-SSE peek at 15s so high-effort reasoning models commit and stream
         // immediately rather than triggering client TTFB timeouts.
-        let mut errs = Some(errs);
         let mut prefetched_out: Option<Out> = None;
         let mut prefetched_usage: Option<Value> = None;
         let mut prefetched_quota: Option<String> = None;
         let mut fallback_retry: Option<Response> = None;
         let mut terminal_err: Option<Response> = None;
+        let mut saw_eof = false;
 
         let _ = tokio::time::timeout(std::time::Duration::from_secs(15), async {
             loop {
@@ -702,7 +702,7 @@ pub async fn chat(
                         let code = classify(&m);
                         let status = status_for_code(code);
                         log_request(&request_id, candidate, true, status.as_u16(), reader.started.elapsed(), extract_usage(prefetched_usage.as_ref()), Some(code));
-                        let mut resp = with_quota(err(status, &m, code), prefetched_quota);
+                        let mut resp = with_quota(err(status, &m, code), prefetched_quota.take());
                         attach_diag_headers(&mut resp, &request_id, backend, candidate, fallback_from);
                         if is_fallback_code(code) {
                             fallback_retry = Some(resp);
@@ -714,7 +714,7 @@ pub async fn chat(
                     Step::Out(Out::Refused(kind)) => {
                         child.kill();
                         log_request(&request_id, candidate, true, StatusCode::BAD_GATEWAY.as_u16(), reader.started.elapsed(), extract_usage(prefetched_usage.as_ref()), Some("agent_action_refused"));
-                        let mut resp = with_quota(err(StatusCode::BAD_GATEWAY, &refusal(&kind), "agent_action_refused"), prefetched_quota);
+                        let mut resp = with_quota(err(StatusCode::BAD_GATEWAY, &refusal(&kind), "agent_action_refused"), prefetched_quota.take());
                         attach_diag_headers(&mut resp, &request_id, backend, candidate, fallback_from);
                         terminal_err = Some(resp);
                         break;
@@ -722,29 +722,35 @@ pub async fn chat(
                     Step::TimedOut => {
                         let m = format!("timed out after {}s", reader.deadline.as_secs());
                         log_request(&request_id, candidate, true, StatusCode::GATEWAY_TIMEOUT.as_u16(), reader.started.elapsed(), extract_usage(prefetched_usage.as_ref()), Some("timeout"));
-                        let mut resp = with_quota(err(StatusCode::GATEWAY_TIMEOUT, &m, "timeout"), prefetched_quota);
+                        let mut resp = with_quota(err(StatusCode::GATEWAY_TIMEOUT, &m, "timeout"), prefetched_quota.take());
                         attach_diag_headers(&mut resp, &request_id, backend, candidate, fallback_from);
                         terminal_err = Some(resp);
                         break;
                     }
                     Step::Eof => {
-                        let m = last_words(errs.take().expect("errs available")).await;
-                        let code = classify(&m);
-                        let status = status_for_code(code);
-                        log_request(&request_id, candidate, true, status.as_u16(), reader.started.elapsed(), extract_usage(prefetched_usage.as_ref()), Some(code));
-                        let mut resp = with_quota(err(status, &m, code), prefetched_quota);
-                        attach_diag_headers(&mut resp, &request_id, backend, candidate, fallback_from);
-                        if is_fallback_code(code) {
-                            fallback_retry = Some(resp);
-                        } else {
-                            terminal_err = Some(resp);
-                        }
+                        saw_eof = true;
                         break;
                     }
                 }
             }
         })
         .await;
+
+        if saw_eof {
+            let m = last_words(errs).await;
+            let code = classify(&m);
+            let status = status_for_code(code);
+            log_request(&request_id, candidate, true, status.as_u16(), reader.started.elapsed(), extract_usage(prefetched_usage.as_ref()), Some(code));
+            let mut resp = with_quota(err(status, &m, code), prefetched_quota);
+            attach_diag_headers(&mut resp, &request_id, backend, candidate, fallback_from);
+            if is_fallback_code(code) {
+                last_fallback_resp = Some(resp);
+                drop(child);
+                drop(permit);
+                continue;
+            }
+            return resp;
+        }
 
         if let Some(resp) = fallback_retry {
             last_fallback_resp = Some(resp);
@@ -759,7 +765,7 @@ pub async fn chat(
         let mut resp = Sse::new(stream(
             child,
             reader,
-            errs.take().expect("errs available"),
+            errs,
             permit,
             declared,
             request_id.clone(),

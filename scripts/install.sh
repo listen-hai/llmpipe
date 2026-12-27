@@ -13,15 +13,21 @@ APP_DIR="$LLMPIPE_HOME/app"
 BIN_DIR="$HOME/.local/bin"
 BIN_LINK="$BIN_DIR/llmpipe"
 
+stop_running_gateway() {
+  if command -v pkill >/dev/null 2>&1; then
+    pkill -f "$APP_DIR/dist/cli.js" 2>/dev/null || true
+    pkill -f "$BIN_LINK" 2>/dev/null || true
+    # Brief settle window so exiting daemon flushes cleanup before file removal
+    sleep 0.3
+  fi
+}
+
 uninstall_llmpipe() {
   echo ""
   echo "llmpipe — Clean Uninstall"
   echo "-------------------------"
 
-  # Stop any running llmpipe gateway processes started from our install dir
-  if command -v pkill >/dev/null 2>&1; then
-    pkill -f "$APP_DIR/dist/cli.js" 2>/dev/null || true
-  fi
+  stop_running_gateway
 
   if [ -L "$BIN_LINK" ] || [ -f "$BIN_LINK" ]; then
     rm -f "$BIN_LINK"
@@ -37,10 +43,29 @@ uninstall_llmpipe() {
     npm uninstall -g llmpipe >/dev/null 2>&1 || true
   fi
 
+  # Safety (P0-1): Only remove llmpipe-owned entries inside LLMPIPE_HOME, then rmdir if empty
+  local removed_any=0
+  for sub in app cwd; do
+    if [ -e "$LLMPIPE_HOME/$sub" ]; then
+      rm -rf "$LLMPIPE_HOME/$sub"
+      echo "✓ Removed $LLMPIPE_HOME/$sub"
+      removed_any=1
+    fi
+  done
+  for file in config.json routing.json agent-token; do
+    if [ -e "$LLMPIPE_HOME/$file" ]; then
+      rm -f "$LLMPIPE_HOME/$file"
+      echo "✓ Removed $LLMPIPE_HOME/$file"
+      removed_any=1
+    fi
+  done
   if [ -d "$LLMPIPE_HOME" ]; then
-    rm -rf "$LLMPIPE_HOME"
-    echo "✓ Removed $LLMPIPE_HOME"
-  else
+    if rmdir "$LLMPIPE_HOME" 2>/dev/null; then
+      echo "✓ Removed empty directory $LLMPIPE_HOME"
+    else
+      echo "- Kept $LLMPIPE_HOME (contains unrelated files)"
+    fi
+  elif [ "$removed_any" -eq 0 ]; then
     echo "- Not present: $LLMPIPE_HOME"
   fi
 
@@ -53,6 +78,14 @@ for arg in "$@"; do
   case "$arg" in
     --uninstall|-u)
       uninstall_llmpipe
+      ;;
+    --help|-h)
+      echo "Usage: install.sh [--uninstall]"
+      exit 0
+      ;;
+    *)
+      echo "Error: Unknown option '$arg' (supported: --uninstall, --help)" >&2
+      exit 1
       ;;
   esac
 done
@@ -78,26 +111,30 @@ if ! command -v git >/dev/null 2>&1; then
   exit 1
 fi
 
-# 2. Clone or update into ~/.llmpipe/app
+# 2. Clone or update into ~/.llmpipe/app (refuse to delete non-git existing directories!)
 mkdir -p "$LLMPIPE_HOME" "$BIN_DIR"
 chmod 700 "$LLMPIPE_HOME"
 
 if [ -d "$APP_DIR/.git" ]; then
   echo "Updating existing installation in $APP_DIR..."
   git -C "$APP_DIR" fetch --depth 1 origin "$REF"
-  git -C "$APP_DIR" reset --hard "origin/$REF"
+  git -C "$APP_DIR" reset --hard FETCH_HEAD
+elif [ -e "$APP_DIR" ]; then
+  echo "Error: $APP_DIR already exists and is not a git repository; refusing to overwrite." >&2
+  exit 1
 else
-  rm -rf "$APP_DIR"
   git clone --depth 1 --branch "$REF" "$REPO_URL" "$APP_DIR"
 fi
 
-# 3. Install dependencies and build
+# 3. Install dependencies (`prepare` script builds dist/ automatically)
 cd "$APP_DIR"
 if command -v pnpm >/dev/null 2>&1; then
   pnpm install --frozen-lockfile
-  pnpm build
 else
   npm install
+fi
+
+if [ ! -f "$APP_DIR/dist/cli.js" ]; then
   npm run build
 fi
 

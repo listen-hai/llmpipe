@@ -614,11 +614,7 @@ export async function handleResponses(c: Context, deps: ResponsesHandlerDeps): P
     tool_choice: raw.tool_choice === null ? undefined : raw.tool_choice,
     stream: isStreaming,
     reasoning_effort: raw.reasoning?.effort ?? undefined,
-    temperature: raw.temperature ?? undefined,
-    top_p: raw.top_p ?? undefined,
-    max_tokens: raw.max_output_tokens ?? undefined,
     output_schema: outputSchema,
-    user: raw.user ?? undefined,
   };
 
   const applyHeaders = (
@@ -716,7 +712,6 @@ export async function handleResponses(c: Context, deps: ResponsesHandlerDeps): P
   if (!isStreaming) {
     try {
       const result = await deps.runner.runCollect({
-        requestedModel,
         req: canonicalReq,
         targets,
         idemClaim,
@@ -778,7 +773,6 @@ export async function handleResponses(c: Context, deps: ResponsesHandlerDeps): P
   let handle;
   try {
     handle = await deps.runner.startStream({
-      requestedModel,
       req: canonicalReq,
       targets,
       idemClaim,

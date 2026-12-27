@@ -27,7 +27,6 @@ export interface TurnRunnerDeps {
 }
 
 export interface IdempotencyOwnerClaim {
-  storageKey: string;
   resolve: (result: ModelTurnResult) => void;
   reject: (err: Error) => void;
 }
@@ -55,11 +54,9 @@ interface StreamAttemptState {
   done: boolean;
   error: GatewayError | null;
   peekSettled: boolean;
-  childAbort: AbortController;
   runPromise: Promise<{
     sessionMode: SessionMode;
     usage?: NormalizedUsage;
-    quota?: Record<string, unknown>;
     overage?: boolean;
   }>;
 }
@@ -71,7 +68,7 @@ function awaitWithSignalAndTimeout<T>(promise: Promise<T>, signal: AbortSignal, 
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
       signal.removeEventListener('abort', onAbort);
-      reject(new GatewayError(504, 'request_timeout', 'Request timed out waiting for in-flight idempotent turn', false));
+      reject(new GatewayError(504, 'waiter_timeout', 'Request timed out waiting for in-flight idempotent turn', false));
     }, timeoutMs);
     const onAbort = () => {
       clearTimeout(timer);
@@ -193,7 +190,7 @@ export class TurnRunner {
       }
       if (res.role === 'owner') {
         return {
-          claim: { storageKey, resolve: res.resolve, reject: res.reject },
+          claim: { resolve: res.resolve, reject: res.reject },
           replayed: null,
         };
       }
@@ -201,8 +198,13 @@ export class TurnRunner {
         const result = await awaitWithSignalAndTimeout(res.promise, clientSignal, this.deps.cfg.requestTimeoutMs);
         return { claim: null, replayed: result };
       } catch (err) {
-        if (err instanceof GatewayError && (err.status === 499 || err.status === 504)) {
-          throw err;
+        // P1-5: Only abort waiter if THIS client disconnected or THIS waiter timed out —
+        // if the previous owner aborted (499) or timed out (504), let this waiter loop and claim ownership!
+        if (clientSignal.aborted) {
+          throw new GatewayError(499, 'client_closed', 'Client disconnected');
+        }
+        if (err instanceof GatewayError && err.code === 'waiter_timeout') {
+          throw new GatewayError(504, 'request_timeout', err.message, false);
         }
         // Previous owner failed; loop around to atomically claim ownership if still alive
       }
@@ -214,7 +216,7 @@ export class TurnRunner {
     req: ChatCompletionRequest,
     onEvent: (ev: ModelTurnEvent) => void,
     signal: AbortSignal,
-  ): Promise<{ sessionMode: SessionMode; usage?: NormalizedUsage; quota?: Record<string, unknown>; overage?: boolean }> {
+  ): Promise<{ sessionMode: SessionMode; usage?: NormalizedUsage; overage?: boolean }> {
     if (target.backend === 'codex') {
       return this.deps.codex.runModelTurn(target.model, req, onEvent, signal);
     }
@@ -233,7 +235,6 @@ export class TurnRunner {
 
   /** Non-streaming execution with fallback chain & atomic idempotency replay. */
   async runCollect(params: {
-    requestedModel: string;
     req: ChatCompletionRequest;
     targets: ResolvedTarget[];
     idemClaim: IdempotencyOwnerClaim | null;
@@ -322,7 +323,6 @@ export class TurnRunner {
 
   /** Streaming execution with per-attempt isolated state & pre-content fallback peek. */
   async startStream(params: {
-    requestedModel: string;
     req: ChatCompletionRequest;
     targets: ResolvedTarget[];
     idemClaim: IdempotencyOwnerClaim | null;
@@ -367,7 +367,6 @@ export class TurnRunner {
         done: false,
         error: null,
         peekSettled: false,
-        childAbort,
         runPromise: Promise.resolve({ sessionMode: 'live' }),
       };
 

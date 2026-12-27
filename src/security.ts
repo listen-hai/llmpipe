@@ -5,7 +5,7 @@ import type { Context, Next } from 'hono';
 import type { AppConfig } from './config.js';
 import { GatewayError } from './types.js';
 
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
 export function isAllowedLoopbackHost(hostHeader: string | undefined): boolean {
   if (!hostHeader) return false;
@@ -147,16 +147,15 @@ export function assertWorkspaceAllowed(cwd: string, allowedWorkspaces: string[])
     throw new GatewayError(
       403,
       'workspace_not_allowed',
-      'Mode B agent delegation requires LLMPIPE_ALLOWED_WORKSPACES to be configured with allowed root directories',
+      'Mode B agent delegation requires allowed workspaces (run `llmpipe init` or set LLMPIPE_ALLOWED_WORKSPACES)',
     );
   }
-  // Check lexical path first before touching filesystem to avoid leaking existence of outside paths
   const resolvedTarget = path.resolve(cwd);
   let realTarget: string;
   try {
     realTarget = fs.realpathSync(resolvedTarget);
   } catch {
-    // Do not distinguish non-existent outside path from disallowed path
+    // Unified error message so disallowed and non-existent paths cannot be distinguished
     throw new GatewayError(403, 'workspace_not_allowed', 'Workspace is not accessible or outside LLMPIPE_ALLOWED_WORKSPACES');
   }
 

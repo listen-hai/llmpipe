@@ -32,12 +32,6 @@ function authHeaders(token?: string | null): Record<string, string> {
   return h;
 }
 
-export async function fetchGatewayStatus(baseUrl: string, token?: string | null): Promise<GatewayStatusSnapshot> {
-  const res = await fetch(`${baseUrl}/status`, { headers: authHeaders(token) });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return (await res.json()) as GatewayStatusSnapshot;
-}
-
 export async function fetchGatewayModels(baseUrl: string, token?: string | null): Promise<AdvertisedModel[]> {
   const res = await fetch(`${baseUrl}/v1/models`, { headers: authHeaders(token) });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);

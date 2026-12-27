@@ -194,10 +194,8 @@ export async function handleChatCompletions(c: Context, deps: OpenAIHandlerDeps)
     messages: raw.messages.map((m) => ({
       role: m.role,
       content: m.content,
-      ...(m.name ? { name: m.name } : {}),
       ...(m.tool_call_id ? { tool_call_id: m.tool_call_id } : {}),
       ...(m.tool_calls && m.tool_calls.length > 0 ? { tool_calls: m.tool_calls } : {}),
-      ...(m.reasoning_content ? { reasoning_content: m.reasoning_content } : {}),
     })),
     tools: raw.tools
       ? raw.tools.map((t) => ({
@@ -219,9 +217,7 @@ export async function handleChatCompletions(c: Context, deps: OpenAIHandlerDeps)
     temperature: raw.temperature ?? undefined,
     top_p: raw.top_p ?? undefined,
     stop: raw.stop ?? undefined,
-    response_format: raw.response_format ?? undefined,
     output_schema: outputSchema,
-    user: raw.user ?? undefined,
   };
 
   if (body.tool_choice !== undefined && body.tool_choice !== 'auto' && body.tool_choice !== 'none') {
@@ -326,7 +322,6 @@ export async function handleChatCompletions(c: Context, deps: OpenAIHandlerDeps)
   if (!isStreaming) {
     try {
       const result = await deps.runner.runCollect({
-        requestedModel,
         req: body,
         targets,
         idemClaim,
@@ -384,7 +379,6 @@ export async function handleChatCompletions(c: Context, deps: OpenAIHandlerDeps)
   let handle;
   try {
     handle = await deps.runner.startStream({
-      requestedModel,
       req: body,
       targets,
       idemClaim,

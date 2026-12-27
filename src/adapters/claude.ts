@@ -76,7 +76,6 @@ function createDeferred<T>(): Deferred<T> {
 
 export interface ToolNameMapper {
   extToInt: Map<string, string>;
-  intToExt: Map<string, string>;
   fullToExt: Map<string, string>;
 }
 
@@ -86,7 +85,6 @@ export function buildToolNameMapper(
 ): ToolNameMapper {
   const prefix = `mcp__${serverName}__`;
   const extToInt = new Map<string, string>();
-  const intToExt = new Map<string, string>();
   const fullToExt = new Map<string, string>();
   const used = new Set<string>();
 
@@ -101,10 +99,9 @@ export function buildToolNameMapper(
     }
     used.add(safe);
     extToInt.set(ext, safe);
-    intToExt.set(safe, ext);
     fullToExt.set(`${prefix}${safe}`, ext);
   }
-  return { extToInt, intToExt, fullToExt };
+  return { extToInt, fullToExt };
 }
 
 function normalizeClaudeEffort(effort: string | undefined): ClaudeOptions['effort'] | undefined {
@@ -491,12 +488,16 @@ export class ClaudeAdapter {
     req: ChatCompletionRequest,
     onEvent: (ev: ModelTurnEvent) => void,
     signal: AbortSignal,
-  ): Promise<{ sessionMode: SessionMode; usage?: NormalizedUsage; quota?: Record<string, unknown>; overage?: boolean }> {
+  ): Promise<{ sessionMode: SessionMode; usage?: NormalizedUsage; overage?: boolean }> {
     if (!this.isAvailable) {
       throw new GatewayError(501, 'backend_unavailable', 'claude backend is not available', true);
     }
     if (!this.cfg.claudeModeAEnabled) {
-      throw new GatewayError(403, 'mode_disabled', 'Claude Mode A is disabled by LLMPIPE_DISABLE_CLAUDE_MODE_A=1');
+      throw new GatewayError(
+        403,
+        'mode_disabled',
+        'Claude Mode A is disabled (check LLMPIPE_DISABLE_CLAUDE_MODE_A or claudeModeAEnabled in ~/.llmpipe/config.json)',
+      );
     }
     if (!this.isLoggedIn()) {
       throw new GatewayError(401, 'invalid_api_key', 'Claude is not authenticated (set CLAUDE_CODE_OAUTH_TOKEN)', true);
@@ -620,7 +621,7 @@ export class ClaudeAdapter {
           );
         }
 
-        return { sessionMode, usage: stepOutcome.usage, quota: this.quota?.raw, overage: latestOverage };
+        return { sessionMode, usage: stepOutcome.usage, overage: latestOverage };
       }
 
       const lastMsg = nonSystem[nonSystem.length - 1];
@@ -732,7 +733,7 @@ export class ClaudeAdapter {
         );
       }
 
-      return { sessionMode, usage: stepOutcome.usage, quota: this.quota?.raw, overage: latestOverage };
+      return { sessionMode, usage: stepOutcome.usage, overage: latestOverage };
     } finally {
       releaseRunning();
     }
@@ -756,7 +757,6 @@ export class ClaudeAdapter {
       systemHash,
       toolsHash,
       prefixHash,
-      messageCount: reqMessages.length + 1,
       updatedAt: Date.now(),
     });
   }
@@ -910,7 +910,7 @@ export class ClaudeAdapter {
             this.quota = { updatedAt: new Date().toISOString(), raw: info };
             this.telemetry?.notifyQuotaUpdated('claude', info);
             const overage = Boolean(info.isUsingOverage);
-            sink?.onEvent({ type: 'quota', quota: info, overage });
+            sink?.onEvent({ type: 'quota', overage });
             continue;
           }
 
@@ -984,7 +984,6 @@ export class ClaudeAdapter {
                   model,
                   sessionKey: liveSession.key,
                   callIds: calls.map((c) => c.id),
-                  createdAt: Date.now(),
                 });
 
                 sink.onEvent({ type: 'tool_calls', calls });
@@ -1210,7 +1209,10 @@ export class ClaudeAdapter {
         } else if (msg.type === 'result') {
           if (typeof msg.session_id === 'string') sessionId = msg.session_id;
           if (typeof msg.result === 'string' && !text) text = msg.result;
-          stopReason = msg.is_error === true ? 'error' : String(msg.subtype || 'success');
+          if (msg.is_error === true) {
+            throw new GatewayError(502, 'agent_failed', typeof msg.result === 'string' ? msg.result : 'claude agent failed');
+          }
+          stopReason = String(msg.subtype || 'success');
           const u = msg.usage as Record<string, number> | undefined;
           if (u) {
             const p =
@@ -1219,9 +1221,6 @@ export class ClaudeAdapter {
               Number(u.cache_creation_input_tokens || 0);
             const c = Number(u.output_tokens || 0);
             usage = { prompt_tokens: p, completion_tokens: c, total_tokens: p + c };
-          }
-          if (msg.is_error === true) {
-            throw new GatewayError(502, 'agent_failed', typeof msg.result === 'string' ? msg.result : 'claude agent failed');
           }
         }
       }

@@ -2,7 +2,6 @@ import crypto from 'node:crypto';
 import type { BackendId, ModelTurnResult, OpenAIMessage, OpenAIToolDefinition } from './types.js';
 
 export interface ReplayEntry {
-  key: string;
   createdAt: number;
   inFlight?: Promise<ModelTurnResult>;
   completed?: ModelTurnResult;
@@ -13,7 +12,6 @@ export interface ToolCallOwner {
   model: string;
   sessionKey: string;
   callIds: string[];
-  createdAt: number;
 }
 
 export interface CheckpointRecord {
@@ -24,7 +22,6 @@ export interface CheckpointRecord {
   systemHash: string;
   toolsHash: string;
   prefixHash: string;
-  messageCount: number;
   updatedAt: number;
 }
 
@@ -251,12 +248,12 @@ export class NativeLedger {
   }
 
   setInFlightReplay(key: string, promise: Promise<ModelTurnResult>): void {
-    const entry: ReplayEntry = { key, createdAt: Date.now(), inFlight: promise };
+    const entry: ReplayEntry = { createdAt: Date.now(), inFlight: promise };
     this.replays.set(key, entry);
     promise
       .then((completed) => {
         if (this.replays.get(key)?.inFlight === promise) {
-          this.replays.set(key, { key, createdAt: Date.now(), completed });
+          this.replays.set(key, { createdAt: Date.now(), completed });
           this.pruneReplays();
         }
       })

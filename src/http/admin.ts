@@ -5,6 +5,7 @@ import type { AgyAdapter } from '../adapters/agy.js';
 import type { ClaudeAdapter } from '../adapters/claude.js';
 import type { CodexAdapter } from '../adapters/codex.js';
 import type { AppConfig } from '../config.js';
+import { VERSION } from '../config.js';
 import type { AgentDelegationService } from '../mcp/server.js';
 import type { RoutingStore } from '../routing.js';
 import type { TelemetryHub } from '../runtime/telemetry.js';
@@ -77,7 +78,7 @@ export function registerAdminRoutes(app: Hono, deps: AdminDeps): void {
       agy: deps.agy.getStatus(),
     };
     return {
-      version: '2.0.0-alpha.1',
+      version: VERSION,
       home: deps.cfg.home,
       host: deps.cfg.host,
       port: deps.cfg.port,

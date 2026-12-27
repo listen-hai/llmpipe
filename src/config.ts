@@ -5,12 +5,14 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { z } from 'zod';
 
+export const VERSION = '2.0.0';
+
 export const UserConfigSchema = z.object({
   port: z.number().int().min(1).max(65535).optional(),
-  defaultModel: z.string().min(1).optional(),
-  allowedWorkspaces: z.array(z.string()).optional(),
+  defaultModel: z.string().trim().min(1).optional(),
+  allowedWorkspaces: z.array(z.string().trim().min(1)).optional(),
   allowYolo: z.boolean().optional(),
-  mcpServerName: z.string().min(1).max(16).optional(),
+  mcpServerName: z.string().trim().min(1).max(16).optional(),
   claudeModeAEnabled: z.boolean().optional(),
 });
 
@@ -60,12 +62,12 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
-function parseBool(raw: string | undefined, fallback = false): boolean {
-  if (raw === undefined) return fallback;
+function parseBoolOptional(raw: string | undefined): boolean | undefined {
+  if (raw === undefined) return undefined;
   const lc = raw.trim().toLowerCase();
   if (['1', 'true', 'yes', 'on'].includes(lc)) return true;
   if (['0', 'false', 'no', 'off'].includes(lc)) return false;
-  return fallback;
+  return undefined;
 }
 
 function whichBinary(name: string, override?: string): string | null {
@@ -89,15 +91,28 @@ export function isSameDir(a: string, b: string): boolean {
   }
 }
 
+/**
+ * Load `~/.llmpipe/config.json` fail-closed: if the file exists and is malformed,
+ * throw an actionable error instead of silently reverting security settings (P1-3).
+ */
 export function loadUserConfig(home: string): { config: UserConfig; exists: boolean } {
   const filePath = path.join(home, 'config.json');
   if (!fs.existsSync(filePath)) return { config: {}, exists: false };
+  let raw: unknown;
   try {
-    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    return { config: UserConfigSchema.parse(raw), exists: true };
-  } catch {
-    return { config: {}, exists: true };
+    raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch (err) {
+    throw new Error(
+      `Failed to parse ${filePath}: ${err instanceof Error ? err.message : String(err)}. Fix or remove the file to continue.`,
+    );
   }
+  const parsed = UserConfigSchema.safeParse(raw);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    const where = issue?.path.length ? issue.path.join('.') : 'root';
+    throw new Error(`Invalid configuration in ${filePath} (${where}): ${issue?.message ?? 'schema mismatch'}`);
+  }
+  return { config: parsed.data, exists: true };
 }
 
 export function saveUserConfig(home: string, config: UserConfig): string {
@@ -140,23 +155,28 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
           .map((s) => s.trim())
           .filter(Boolean)
           .map((p) => (p === '*' ? '*' : expandHome(p, userHome)))
-      : (saved.allowedWorkspaces ?? []).map((p) => (p === '*' ? '*' : expandHome(p, userHome)));
+      : (saved.allowedWorkspaces ?? [])
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .map((p) => (p === '*' ? '*' : expandHome(p, userHome)));
 
   const rawPort = parsePositiveInt(env.LLMPIPE_PORT, saved.port ?? 42069);
   const port = rawPort >= 1 && rawPort <= 65535 ? rawPort : 42069;
   const token = env.LLMPIPE_TOKEN?.trim() || null;
-  const allowYolo =
-    env.LLMPIPE_ALLOW_YOLO !== undefined ? parseBool(env.LLMPIPE_ALLOW_YOLO, false) : (saved.allowYolo ?? false);
+
+  const envYolo = parseBoolOptional(env.LLMPIPE_ALLOW_YOLO);
+  const allowYolo = envYolo !== undefined ? envYolo : (saved.allowYolo ?? false);
+
   const rawMcpName = (env.LLMPIPE_MCP_SERVER_NAME?.trim() || saved.mcpServerName || 'llmpipe').replace(
     /[^A-Za-z0-9_-]/g,
     '_',
   );
   const mcpServerName = rawMcpName.slice(0, 16) || 'llmpipe';
   const agentToken = token ?? loadOrCreateAgentToken(home);
+
+  const envDisableClaudeModeA = parseBoolOptional(env.LLMPIPE_DISABLE_CLAUDE_MODE_A);
   const claudeModeAEnabled =
-    env.LLMPIPE_DISABLE_CLAUDE_MODE_A !== undefined
-      ? !parseBool(env.LLMPIPE_DISABLE_CLAUDE_MODE_A, false)
-      : (saved.claudeModeAEnabled ?? true);
+    envDisableClaudeModeA !== undefined ? !envDisableClaudeModeA : (saved.claudeModeAEnabled ?? true);
 
   return {
     home,
@@ -180,9 +200,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     codexBin: whichBinary('codex', env.LLMPIPE_CODEX_BIN),
     agyBin: whichBinary('agy', env.LLMPIPE_AGY_BIN),
     claudeModeAEnabled,
-    skipClaude: parseBool(env.LLMPIPE_SKIP_CLAUDE, false),
-    skipCodex: parseBool(env.LLMPIPE_SKIP_CODEX, false),
-    skipAgy: parseBool(env.LLMPIPE_SKIP_AGY, false),
+    skipClaude: parseBoolOptional(env.LLMPIPE_SKIP_CLAUDE) ?? false,
+    skipCodex: parseBoolOptional(env.LLMPIPE_SKIP_CODEX) ?? false,
+    skipAgy: parseBoolOptional(env.LLMPIPE_SKIP_AGY) ?? false,
     allowedWorkspaces,
     allowYolo,
     mcpServerName,

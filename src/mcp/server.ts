@@ -61,21 +61,21 @@ export class AgentDelegationService {
     }
   }
 
-  /**
-   * P1-7: Non-blocking start for long-running tasks (returns `runId` immediately).
-   * Callers can poll `getRun(runId)` or cancel via `cancel(backend, runId)`.
-   */
   private assertPermissionAllowed(mode: AgentRunInput['permissionMode']): void {
     if (mode === 'yolo' && !this.deps.cfg.allowYolo) {
       throw new GatewayError(
         403,
         'yolo_disabled',
-        'permission_mode="yolo" requires LLMPIPE_ALLOW_YOLO=1 to be explicitly enabled',
+        'permission_mode="yolo" requires LLMPIPE_ALLOW_YOLO=1 or allowYolo: true in ~/.llmpipe/config.json (run `llmpipe init`)',
       );
     }
   }
 
-  startBackground(input: AgentRunInput, apiSource: 'mcp' | 'agent' = 'mcp'): { runId: string; status: 'running' } {
+  /**
+   * P1-7: Non-blocking start for long-running tasks (returns `runId` immediately).
+   * Callers can poll `getRun(runId)` or cancel via `cancel(backend, runId)`.
+   */
+  startBackground(input: AgentRunInput): { runId: string; status: 'running' } {
     this.assertPermissionAllowed(input.permissionMode);
     const validatedCwd = assertWorkspaceAllowed(input.cwd, this.deps.cfg.allowedWorkspaces);
     const runId = `run_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
@@ -110,7 +110,7 @@ export class AgentDelegationService {
     });
     this.deps.telemetry.recordRequestStart({
       id: runId,
-      api: apiSource,
+      api: 'mcp',
       backend: input.backend,
       model: input.model ?? 'default',
       stream: false,
@@ -132,7 +132,7 @@ export class AgentDelegationService {
         });
         this.deps.telemetry.recordRequestFinish({
           id: runId,
-          api: apiSource,
+          api: 'mcp',
           backend: result.backend,
           model: result.model,
           sessionMode: 'agent',
@@ -173,7 +173,7 @@ export class AgentDelegationService {
                 : 502;
         this.deps.telemetry.recordRequestFinish({
           id: runId,
-          api: apiSource,
+          api: 'mcp',
           backend: input.backend,
           model: input.model ?? 'default',
           sessionMode: 'agent',

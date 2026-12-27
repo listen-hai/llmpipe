@@ -162,7 +162,6 @@ describe('HTTP gateway security, CSRF, fallback, and admin routes', () => {
             model,
             sessionKey: 'th_fake',
             callIds: ['call_fb_1'],
-            createdAt: Date.now(),
           });
           onEvent({
             type: 'tool_calls',

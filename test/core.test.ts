@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { parseAgyModelsOutput, parseAgyUsageOutput } from '../src/adapters/agy.js';
 import { buildClaudeUserContentBlocks, buildToolNameMapper } from '../src/adapters/claude.js';
 import { buildCodexInjectItems } from '../src/adapters/codex.js';
+import { loadConfig, saveUserConfig } from '../src/config.js';
 import { convertResponsesInputToMessages } from '../src/http/responses.js';
 import {
   computeRequestHash,
@@ -177,7 +178,6 @@ describe('ledger and message normalization', () => {
       model: 'sonnet',
       sessionKey: 'sess_1',
       callIds: ['call_a', 'call_b'],
-      createdAt: Date.now(),
     });
     const found = ledger.findToolOwner(['call_b']);
     expect(found?.sessionKey).toBe('sess_1');
@@ -501,5 +501,30 @@ describe('adapter helpers', () => {
       totalCompletionTokens: 20,
     });
     expect(seen.filter((t) => t === 'request').length).toBe(4);
+  });
+
+  it('loads config.json fail-closed on malformed JSON and respects saved claudeModeAEnabled=false (Round-6 P1-3/P1-4)', () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'llmpipe-cfg-'));
+    try {
+      saveUserConfig(tmpHome, {
+        port: 43000,
+        claudeModeAEnabled: false,
+        allowedWorkspaces: [tmpHome],
+      });
+      // Empty / unrecognized env override MUST NOT flip claudeModeAEnabled back to true!
+      const cfg = loadConfig({ HOME: os.homedir(), LLMPIPE_HOME: tmpHome, LLMPIPE_DISABLE_CLAUDE_MODE_A: '' });
+      expect(cfg.port).toBe(43000);
+      expect(cfg.claudeModeAEnabled).toBe(false);
+
+      // Malformed config.json MUST throw instead of silently falling back
+      fs.writeFileSync(path.join(tmpHome, 'config.json'), '{ invalid json');
+      expect(() => loadConfig({ HOME: os.homedir(), LLMPIPE_HOME: tmpHome })).toThrow(/Failed to parse/);
+
+      // Empty workspace entry in config.json MUST throw (not resolve to process.cwd()!)
+      fs.writeFileSync(path.join(tmpHome, 'config.json'), JSON.stringify({ allowedWorkspaces: [''] }));
+      expect(() => loadConfig({ HOME: os.homedir(), LLMPIPE_HOME: tmpHome })).toThrow(/Invalid configuration/);
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
   });
 });

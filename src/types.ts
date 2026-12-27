@@ -7,10 +7,8 @@ export type AgentPermissionMode = 'read-only' | 'workspace-write' | 'default' | 
 export interface OpenAIMessage {
   role: 'system' | 'developer' | 'user' | 'assistant' | 'tool';
   content?: string | Array<Record<string, unknown>> | null;
-  name?: string;
   tool_call_id?: string;
   tool_calls?: OpenAIToolCall[];
-  reasoning_content?: string | null;
 }
 
 export interface OpenAIToolCall {
@@ -45,10 +43,8 @@ export interface ChatCompletionRequest {
   temperature?: number;
   top_p?: number;
   stop?: string | string[];
-  response_format?: Record<string, unknown>;
   /** Optional JSON Schema for structured final output (supported natively by Codex `turn/start.outputSchema`). */
   output_schema?: Record<string, unknown>;
-  user?: string;
 }
 
 export interface NormalizedUsage {
@@ -69,7 +65,7 @@ export type ModelTurnEvent =
   | { type: 'reasoning_delta'; text: string }
   | { type: 'tool_calls'; calls: OpenAIToolCall[] }
   | { type: 'usage'; usage: NormalizedUsage }
-  | { type: 'quota'; quota: Record<string, unknown>; overage?: boolean }
+  | { type: 'quota'; overage?: boolean }
   | { type: 'done'; finishReason: 'stop' | 'tool_calls' | 'length' }
   | { type: 'error'; code: string; status: number; message: string; retryable: boolean };
 

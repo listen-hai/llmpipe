@@ -405,22 +405,12 @@ export class AgyAdapter {
     const permissionMode = input.permissionMode ?? 'read-only';
     let targetChild: ChildProcess | null = null;
     let conn: acp.ClientConnection | null = null;
-    let graceKillTimer: NodeJS.Timeout | null = null;
     let aborted = false;
 
     const onAbort = () => {
       aborted = true;
       if (conn && sessionId) {
         conn.agent.notify('session/cancel', { sessionId } as never).catch(() => {});
-      }
-      // P0-C: Kill ONLY the specific `targetChild` (never a newly spawned successor!)
-      const capturedChild = targetChild;
-      if (capturedChild && !graceKillTimer) {
-        graceKillTimer = setTimeout(() => {
-          if (this.proc === capturedChild) {
-            this.killAndResetChild(capturedChild);
-          }
-        }, 5_000);
       }
     };
 
@@ -432,8 +422,10 @@ export class AgyAdapter {
       conn = established.conn;
       targetChild = established.child;
 
-      let resolvedModel = input.model || 'gemini-4-neon';
-      if (sessionId && !this.knownSessions.has(sessionId)) {
+      // P1-8: Preserve known session model on resume when caller omits `input.model`
+      const knownExisting = sessionId ? this.knownSessions.get(sessionId) : undefined;
+      let resolvedModel = input.model || knownExisting?.model || 'gemini-4-neon';
+      if (sessionId && !knownExisting) {
         await raceWithAbortAndTimeout(
           conn.agent.request('session/load', { sessionId, cwd: input.cwd, mcpServers: [] } as never),
           signal,
@@ -450,8 +442,6 @@ export class AgyAdapter {
         sessionId = created.sessionId;
         resolvedModel = created.models?.currentModelId || resolvedModel;
       }
-
-      this.knownSessions.set(sessionId, { cwd: input.cwd, model: resolvedModel });
 
       // P0-9: Permission mode enforcement MUST fail-closed
       const acpMode =
@@ -495,6 +485,8 @@ export class AgyAdapter {
           );
         }
       }
+
+      this.knownSessions.set(sessionId, { cwd: input.cwd, model: resolvedModel });
 
       if (input.effort) {
         await raceWithAbortAndTimeout(
@@ -555,10 +547,6 @@ export class AgyAdapter {
       }
       throw err;
     } finally {
-      if (graceKillTimer) {
-        clearTimeout(graceKillTimer);
-        graceKillTimer = null;
-      }
       signal.removeEventListener('abort', onAbort);
       if (sessionId) this.activePrompts.delete(sessionId);
       release();

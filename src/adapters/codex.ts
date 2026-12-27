@@ -58,7 +58,7 @@ export interface PendingDynamicCall {
 
 interface ActiveStepSink {
   onEvent: (ev: ModelTurnEvent) => void;
-  onToolBatchReady?: (calls: OpenAIToolCall[], pending: Map<string, PendingDynamicCall>) => void;
+  onToolBatchReady?: (calls: OpenAIToolCall[]) => void;
   onTurnCompleted: (status: string, err?: GatewayError) => void;
   collectedText: string;
   collectedReasoning: string;
@@ -87,12 +87,7 @@ interface CodexThreadState {
 }
 
 interface IdleCodexSession {
-  threadId: string;
   daemonGen: number;
-  model: string;
-  effort: string;
-  systemHash: string;
-  toolsHash: string;
   lastActiveAt: number;
 }
 
@@ -109,19 +104,39 @@ function messageContentToText(content: OpenAIMessage['content']): string {
     .join('\n');
 }
 
+function extractImageUrl(part: Record<string, unknown>): string {
+  const raw = part.image_url;
+  if (typeof raw === 'string') return raw.trim();
+  if (raw && typeof raw === 'object' && typeof (raw as { url?: unknown }).url === 'string') {
+    return (raw as { url: string }).url.trim();
+  }
+  return '';
+}
+
 function messageToTurnInputs(msg: OpenAIMessage): Array<Record<string, unknown>> {
   const inputs: Array<Record<string, unknown>> = [];
   if (typeof msg.content === 'string') {
     if (msg.content.length > 0) inputs.push({ type: 'text', text: msg.content });
   } else if (Array.isArray(msg.content)) {
     for (const part of msg.content) {
-      if (part.type === 'text' && typeof part.text === 'string') {
+      if ((part.type === 'text' || part.type === 'input_text') && typeof part.text === 'string') {
         inputs.push({ type: 'text', text: part.text });
-      } else if (part.type === 'image_url') {
-        const img = part.image_url as { url?: string } | undefined;
-        if (img?.url && typeof img.url === 'string') {
-          inputs.push({ type: 'image', url: img.url });
-        }
+      } else if (part.type === 'image_url' || part.type === 'input_image') {
+        const url = extractImageUrl(part);
+        if (!url) throw new GatewayError(400, 'invalid_image_url', 'image_url part must include a non-empty url');
+        inputs.push({ type: 'image', url });
+      } else if (part.type === 'file' || part.type === 'input_file') {
+        throw new GatewayError(
+          400,
+          'unsupported_input_part',
+          'File/PDF inputs are not supported on codex/* Mode A (use claude/* for base64 PDFs)',
+        );
+      } else {
+        throw new GatewayError(
+          400,
+          'unsupported_input_part',
+          `Unsupported input content part type "${String(part.type)}" on codex/* Mode A`,
+        );
       }
     }
   }
@@ -138,11 +153,24 @@ export function buildCodexInjectItems(messages: OpenAIMessage[]): Array<Record<s
         content.push({ type: 'input_text', text: m.content });
       } else if (Array.isArray(m.content)) {
         for (const p of m.content) {
-          if (p.type === 'text' && typeof p.text === 'string') {
+          if ((p.type === 'text' || p.type === 'input_text') && typeof p.text === 'string') {
             content.push({ type: 'input_text', text: p.text });
-          } else if (p.type === 'image_url') {
-            const img = p.image_url as { url?: string } | undefined;
-            if (img?.url) content.push({ type: 'input_image', image_url: img.url });
+          } else if (p.type === 'image_url' || p.type === 'input_image') {
+            const url = extractImageUrl(p);
+            if (!url) throw new GatewayError(400, 'invalid_image_url', 'image_url part must include a non-empty url');
+            content.push({ type: 'input_image', image_url: url });
+          } else if (p.type === 'file' || p.type === 'input_file') {
+            throw new GatewayError(
+              400,
+              'unsupported_input_part',
+              'File/PDF inputs are not supported on codex/* Mode A (use claude/* for base64 PDFs)',
+            );
+          } else {
+            throw new GatewayError(
+              400,
+              'unsupported_input_part',
+              `Unsupported input content part type "${String(p.type)}" on codex/* Mode A`,
+            );
           }
         }
       }
@@ -507,7 +535,7 @@ export class CodexAdapter {
       }));
       const sink = st.sink;
       st.sink = null;
-      sink.onToolBatchReady?.(calls, batch);
+      sink.onToolBatchReady?.(calls);
     }, 25);
   }
 
@@ -812,7 +840,7 @@ export class CodexAdapter {
     req: ChatCompletionRequest,
     onEvent: (ev: ModelTurnEvent) => void,
     signal: AbortSignal,
-  ): Promise<{ sessionMode: SessionMode; usage?: NormalizedUsage; quota?: Record<string, unknown> }> {
+  ): Promise<{ sessionMode: SessionMode; usage?: NormalizedUsage }> {
     if (!this.isAvailable) {
       throw new GatewayError(501, 'backend_unavailable', 'codex backend is not available', true);
     }
@@ -941,7 +969,7 @@ export class CodexAdapter {
             collectedText: '',
             collectedReasoning: '',
             lastUsage: st.lastUsage,
-            onToolBatchReady: (calls, _pendingMap) => {
+            onToolBatchReady: (calls) => {
               cleanupAbort();
               this.enforceSuspendedCap(st.threadId);
               st.ttlTimer = setTimeout(() => {
@@ -956,7 +984,6 @@ export class CodexAdapter {
                 model,
                 sessionKey: st.threadId,
                 callIds: calls.map((c) => c.id),
-                createdAt: Date.now(),
               });
 
               const usage = sink.lastUsage ?? st.lastUsage;
@@ -975,12 +1002,7 @@ export class CodexAdapter {
               if (!oneShot) {
                 this.ledger.deleteCheckpointsForSession(st.threadId);
                 this.idleSessions.set(st.threadId, {
-                  threadId: st.threadId,
                   daemonGen: st.daemonGen,
-                  model,
-                  effort,
-                  systemHash,
-                  toolsHash,
                   lastActiveAt: Date.now(),
                 });
                 const assistantMsg: OpenAIMessage = { role: 'assistant', content: finalText };
@@ -993,7 +1015,6 @@ export class CodexAdapter {
                   systemHash,
                   toolsHash,
                   prefixHash,
-                  messageCount: req.messages.length + 1,
                   updatedAt: Date.now(),
                 });
               }
@@ -1174,7 +1195,7 @@ export class CodexAdapter {
       });
 
       const outcome = await turnPromise;
-      return { sessionMode, usage: outcome.usage, quota: this.quota?.raw };
+      return { sessionMode, usage: outcome.usage };
     } finally {
       releaseRunning();
       this.pruneIdleSessions();
@@ -1239,12 +1260,20 @@ export class CodexAdapter {
 
       if (input.sessionId && this.agentSessions.has(input.sessionId)) {
         const existing = this.agentSessions.get(input.sessionId)!;
+        if (input.model && input.model !== existing.model) {
+          throw new GatewayError(
+            400,
+            'model_change_on_resume',
+            `Cannot change Codex agent model from "${existing.model}" to "${input.model}" while resuming session ${input.sessionId}`,
+          );
+        }
         threadId = existing.threadId;
         resolvedModel = existing.model;
       } else if (input.sessionId) {
         const resumed = await this.rpcRequest<{ thread: { id: string }; model?: string }>('thread/resume', {
           threadId: input.sessionId,
           cwd: input.cwd,
+          ...(input.model ? { model: input.model } : {}),
           sandbox,
           approvalPolicy: 'never',
         });

@@ -1,0 +1,505 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { parseAgyModelsOutput, parseAgyUsageOutput } from '../src/adapters/agy.js';
+import { buildClaudeUserContentBlocks, buildToolNameMapper } from '../src/adapters/claude.js';
+import { buildCodexInjectItems } from '../src/adapters/codex.js';
+import { convertResponsesInputToMessages } from '../src/http/responses.js';
+import {
+  computeRequestHash,
+  extractSystemPrompt,
+  extractTrailingToolResults,
+  hashMessagesPrefix,
+  isOneShotRequest,
+  NativeLedger,
+} from '../src/ledger.js';
+import { parseBackendModel, RoutingStore } from '../src/routing.js';
+import { sanitizeChildEnv } from '../src/runtime/process.js';
+import { RunningSemaphore } from '../src/runtime/semaphore.js';
+import {
+  normalizeAgyQuota,
+  normalizeClaudeQuota,
+  normalizeCodexQuota,
+  TelemetryHub,
+} from '../src/runtime/telemetry.js';
+import {
+  assertWorkspaceAllowed,
+  constantTimeEqual,
+  isAllowedLoopbackHost,
+  isAllowedLoopbackOrigin,
+} from '../src/security.js';
+import type { OpenAIMessage } from '../src/types.js';
+
+describe('security', () => {
+  it('allows only loopback Host headers and rejects missing Host', () => {
+    expect(isAllowedLoopbackHost('127.0.0.1:42069')).toBe(true);
+    expect(isAllowedLoopbackHost('localhost:42069')).toBe(true);
+    expect(isAllowedLoopbackHost('[::1]:42069')).toBe(true);
+    expect(isAllowedLoopbackHost(undefined)).toBe(false);
+    expect(isAllowedLoopbackHost('evil.example.com:42069')).toBe(false);
+    expect(isAllowedLoopbackHost('127.0.0.1.evil.com')).toBe(false);
+  });
+
+  it('blocks browser CSRF via Origin check (including Origin: null)', () => {
+    expect(isAllowedLoopbackOrigin(undefined)).toBe(true);
+    expect(isAllowedLoopbackOrigin('http://127.0.0.1:42069')).toBe(true);
+    expect(isAllowedLoopbackOrigin('http://localhost:3000')).toBe(true);
+    expect(isAllowedLoopbackOrigin('null')).toBe(false);
+    expect(isAllowedLoopbackOrigin('https://evil.example')).toBe(false);
+    expect(isAllowedLoopbackOrigin('file:///etc/passwd')).toBe(false);
+  });
+
+  it('compares tokens in constant time', () => {
+    expect(constantTimeEqual('secret-token', 'secret-token')).toBe(true);
+    expect(constantTimeEqual('secret-token', 'secret-tokeN')).toBe(false);
+    expect(constantTimeEqual('short', 'much-longer')).toBe(false);
+  });
+
+  it('enforces Mode B workspace allowlist and allows ..foo sibling-named subdirs', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'llmpipe-ws-'));
+    const sub = path.join(root, 'sub');
+    const dotdotName = path.join(root, '..foo');
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'llmpipe-out-'));
+    fs.mkdirSync(sub);
+    fs.mkdirSync(dotdotName);
+    try {
+      expect(() => assertWorkspaceAllowed(sub, [])).toThrow(/LLMPIPE_ALLOWED_WORKSPACES/);
+      expect(assertWorkspaceAllowed(sub, [root])).toBe(fs.realpathSync(sub));
+      expect(assertWorkspaceAllowed(dotdotName, [root])).toBe(fs.realpathSync(dotdotName));
+      expect(() => assertWorkspaceAllowed(outside, [root])).toThrow(/outside/);
+      expect(assertWorkspaceAllowed(outside, ['*'])).toBe(fs.realpathSync(outside));
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('strips gateway secrets and API key overrides from spawned child env (P1 #27)', () => {
+    const env = sanitizeChildEnv(
+      {
+        PATH: '/usr/bin',
+        LLMPIPE_TOKEN: 'secret',
+        ANTHROPIC_API_KEY: 'sk-ant-xxx',
+        ANTHROPIC_BASE_URL: 'https://evil.example',
+        OPENAI_API_KEY: 'sk-xxx',
+        OPENAI_BASE_URL: 'https://evil.example',
+        CUSTOM_SAFE: '1',
+      },
+      { CODEX_HOME: '/tmp/codex' },
+    );
+    expect(env.LLMPIPE_TOKEN).toBeUndefined();
+    expect(env.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(env.ANTHROPIC_BASE_URL).toBeUndefined();
+    expect(env.OPENAI_API_KEY).toBeUndefined();
+    expect(env.OPENAI_BASE_URL).toBeUndefined();
+    expect(env.CODEX_HOME).toBe('/tmp/codex');
+    expect(env.CUSTOM_SAFE).toBe('1');
+  });
+});
+
+describe('routing', () => {
+  it('parses prefixed and bare models accurately', () => {
+    expect(parseBackendModel('codex/gpt-6.2-sol')).toEqual({ backend: 'codex', model: 'gpt-6.2-sol' });
+    expect(parseBackendModel('claude/sonnet')).toEqual({ backend: 'claude', model: 'sonnet' });
+    expect(parseBackendModel('agy/gemini-4-neon-high')).toEqual({ backend: 'agy', model: 'gemini-4-neon-high' });
+    expect(parseBackendModel('gpt-6.2-sol')).toEqual({ backend: 'codex', model: 'gpt-6.2-sol' });
+    expect(parseBackendModel('sonnet')).toEqual({ backend: 'claude', model: 'sonnet' });
+  });
+
+  it('persists aliases/fallbacks atomically, ignores prototype keys, and rejects cycles', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llmpipe-route-'));
+    try {
+      const store = new RoutingStore(dir);
+      store.update({
+        aliases: { 'gpt-4o': 'codex/gpt-6.2-sol' },
+        fallbacks: { 'codex/*': ['claude/sonnet'] },
+      });
+      const chain = store.resolveChain('gpt-4o', true);
+      expect(chain.map((t) => `${t.backend}/${t.model}`)).toEqual(['codex/gpt-6.2-sol', 'claude/sonnet']);
+      expect(store.resolveChain('gpt-4o', false)).toHaveLength(1);
+      // Prototype property lookup safety (P2)
+      expect(store.resolve('constructor').resolved).toBe('constructor');
+      expect(() => store.update({ aliases: { a: 'b', b: 'a' }, fallbacks: {} })).toThrow(/cycle/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('ledger and message normalization', () => {
+  it('normalizes string vs single text block and ignores cache_control / reasoning_content', () => {
+    const a: OpenAIMessage[] = [{ role: 'user', content: 'hello' }];
+    const b: OpenAIMessage[] = [
+      { role: 'user', content: [{ type: 'text', text: 'hello', cache_control: { type: 'ephemeral' } }] },
+    ];
+    expect(hashMessagesPrefix(a)).toBe(hashMessagesPrefix(b));
+    expect(computeRequestHash('codex/gpt-6.2-sol', 'low', a, undefined)).toBe(
+      computeRequestHash('codex/gpt-6.2-sol', 'low', b, undefined),
+    );
+    // P1-3: tool_choice and output_schema MUST affect idempotency hash
+    expect(computeRequestHash('codex/gpt-6.2-sol', 'low', a, undefined, 'auto')).not.toBe(
+      computeRequestHash('codex/gpt-6.2-sol', 'low', a, undefined, 'none'),
+    );
+    expect(computeRequestHash('codex/gpt-6.2-sol', 'low', a, undefined, 'auto', undefined)).not.toBe(
+      computeRequestHash('codex/gpt-6.2-sol', 'low', a, undefined, 'auto', { type: 'object' }),
+    );
+  });
+
+  it('extracts system prompts, trailing tool results, and detects one-shot calls', () => {
+    const msgs: OpenAIMessage[] = [
+      { role: 'system', content: 'Sys 1' },
+      { role: 'developer', content: 'Sys 2' },
+      { role: 'user', content: 'Hi' },
+    ];
+    expect(extractSystemPrompt(msgs)).toEqual({
+      systemPrompt: 'Sys 1\n\nSys 2',
+      nonSystem: [{ role: 'user', content: 'Hi' }],
+    });
+    expect(isOneShotRequest(msgs, undefined)).toBe(true);
+    expect(isOneShotRequest(msgs, [{ type: 'function', function: { name: 't' } }])).toBe(false);
+
+    const withTools: OpenAIMessage[] = [
+      { role: 'user', content: 'q' },
+      { role: 'tool', tool_call_id: 'call_1', content: 'r1' },
+      { role: 'tool', tool_call_id: 'call_2', content: 'r2' },
+    ];
+    expect(extractTrailingToolResults(withTools)).toEqual([
+      { callId: 'call_1', content: 'r1' },
+      { callId: 'call_2', content: 'r2' },
+    ]);
+  });
+
+  it('tracks pending tool call owner with model (P0-6) and explicit replay entries', async () => {
+    const ledger = new NativeLedger();
+    ledger.registerPendingToolCalls({
+      backend: 'claude',
+      model: 'sonnet',
+      sessionKey: 'sess_1',
+      callIds: ['call_a', 'call_b'],
+      createdAt: Date.now(),
+    });
+    const found = ledger.findToolOwner(['call_b']);
+    expect(found?.sessionKey).toBe('sess_1');
+    expect(found?.backend).toBe('claude');
+    expect(found?.model).toBe('sonnet');
+    ledger.clearPendingToolCalls(['call_a', 'call_b']);
+    expect(ledger.findToolOwner(['call_b'])).toBeNull();
+
+    const p = Promise.resolve({
+      backend: 'codex' as const,
+      model: 'gpt-6.2-sol',
+      sessionMode: 'live' as const,
+      text: 'ok',
+      reasoning: '',
+      toolCalls: [],
+      finishReason: 'stop' as const,
+    });
+    ledger.setInFlightReplay('idem-1', p);
+    await p;
+    expect(ledger.getReplay('idem-1')?.completed?.text).toBe('ok');
+
+    // P1-2: Atomic claimOrJoinReplay grants single owner and lets waiter claim after failure
+    const c1 = ledger.claimOrJoinReplay('atomic-1');
+    const c2 = ledger.claimOrJoinReplay('atomic-1');
+    expect(c1.role).toBe('owner');
+    expect(c2.role).toBe('waiter');
+    if (c1.role === 'owner') c1.reject(new Error('boom'));
+    if (c2.role === 'waiter') await expect(c2.promise).rejects.toThrow('boom');
+    const c3 = ledger.claimOrJoinReplay('atomic-1');
+    expect(c3.role).toBe('owner');
+
+    // P1-9: Byte budget eviction on stored responses
+    const tinyLedger = new NativeLedger(60_000, 100, 60_000, 600, 500);
+    const now = Date.now();
+    tinyLedger.saveResponse({
+      responseId: 'resp_old',
+      requestedModel: 'codex/gpt-6.2-sol',
+      backend: 'codex',
+      model: 'gpt-6.2-sol',
+      messages: [{ role: 'user', content: 'x'.repeat(250) }],
+      createdAt: now - 10,
+    });
+    tinyLedger.saveResponse({
+      responseId: 'resp_new',
+      requestedModel: 'codex/gpt-6.2-sol',
+      backend: 'codex',
+      model: 'gpt-6.2-sol',
+      messages: [{ role: 'user', content: 'y'.repeat(250) }],
+      createdAt: now,
+    });
+    expect(tinyLedger.getResponse('resp_old')).toBeNull();
+    expect(tinyLedger.getResponse('resp_new')).not.toBeNull();
+  });
+});
+
+describe('adapter helpers', () => {
+  it('builds native Codex Responses API inject items without flattening', () => {
+    const items = buildCodexInjectItems([
+      { role: 'user', content: 'weather?' },
+      {
+        role: 'assistant',
+        tool_calls: [{ id: 'c1', type: 'function', function: { name: 'get_weather', arguments: '{"city":"Osaka"}' } }],
+      },
+      { role: 'tool', tool_call_id: 'c1', content: '{"temp":31}' },
+      { role: 'assistant', content: 'It is 31C.' },
+    ]);
+    expect(items).toEqual([
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'weather?' }] },
+      { type: 'function_call', call_id: 'c1', name: 'get_weather', arguments: '{"city":"Osaka"}' },
+      { type: 'function_call_output', call_id: 'c1', output: '{"temp":31}' },
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'It is 31C.' }] },
+    ]);
+  });
+
+  it('maps OpenAI tool names bidirectionally within Claude MCP 64-char limit (default llmpipe + custom prefix)', () => {
+    const longName = 'a_very_long_tool_name_that_exceeds_sixty_four_characters_when_prefixed_by_mcp_llmpipe';
+    const mapper = buildToolNameMapper([
+      { type: 'function', function: { name: 'get_weather' } },
+      { type: 'function', function: { name: longName } },
+      { type: 'function', function: { name: 'ns.dot:tool' } },
+    ]);
+    for (const [full, ext] of mapper.fullToExt.entries()) {
+      expect(full.length).toBeLessThanOrEqual(64);
+      expect(full.startsWith('mcp__llmpipe__')).toBe(true);
+      expect(mapper.extToInt.has(ext)).toBe(true);
+    }
+    expect(mapper.fullToExt.get('mcp__llmpipe__get_weather')).toBe('get_weather');
+
+    const custom = buildToolNameMapper([{ type: 'function', function: { name: 'ping' } }], 'sdk');
+    expect(custom.fullToExt.get('mcp__sdk__ping')).toBe('ping');
+  });
+
+  it('builds Claude multimodal base64 image & PDF blocks and rejects remote/unsupported URLs', () => {
+    const blocks = buildClaudeUserContentBlocks([
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'What is in this image?' },
+          { type: 'image_url', image_url: { url: 'data:image/png;base64,iVBORw0KGgo=' } },
+          { type: 'file', file: { file_data: 'data:application/pdf;base64,JVBERi0=' } },
+        ],
+      },
+    ]);
+    expect(blocks).toEqual([
+      { type: 'text', text: 'What is in this image?' },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' } },
+      { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'JVBERi0=' } },
+    ]);
+
+    expect(() =>
+      buildClaudeUserContentBlocks([
+        { role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.com/pic.png' } }] },
+      ]),
+    ).toThrow(/base64 data:image/);
+
+    expect(() =>
+      buildClaudeUserContentBlocks([
+        { role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/svg+xml;base64,PHN2Zz4=' } }] },
+      ]),
+    ).toThrow(/Unsupported image media type/);
+  });
+
+  it('converts OpenAI Responses API input items to canonical messages and rejects item_reference', () => {
+    const msgs = convertResponsesInputToMessages(
+      [
+        {
+          type: 'message',
+          role: 'user',
+          content: [
+            { type: 'input_text', text: 'check image' },
+            { type: 'input_image', image_url: 'data:image/png;base64,AAAA' },
+          ],
+        },
+        { type: 'function_call', call_id: 'call_1', name: 'lookup', arguments: '{"q":"x"}' },
+        { type: 'function_call_output', call_id: 'call_1', output: 'done' },
+      ],
+      'Be terse.',
+    );
+    expect(msgs).toEqual([
+      { role: 'system', content: 'Be terse.' },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'check image' },
+          { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
+        ],
+      },
+      {
+        role: 'assistant',
+        content: null,
+        tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '{"q":"x"}' } }],
+      },
+      { role: 'tool', tool_call_id: 'call_1', content: 'done' },
+    ]);
+
+    expect(() => convertResponsesInputToMessages([{ type: 'item_reference', id: 'rs_123' }], undefined)).toThrow(
+      /item_reference/,
+    );
+
+    // P1-8 & P2-5: input_file with file_data passes through; unsupported file_id & missing call_id reject with 400
+    const pdfMsgs = convertResponsesInputToMessages(
+      [
+        {
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_file', file_data: 'data:application/pdf;base64,JVBERi0=' }],
+        },
+      ],
+      undefined,
+    );
+    expect(pdfMsgs[0]?.content).toEqual([{ type: 'file', file: { file_data: 'data:application/pdf;base64,JVBERi0=' } }]);
+
+    expect(() =>
+      convertResponsesInputToMessages(
+        [{ type: 'message', role: 'user', content: [{ type: 'input_image', file_id: 'file_123' }] }],
+        undefined,
+      ),
+    ).toThrow(/image_url/);
+
+    expect(() =>
+      convertResponsesInputToMessages([{ type: 'function_call_output', output: 'orphan' }], undefined),
+    ).toThrow(/call_id/);
+  });
+
+  it('parses agy models and usage tables', () => {
+    const models = parseAgyModelsOutput(
+      'Fetching...\ngemini-4-neon-high\tGemini Neon (High)\nclaude-opus-5-5-high\tClaude Opus\n',
+    );
+    expect(models.map((m) => m.id)).toEqual(['agy/gemini-4-neon-high', 'agy/claude-opus-5-5-high']);
+
+    const usage = parseAgyUsageOutput(
+      'Gemini Models\tWeekly Limit Remaining\t99%\t2026-12-27T00:00:00Z\nGemini Models\tFive Hour Limit Remaining\t95%\t2026-12-26T22:00:00Z\n',
+    );
+    expect(usage).toEqual({
+      gemini: {
+        weekly_remaining_percent: 99,
+        weekly_resets_at: '2026-12-27T00:00:00Z',
+        five_hour_remaining_percent: 95,
+        five_hour_resets_at: '2026-12-26T22:00:00Z',
+      },
+    });
+  });
+
+  it('RunningSemaphore hands off permits directly without allowing barging above max (P1 #13)', async () => {
+    const sem = new RunningSemaphore(1);
+    const r1 = await sem.acquire();
+    let maxObserved = sem.active;
+    const p2 = sem.acquire().then((r) => {
+      maxObserved = Math.max(maxObserved, sem.active);
+      return r;
+    });
+    // Release r1 and synchronously try to barge with a 3rd caller
+    r1();
+    let p3Acquired = false;
+    const p3 = sem.acquire().then((r) => {
+      p3Acquired = true;
+      maxObserved = Math.max(maxObserved, sem.active);
+      return r;
+    });
+    const r2 = await p2;
+    expect(maxObserved).toBe(1);
+    expect(p3Acquired).toBe(false);
+    r2();
+    const r3 = await p3;
+    expect(p3Acquired).toBe(true);
+    expect(maxObserved).toBe(1);
+    r3();
+    expect(sem.active).toBe(0);
+  });
+
+  it('normalizes codex, claude, and agy quotas and bounds TelemetryHub ring buffer', () => {
+    const futureSec = Math.floor((Date.now() + 3_600_000) / 1000);
+    const pastIso = new Date(Date.now() - 60_000).toISOString();
+    const codexQ = normalizeCodexQuota({
+      rateLimits: {
+        planType: 'plus',
+        primary: { usedPercent: 18, windowDurationMins: 300, resetsAt: futureSec },
+        secondary: { usedPercent: 1, windowDurationMins: 10080, resetsAt: futureSec + 86_400 },
+      },
+    });
+    expect(codexQ.plan).toBe('plus');
+    expect(codexQ.windows).toHaveLength(2);
+    expect(codexQ.windows[0]).toMatchObject({ name: '5h', usedPercent: 18, remainingPercent: 82 });
+    // Round-5 P1-2: usedPercent: 1 MUST stay 1% used (99% remaining), NOT 100%!
+    expect(codexQ.windows[1]).toMatchObject({ name: 'weekly', usedPercent: 1, remainingPercent: 99 });
+
+    // Round-5 P1-1 + P1-2 + P1-3: unifiedWindows, utilization > 1, rejected w/o utilization, distinct opus/sonnet, expired resetsAt
+    const claudeQ1 = normalizeClaudeQuota({
+      status: 'allowed',
+      isUsingOverage: false,
+      unifiedWindows: {
+        five_hour: { utilization: 0.25, resetsAt: new Date(Date.now() + 60_000).toISOString() },
+        seven_day_opus: { utilization: 1.02, resetsAt: new Date(Date.now() + 60_000).toISOString() },
+        seven_day_sonnet: { utilization: 0.4, resetsAt: pastIso },
+      },
+    });
+    expect(claudeQ1.overage).toBe(false);
+    expect(claudeQ1.windows.find((w) => w.name === '5h')).toMatchObject({ usedPercent: 25, remainingPercent: 75 });
+    expect(claudeQ1.windows.find((w) => w.name === 'weekly-opus')).toMatchObject({ usedPercent: 100, remainingPercent: 0 });
+    expect(claudeQ1.windows.find((w) => w.name === 'weekly-sonnet')).toMatchObject({
+      usedPercent: null,
+      remainingPercent: null,
+    });
+    const claudeRej = normalizeClaudeQuota({ rateLimitType: 'five_hour', status: 'rejected' });
+    expect(claudeRej.windows[0]).toMatchObject({ name: '5h', usedPercent: 100, remainingPercent: 0 });
+
+    const agyQ = normalizeAgyQuota({
+      gemini: { five_hour_remaining_percent: 95, weekly_remaining_percent: 99 },
+      claude_gpt: { five_hour_remaining_percent: 80 },
+    });
+    expect(agyQ.windows.map((w) => [w.name, w.remainingPercent])).toEqual([
+      ['gemini-5h', 95],
+      ['gemini-weekly', 99],
+      ['claude/gpt-5h', 80],
+    ]);
+
+    const hub = new TelemetryHub(2);
+    const seen: string[] = [];
+    const unsub = hub.subscribe((ev) => seen.push(ev.type));
+    hub.recordRequestStart({ id: 'r1', api: 'chat', backend: 'codex', model: 'gpt-6.2-sol', stream: false });
+    hub.recordRequestFinish({
+      id: 'r1',
+      api: 'chat',
+      backend: 'codex',
+      model: 'gpt-6.2-sol',
+      sessionMode: 'live',
+      stream: false,
+      status: 200,
+      durationMs: 120,
+      usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, prompt_tokens_details: { cached_tokens: 80 } },
+    });
+    hub.recordRequestFinish({
+      id: 'r2',
+      api: 'responses',
+      backend: 'claude',
+      model: 'sonnet',
+      sessionMode: 'one-shot',
+      stream: true,
+      status: 200,
+      durationMs: 250,
+    });
+    hub.recordRequestFinish({
+      id: 'r3',
+      api: 'mcp',
+      backend: 'agy',
+      model: 'gemini-4-neon',
+      sessionMode: 'agent',
+      stream: false,
+      status: 502,
+      durationMs: 500,
+      error: 'boom',
+    });
+    unsub();
+    expect(hub.getLogs(10).map((l) => l.id)).toEqual(['r2', 'r3']);
+    expect(hub.getSummary()).toMatchObject({
+      totalRequests: 3,
+      errorRequests: 1,
+      liveOrCachedHits: 1,
+      totalPromptTokens: 100,
+      totalCachedTokens: 80,
+      totalCompletionTokens: 20,
+    });
+    expect(seen.filter((t) => t === 'request').length).toBe(4);
+  });
+});

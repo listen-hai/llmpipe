@@ -1,0 +1,65 @@
+{
+  "name": "llmpipe",
+  "version": "2.0.0",
+  "description": "Local SDK & ACP gateway for personal Codex, Claude Code, and Antigravity subscriptions",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/listen-hai/llmpipe.git"
+  },
+  "keywords": [
+    "openai",
+    "responses-api",
+    "mcp",
+    "acp",
+    "claude-agent-sdk",
+    "codex",
+    "antigravity",
+    "gateway",
+    "tui"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "llmpipe": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "scripts/install.sh",
+    "README.md",
+    "README.zh-CN.md",
+    "COMPLIANCE.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "dev": "tsx src/cli.ts serve",
+    "dev:tui": "tsx src/cli.ts serve --tui",
+    "dev:bun": "bun --watch src/cli.ts serve",
+    "tui": "tsx src/cli.ts tui",
+    "build": "tsc -p tsconfig.build.json && chmod +x dist/cli.js",
+    "prepare": "tsc -p tsconfig.build.json && chmod +x dist/cli.js",
+    "prepublishOnly": "pnpm typecheck && pnpm build && pnpm test",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^2.16.1",
+    "@anthropic-ai/claude-agent-sdk": "^0.3.358",
+    "@hono/node-server": "^1.14.4",
+    "@modelcontextprotocol/sdk": "^1.26.0",
+    "hono": "^4.7.10",
+    "ink": "^8.0.0",
+    "react": "^19.3.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.3.4",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.4"
+  }
+}

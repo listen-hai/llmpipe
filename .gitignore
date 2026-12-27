@@ -1,10 +1,9 @@
-target/
-app/.build/
+node_modules/
 dist/
-.DS_Store
-OAUTH_TOKEN
-
-# research notes and local docs, kept out of the repo
-BACKENDS.md
-COMPLIANCE.md
+target/
 docs/
+.DS_Store
+*.log
+*.tmp
+.env
+.env.*

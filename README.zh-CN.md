@@ -68,7 +68,11 @@ llmpipe serve --tui
 # 2. 可选：20 秒交互式配置 Mode B 工作区白名单与默认模型
 llmpipe init
 
-# 3. 也可以后台跑网关，另开终端（或 SSH 上去）随时 attach 监控台
+# 3. 运行期随时热增删 Mode B 白名单目录（无需重启网关！）
+llmpipe workspace add ~/Workspace/my-repo
+llmpipe workspace list
+
+# 4. 也可以后台跑网关，另开终端（或 SSH 上去）随时 attach 监控台
 llmpipe serve
 llmpipe tui
 ```

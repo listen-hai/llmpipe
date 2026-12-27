@@ -47,6 +47,8 @@ export interface AppConfig {
   skipAgy: boolean;
   allowedWorkspaces: string[];
   allowYolo: boolean;
+  allowedWorkspacesFromEnv: boolean;
+  allowYoloFromEnv: boolean;
   mcpServerName: string;
 }
 
@@ -149,23 +151,24 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const explicitClaudeDir = env.LLMPIPE_CLAUDE_CONFIG_DIR?.trim() || env.CLAUDE_CONFIG_DIR?.trim() || '';
   const claudeConfigDir = explicitClaudeDir ? expandHome(explicitClaudeDir, userHome) : null;
 
-  const allowedWorkspaces =
-    env.LLMPIPE_ALLOWED_WORKSPACES !== undefined
-      ? env.LLMPIPE_ALLOWED_WORKSPACES.split(',')
-          .map((s) => s.trim())
-          .filter(Boolean)
-          .map((p) => (p === '*' ? '*' : expandHome(p, userHome)))
-      : (saved.allowedWorkspaces ?? [])
-          .map((s) => s.trim())
-          .filter(Boolean)
-          .map((p) => (p === '*' ? '*' : expandHome(p, userHome)));
+  const allowedWorkspacesFromEnv = env.LLMPIPE_ALLOWED_WORKSPACES !== undefined;
+  const allowedWorkspaces = allowedWorkspacesFromEnv
+    ? env.LLMPIPE_ALLOWED_WORKSPACES!.split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .map((p) => (p === '*' ? '*' : expandHome(p, userHome)))
+    : (saved.allowedWorkspaces ?? [])
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .map((p) => (p === '*' ? '*' : expandHome(p, userHome)));
 
   const rawPort = parsePositiveInt(env.LLMPIPE_PORT, saved.port ?? 42069);
   const port = rawPort >= 1 && rawPort <= 65535 ? rawPort : 42069;
   const token = env.LLMPIPE_TOKEN?.trim() || null;
 
   const envYolo = parseBoolOptional(env.LLMPIPE_ALLOW_YOLO);
-  const allowYolo = envYolo !== undefined ? envYolo : (saved.allowYolo ?? false);
+  const allowYoloFromEnv = envYolo !== undefined;
+  const allowYolo = allowYoloFromEnv ? envYolo : (saved.allowYolo ?? false);
 
   const rawMcpName = (env.LLMPIPE_MCP_SERVER_NAME?.trim() || saved.mcpServerName || 'llmpipe').replace(
     /[^A-Za-z0-9_-]/g,
@@ -205,8 +208,63 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     skipAgy: parseBoolOptional(env.LLMPIPE_SKIP_AGY) ?? false,
     allowedWorkspaces,
     allowYolo,
+    allowedWorkspacesFromEnv,
+    allowYoloFromEnv,
     mcpServerName,
   };
+}
+
+const configMtimeCache = new WeakMap<AppConfig, number>();
+
+/**
+ * Hot-reload runtime Mode B policy (`allowedWorkspaces`, `allowYolo`) from `~/.llmpipe/config.json`
+ * when modified on disk (e.g. via `llmpipe workspace add`), without restarting the gateway.
+ * Env overrides remain sticky; malformed edits fail-closed (keeping last known-good policy).
+ */
+export function reloadRuntimePolicy(cfg: AppConfig): boolean {
+  if (cfg.allowedWorkspacesFromEnv && cfg.allowYoloFromEnv) return false;
+
+  let mtimeMs = -1;
+  try {
+    mtimeMs = fs.statSync(cfg.configPath).mtimeMs;
+  } catch {
+    mtimeMs = -1;
+  }
+  const prevMtime = configMtimeCache.get(cfg);
+  if (prevMtime !== undefined && prevMtime === mtimeMs) return false;
+  configMtimeCache.set(cfg, mtimeMs);
+
+  let loaded: { config: UserConfig; exists: boolean };
+  try {
+    loaded = loadUserConfig(cfg.home);
+  } catch (err) {
+    console.error(
+      `[config] hot-reload skipped (keeping previous policy): ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return false;
+  }
+
+  let changed = false;
+  cfg.hasConfigFile = loaded.exists;
+
+  if (!cfg.allowedWorkspacesFromEnv) {
+    const nextWs = (loaded.config.allowedWorkspaces ?? [])
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((p) => (p === '*' ? '*' : expandHome(p)));
+    if (JSON.stringify(nextWs) !== JSON.stringify(cfg.allowedWorkspaces)) {
+      cfg.allowedWorkspaces = nextWs;
+      changed = true;
+    }
+  }
+  if (!cfg.allowYoloFromEnv) {
+    const nextYolo = loaded.config.allowYolo ?? false;
+    if (nextYolo !== cfg.allowYolo) {
+      cfg.allowYolo = nextYolo;
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 export function ensureDirectories(cfg: AppConfig): void {

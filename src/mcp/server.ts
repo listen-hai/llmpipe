@@ -5,7 +5,7 @@ import { z } from 'zod';
 import type { AgyAdapter } from '../adapters/agy.js';
 import type { ClaudeAdapter } from '../adapters/claude.js';
 import type { CodexAdapter } from '../adapters/codex.js';
-import type { AppConfig } from '../config.js';
+import { reloadRuntimePolicy, type AppConfig } from '../config.js';
 import type { TelemetryHub } from '../runtime/telemetry.js';
 import { assertWorkspaceAllowed } from '../security.js';
 import { GatewayError, type AgentRunInput, type AgentRunResult, type BackendId } from '../types.js';
@@ -61,6 +61,12 @@ export class AgentDelegationService {
     }
   }
 
+  private syncRuntimePolicy(): void {
+    if (reloadRuntimePolicy(this.deps.cfg)) {
+      this.deps.telemetry.notifyStatusChanged();
+    }
+  }
+
   private assertPermissionAllowed(mode: AgentRunInput['permissionMode']): void {
     if (mode === 'yolo' && !this.deps.cfg.allowYolo) {
       throw new GatewayError(
@@ -76,6 +82,7 @@ export class AgentDelegationService {
    * Callers can poll `getRun(runId)` or cancel via `cancel(backend, runId)`.
    */
   startBackground(input: AgentRunInput): { runId: string; status: 'running' } {
+    this.syncRuntimePolicy();
     this.assertPermissionAllowed(input.permissionMode);
     const validatedCwd = assertWorkspaceAllowed(input.cwd, this.deps.cfg.allowedWorkspaces);
     const runId = `run_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
@@ -201,6 +208,7 @@ export class AgentDelegationService {
     callerSignals: AbortSignal[],
     apiSource: 'mcp' | 'agent' = 'agent',
   ): Promise<AgentRunResult & { runId: string }> {
+    this.syncRuntimePolicy();
     this.assertPermissionAllowed(input.permissionMode);
     const validatedCwd = assertWorkspaceAllowed(input.cwd, this.deps.cfg.allowedWorkspaces);
     const runId = `run_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;

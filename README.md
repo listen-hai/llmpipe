@@ -68,7 +68,11 @@ llmpipe serve --tui
 # 2. Optional: 20-second interactive setup for Mode B allowed workspaces & defaults
 llmpipe init
 
-# 3. Or run headless daemon + attach TUI from another terminal (or over SSH)
+# 3. Hot-add or remove Mode B workspaces at runtime (no gateway restart needed!)
+llmpipe workspace add ~/Workspace/my-repo
+llmpipe workspace list
+
+# 4. Or run headless daemon + attach TUI from another terminal (or over SSH)
 llmpipe serve
 llmpipe tui
 ```

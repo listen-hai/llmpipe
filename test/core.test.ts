@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { parseAgyModelsOutput, parseAgyUsageOutput } from '../src/adapters/agy.js';
 import { buildClaudeUserContentBlocks, buildToolNameMapper } from '../src/adapters/claude.js';
 import { buildCodexInjectItems } from '../src/adapters/codex.js';
-import { loadConfig, saveUserConfig } from '../src/config.js';
+import { loadConfig, reloadRuntimePolicy, saveUserConfig } from '../src/config.js';
 import { convertResponsesInputToMessages } from '../src/http/responses.js';
 import {
   computeRequestHash,
@@ -523,6 +523,32 @@ describe('adapter helpers', () => {
       // Empty workspace entry in config.json MUST throw (not resolve to process.cwd()!)
       fs.writeFileSync(path.join(tmpHome, 'config.json'), JSON.stringify({ allowedWorkspaces: [''] }));
       expect(() => loadConfig({ HOME: os.homedir(), LLMPIPE_HOME: tmpHome })).toThrow(/Invalid configuration/);
+
+      // Runtime hot-reload: picks up newly added workspaces live, keeps last good policy if malformed!
+      const ws2 = fs.mkdtempSync(path.join(os.tmpdir(), 'llmpipe-ws2-'));
+      try {
+        saveUserConfig(tmpHome, { allowedWorkspaces: [tmpHome], allowYolo: false });
+        const liveCfg = loadConfig({ HOME: os.homedir(), LLMPIPE_HOME: tmpHome });
+        expect(liveCfg.allowedWorkspaces).toEqual([tmpHome]);
+        expect(reloadRuntimePolicy(liveCfg)).toBe(false);
+
+        // Update config.json with a newer mtime (add ws2 + enable yolo)
+        saveUserConfig(tmpHome, { allowedWorkspaces: [tmpHome, ws2], allowYolo: true });
+        const future = new Date(Date.now() + 2000);
+        fs.utimesSync(liveCfg.configPath, future, future);
+        expect(reloadRuntimePolicy(liveCfg)).toBe(true);
+        expect(liveCfg.allowedWorkspaces).toEqual([tmpHome, ws2]);
+        expect(liveCfg.allowYolo).toBe(true);
+
+        // Malformed edit MUST fail-closed (retain previous valid policy!)
+        fs.writeFileSync(liveCfg.configPath, '{ broken');
+        const future2 = new Date(Date.now() + 4000);
+        fs.utimesSync(liveCfg.configPath, future2, future2);
+        expect(reloadRuntimePolicy(liveCfg)).toBe(false);
+        expect(liveCfg.allowedWorkspaces).toEqual([tmpHome, ws2]);
+      } finally {
+        fs.rmSync(ws2, { recursive: true, force: true });
+      }
     } finally {
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }

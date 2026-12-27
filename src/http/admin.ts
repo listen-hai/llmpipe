@@ -4,8 +4,7 @@ import { z } from 'zod';
 import type { AgyAdapter } from '../adapters/agy.js';
 import type { ClaudeAdapter } from '../adapters/claude.js';
 import type { CodexAdapter } from '../adapters/codex.js';
-import type { AppConfig } from '../config.js';
-import { VERSION } from '../config.js';
+import { reloadRuntimePolicy, VERSION, type AppConfig } from '../config.js';
 import type { AgentDelegationService } from '../mcp/server.js';
 import type { RoutingStore } from '../routing.js';
 import type { TelemetryHub } from '../runtime/telemetry.js';
@@ -72,6 +71,7 @@ export function registerAdminRoutes(app: Hono, deps: AdminDeps): void {
   });
 
   const buildStatusPayload = () => {
+    reloadRuntimePolicy(deps.cfg);
     const backends = {
       codex: deps.codex.getStatus(),
       claude: deps.claude.getStatus(),

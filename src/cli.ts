@@ -14,6 +14,7 @@ Usage:
   llmpipe serve [--tui]  Start the local HTTP/MCP gateway on 127.0.0.1:<port> (default 42069)
   llmpipe tui [--url U]  Attach interactive Ink TUI monitor to a running gateway
   llmpipe init           Interactive 20-second setup (writes ~/.llmpipe/config.json)
+  llmpipe workspace ...  Hot-manage Mode B allowed workspaces (list | add <dir|*> | remove <dir|*> | clear)
   llmpipe status         Query the running gateway's /status endpoint
   llmpipe quotas         Query normalized quota windows across codex, claude, and agy
   llmpipe models         List advertised models from the running gateway
@@ -254,6 +255,93 @@ async function runUninstall(autoYes: boolean): Promise<void> {
   console.log('\n✓ llmpipe has been cleanly removed.\n');
 }
 
+function runWorkspaceCommand(subArgs: string[]): void {
+  const cfg = loadConfig();
+  const action = subArgs[0] || 'list';
+  const { config: existing } = loadUserConfig(cfg.home);
+  const current = [...(existing.allowedWorkspaces ?? [])];
+
+  if (action === 'list' || action === 'ls') {
+    if (cfg.allowedWorkspacesFromEnv) {
+      console.log('Active workspaces (overridden by LLMPIPE_ALLOWED_WORKSPACES env):');
+      for (const w of cfg.allowedWorkspaces) console.log(`  • ${w}`);
+      if (cfg.allowedWorkspaces.length === 0) console.log('  (none)');
+      console.log(`\nSaved in ${cfg.configPath}:`);
+    } else {
+      console.log(`Allowed Mode B workspaces (${cfg.configPath}):`);
+    }
+    if (current.length === 0) {
+      console.log('  (none)');
+    } else {
+      for (const w of current) console.log(`  • ${w}`);
+    }
+    return;
+  }
+
+  if (action === 'add') {
+    const rawTarget = subArgs[1]?.trim();
+    if (!rawTarget) {
+      throw new Error('Usage: llmpipe workspace add <path | "*">');
+    }
+    let normalized: string;
+    if (rawTarget === '*') {
+      normalized = '*';
+    } else {
+      const abs = expandHome(rawTarget);
+      if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) {
+        throw new Error(`Directory does not exist: ${abs}`);
+      }
+      normalized = fs.realpathSync(abs);
+    }
+    if (!current.includes(normalized)) {
+      current.push(normalized);
+      saveUserConfig(cfg.home, { ...existing, allowedWorkspaces: current });
+      console.log(`✓ Added workspace: ${normalized}`);
+    } else {
+      console.log(`- Already allowed: ${normalized}`);
+    }
+    if (cfg.allowedWorkspacesFromEnv) {
+      console.log('Note: LLMPIPE_ALLOWED_WORKSPACES is currently set in env and overrides config.json.');
+    } else {
+      console.log('Takes effect immediately on running gateways (no restart needed).');
+    }
+    return;
+  }
+
+  if (action === 'remove' || action === 'rm') {
+    const rawTarget = subArgs[1]?.trim();
+    if (!rawTarget) {
+      throw new Error('Usage: llmpipe workspace remove <path | "*">');
+    }
+    const targetAbs = rawTarget === '*' ? '*' : expandHome(rawTarget);
+    let targetReal = targetAbs;
+    if (rawTarget !== '*') {
+      try {
+        targetReal = fs.realpathSync(targetAbs);
+      } catch {
+        // allow removing paths that were already deleted from disk
+      }
+    }
+    const next = current.filter((w) => w !== rawTarget && w !== targetAbs && w !== targetReal);
+    if (next.length === current.length) {
+      console.log(`- Not in allowlist: ${rawTarget}`);
+      return;
+    }
+    saveUserConfig(cfg.home, { ...existing, allowedWorkspaces: next });
+    console.log(`✓ Removed workspace: ${targetReal}`);
+    console.log('Takes effect immediately on running gateways (no restart needed).');
+    return;
+  }
+
+  if (action === 'clear') {
+    saveUserConfig(cfg.home, { ...existing, allowedWorkspaces: [] });
+    console.log('✓ Cleared all saved Mode B workspaces (takes effect immediately).');
+    return;
+  }
+
+  throw new Error(`Unknown workspace action "${action}" (expected: list, add, remove, clear)`);
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const first = args[0];
@@ -276,6 +364,11 @@ async function main(): Promise<void> {
 
   if (cmd === 'init') {
     await runInitWizard();
+    return;
+  }
+
+  if (cmd === 'workspace' || cmd === 'workspaces') {
+    runWorkspaceCommand(args.slice(1));
     return;
   }
 

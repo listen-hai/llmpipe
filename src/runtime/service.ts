@@ -438,12 +438,19 @@ export function isLlmpipeOwnedAppDir(appDir: string): boolean {
   }
 }
 
-/** Match only node/bun processes actually executing llmpipe's CLI script (never editors/tail). */
-export function stopRunningGatewayProcesses(llmpipeHome: string, localBin: string): number[] {
+export interface RunningGatewayProcess {
+  pid: number;
+  cmd: string;
+  embeddedTui: boolean;
+}
+
+/** Find node/bun processes actually executing llmpipe's CLI `serve` (never editors/tail). */
+export function findRunningGatewayProcesses(llmpipeHome: string, localBin: string): RunningGatewayProcess[] {
   const appCli = path.join(llmpipeHome, 'app', 'dist', 'cli.js');
+  const currentCli = resolveCliEntrypoint();
   const res = spawnSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8', timeout: 3_000 });
   if (res.status !== 0 || !res.stdout) return [];
-  const stopped: number[] = [];
+  const found: RunningGatewayProcess[] = [];
   for (const line of res.stdout.split(/\r?\n/)) {
     const m = line.trim().match(/^(\d+)\s+(.+)$/);
     if (!m) continue;
@@ -453,12 +460,32 @@ export function stopRunningGatewayProcesses(llmpipeHome: string, localBin: strin
     const tokens = cmd.split(/\s+/);
     const exe = path.basename(tokens[0] || '');
     const isJsRuntime = exe === 'node' || exe === 'bun';
-    const matchesApp = isJsRuntime && tokens.some((tok) => tok === appCli || tok === localBin);
+    const matchesScript =
+      isJsRuntime && tokens.some((tok) => tok === appCli || tok === currentCli || tok === localBin);
     const matchesDirect = tokens[0] === localBin;
-    if (!matchesApp && !matchesDirect) continue;
+    if (!matchesScript && !matchesDirect) continue;
+    // Ignore non-gateway subcommands like `llmpipe tui` or `llmpipe status`
+    const subIdx = tokens.findIndex((tok) => tok === appCli || tok === currentCli || tok === localBin);
+    const afterScript = subIdx >= 0 ? tokens.slice(subIdx + 1) : [];
+    const firstArg = afterScript.find((t) => !t.startsWith('-'));
+    if (firstArg && firstArg !== 'serve') continue;
+    found.push({
+      pid,
+      cmd,
+      embeddedTui: afterScript.includes('--tui'),
+    });
+  }
+  return found;
+}
+
+/** Match only node/bun processes actually executing llmpipe's CLI script (never editors/tail). */
+export function stopRunningGatewayProcesses(llmpipeHome: string, localBin: string): number[] {
+  const procs = findRunningGatewayProcesses(llmpipeHome, localBin);
+  const stopped: number[] = [];
+  for (const p of procs) {
     try {
-      process.kill(pid, 'SIGTERM');
-      stopped.push(pid);
+      process.kill(p.pid, 'SIGTERM');
+      stopped.push(p.pid);
     } catch {
       // already exited
     }

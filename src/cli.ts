@@ -7,8 +7,10 @@ import { expandHome, loadConfig, loadUserConfig, saveUserConfig, VERSION } from 
 import { createGatewayRuntime, startGatewayServer } from './http/server.js';
 import {
   canonicalWorkspacePath,
+  detectInstallMethod,
   disableAutostart,
   enableAutostart,
+  findRunningGatewayProcesses,
   getAutostartStatus,
   performCleanUninstall,
   performSelfUpdate,
@@ -25,7 +27,7 @@ Usage:
   llmpipe update [--check]          Check or update llmpipe to latest main (safe on dirty repos)
   llmpipe init                      Interactive setup (writes ~/.llmpipe/config.json)
   llmpipe workspace ...             Hot-manage Coding Agent workspaces (list | add <dir|*> | remove <dir|*> | clear)
-  llmpipe status                    Query the running gateway's /status endpoint
+  llmpipe status [--json]           Show gateway status, run mode, autostart, quotas & traffic summary
   llmpipe quotas                    Query normalized quotas & estimated spend across backends
   llmpipe models                    List advertised OpenAI Model API models
   llmpipe doctor                    Probe local codex, claude, agy, and opencode binaries & logins directly
@@ -325,6 +327,182 @@ function runWorkspaceCommand(subArgs: string[]): void {
   throw new Error(`Unknown workspace action "${action}" (expected: list, add, remove, clear)`);
 }
 
+function formatUptimeSec(sec: number): string {
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function formatCompactTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(n);
+}
+
+async function runStatusCommand(subArgs: string[]): Promise<void> {
+  const asJson = subArgs.includes('--json');
+  const cfg = loadConfig();
+  const userHome = process.env.HOME || os.homedir();
+  const localBin = path.join(userHome, '.local', 'bin', 'llmpipe');
+  const url = `http://${cfg.host}:${cfg.port}`;
+  const autostart = getAutostartStatus();
+  const install = detectInstallMethod(cfg.home);
+  const procs = findRunningGatewayProcesses(cfg.home, localBin);
+
+  let gateway: Record<string, unknown> | null = null;
+  let probeError: string | null = null;
+  try {
+    const headers: Record<string, string> = {};
+    if (cfg.token) headers.authorization = `Bearer ${cfg.token}`;
+    const res = await fetch(`${url}/status`, { headers, signal: AbortSignal.timeout(2_500) });
+    if (res.ok) {
+      gateway = (await res.json()) as Record<string, unknown>;
+    } else {
+      probeError = `HTTP ${res.status}`;
+    }
+  } catch (err) {
+    probeError = err instanceof Error ? err.message : String(err);
+  }
+
+  const running = gateway !== null;
+  const runMode = !running
+    ? 'stopped'
+    : autostart.running
+      ? 'autostart-service'
+      : procs.some((p) => p.embeddedTui)
+        ? 'embedded-tui'
+        : 'manual-process';
+
+  if (asJson) {
+    console.log(
+      JSON.stringify(
+        {
+          version: VERSION,
+          running,
+          runMode,
+          url,
+          pids: procs.map((p) => p.pid),
+          autostart,
+          install,
+          ...(probeError && !running ? { error: probeError } : {}),
+          gateway,
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+
+  console.log(`\nllmpipe v${VERSION} — Status`);
+  console.log('───────────────────────');
+  if (running && gateway) {
+    const summary = gateway.summary as {
+      uptimeSec: number;
+      totalRequests: number;
+      inFlightRequests: number;
+      errorRequests: number;
+      liveOrCachedHits: number;
+      totalPromptTokens: number;
+      totalCompletionTokens: number;
+      totalEstimatedCostUsd: number;
+    };
+    const modeDesc =
+      runMode === 'autostart-service'
+        ? `background service (${autostart.label}) — persists when TUI closes`
+        : runMode === 'embedded-tui'
+          ? 'embedded TUI (`llmpipe serve --tui`) — stops when TUI closes'
+          : 'manual process (`llmpipe serve`) — persists when TUI closes';
+    const pidStr = procs.length > 0 ? ` · pid ${procs.map((p) => p.pid).join(', ')}` : '';
+    const hitRate =
+      summary.totalRequests > 0 ? Math.round((summary.liveOrCachedHits / summary.totalRequests) * 100) : 0;
+    const costStr =
+      summary.totalEstimatedCostUsd > 0 && summary.totalEstimatedCostUsd < 0.005
+        ? '<$0.01'
+        : `~$${(summary.totalEstimatedCostUsd || 0).toFixed(2)}`;
+    const ws = (gateway.allowed_workspaces as string[]) ?? [];
+
+    console.log(`Gateway:    ● running — ${url} (up ${formatUptimeSec(summary.uptimeSec)})`);
+    console.log(`Run mode:   ${modeDesc}${pidStr}`);
+    console.log(
+      `Autostart:  ${
+        !autostart.supported
+          ? 'unsupported OS'
+          : autostart.installed
+            ? `${autostart.running ? 'ON (running)' : 'ON (starts on login)'} — ${autostart.servicePath}`
+            : 'OFF'
+      }`,
+    );
+    console.log(`Install:    ${install.method} (${install.installRoot})`);
+    console.log(
+      `Config:     default=${String(gateway.default_model)} · yolo=${gateway.allow_yolo ? 'ON' : 'off'} · workspaces=${
+        ws.length > 0 ? ws.join(', ') : '(none)'
+      }`,
+    );
+    console.log(
+      `Traffic:    ${summary.totalRequests} req (${summary.inFlightRequests} active, ${summary.errorRequests} err, ${hitRate}% live) · in:${formatCompactTokens(summary.totalPromptTokens)} out:${formatCompactTokens(summary.totalCompletionTokens)} · ${costStr} est.`,
+    );
+
+    const backends = gateway.backends as Record<
+      string,
+      { installed: boolean; loggedIn: boolean; modeAEnabled: boolean; modeBEnabled: boolean; modelsCount: number; note?: string }
+    >;
+    const quotas = gateway.quotas as Record<
+      string,
+      { windows: Array<{ name: string; remainingPercent: number | null }> }
+    >;
+
+    console.log('\nBackends:');
+    for (const name of ['codex', 'claude', 'agy', 'opencode']) {
+      const b = backends[name];
+      if (!b) continue;
+      const dot = !b.installed ? '✕' : b.loggedIn ? '●' : '○';
+      const access =
+        b.modeAEnabled && b.modeBEnabled
+          ? 'API+Agent'
+          : b.modeBEnabled
+            ? 'Agent    '
+            : b.modeAEnabled
+              ? 'API      '
+              : 'off      ';
+      const wins = quotas[name]?.windows ?? [];
+      const qStr =
+        wins.length > 0
+          ? wins
+              .slice(0, 3)
+              .map((w) => `${w.name} ${w.remainingPercent === null ? 'n/a' : `${Math.round(w.remainingPercent)}%`}`)
+              .join('  ')
+          : b.loggedIn
+            ? name === 'opencode'
+              ? `${b.modelsCount} models via opencode acp`
+              : 'no quota telemetry yet'
+            : b.note || 'not logged in';
+      console.log(`  ${dot} ${name.padEnd(8)}  ${access}  ${qStr}`);
+    }
+    console.log('\nTip: run `llmpipe tui` to attach monitor, or `llmpipe status --json` for raw JSON.\n');
+  } else {
+    console.log(`Gateway:    ○ stopped (not listening on ${url})`);
+    console.log(
+      `Autostart:  ${
+        !autostart.supported
+          ? 'unsupported OS'
+          : autostart.installed
+            ? `${autostart.running ? 'ON (running on another port?)' : 'ON (starts on login)'} — ${autostart.servicePath}`
+            : 'OFF'
+      }`,
+    );
+    console.log(`Install:    ${install.method} (${install.installRoot})`);
+    console.log(
+      `Config:     default=${cfg.defaultModel} · yolo=${cfg.allowYolo ? 'ON' : 'off'} · workspaces=${
+        cfg.allowedWorkspaces.length > 0 ? cfg.allowedWorkspaces.join(', ') : '(none)'
+      }`,
+    );
+    console.log(`Data dir:   ${cfg.home}`);
+    console.log('\nStart with `llmpipe serve --tui` (foreground) or `llmpipe autostart on` (background).\n');
+  }
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const first = args[0];
@@ -506,8 +684,7 @@ async function main(): Promise<void> {
   }
 
   if (cmd === 'status') {
-    const data = await fetchGateway('/status');
-    console.log(JSON.stringify(data, null, 2));
+    await runStatusCommand(args.slice(1));
     return;
   }
 

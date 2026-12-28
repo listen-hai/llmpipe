@@ -110,7 +110,10 @@ export function createMouseAwareStdin(
     if (!disposed && pending.length > 0) {
       const toWrite = pending;
       pending = '';
-      proxy.write(toWrite);
+      // P2-8: Only forward standalone Esc (\x1b) to Ink; discard expired partial SGR mouse fragments (\x1b[<...)
+      if (!toWrite.startsWith('\x1b[<')) {
+        proxy.write(toWrite);
+      }
     }
   };
 
@@ -145,9 +148,10 @@ export function createMouseAwareStdin(
     if (passthrough.length > 0) {
       proxy.write(passthrough);
     }
-    // P1-1: Flush standalone Esc or incomplete prefix after 30ms so Esc is never swallowed or merged into Meta+<next>
+    // P1-1 / P2-8: Flush standalone Esc after 30ms; allow 200ms for slow SSH mouse fragments before discarding
     if (pending.length > 0 && !disposed) {
-      flushTimer = setTimeout(flushPending, 30);
+      const delayMs = pending.startsWith('\x1b[<') ? 200 : 30;
+      flushTimer = setTimeout(flushPending, delayMs);
     }
   };
 

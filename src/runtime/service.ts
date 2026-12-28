@@ -1,10 +1,11 @@
 import crypto from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import {
   expandHome,
   loadUserConfig,
@@ -13,6 +14,8 @@ import {
   type AppConfig,
   type UserConfig,
 } from '../config.js';
+
+const execFileAsync = promisify(execFile);
 
 export const LAUNCHD_LABEL = 'com.llmpipe.gateway';
 export const SYSTEMD_UNIT = 'llmpipe.service';
@@ -542,5 +545,390 @@ export async function performCleanUninstall(log: (line: string) => void = consol
     } catch {
       log(`- Kept ${llmpipeHome} (contains unrelated files)`);
     }
+  }
+}
+
+export type InstallMethod = 'managed-git' | 'source-git' | 'global-npm' | 'global-pnpm' | 'unknown';
+
+export interface InstallInfo {
+  method: InstallMethod;
+  installRoot: string;
+}
+
+export interface SelfUpdateResult {
+  status: 'up-to-date' | 'update-available' | 'updated';
+  method: InstallMethod;
+  installRoot: string;
+  previousCommit?: string;
+  currentCommit?: string;
+  restartedService?: boolean;
+  message: string;
+}
+
+function isDirInside(parentDir: string, childDir: string): boolean {
+  try {
+    const realParent = fs.realpathSync(parentDir);
+    const realChild = fs.realpathSync(childDir);
+    const rel = path.relative(realParent, realChild);
+    return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+  } catch {
+    return false;
+  }
+}
+
+function queryGlobalRoot(pm: 'npm' | 'pnpm'): string | null {
+  const res = spawnSync(pm, ['root', '-g'], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    timeout: 4_000,
+  });
+  if (res.status !== 0) return null;
+  const out = (res.stdout || '').trim();
+  return out || null;
+}
+
+export function detectInstallMethod(
+  homeDir: string,
+  cliScriptPath: string = resolveCliEntrypoint(),
+  opts?: { npmGlobalRoot?: string | null; pnpmGlobalRoot?: string | null },
+): InstallInfo {
+  const installRoot = path.resolve(path.dirname(cliScriptPath), '..');
+  const managedAppDir = path.join(homeDir, 'app');
+
+  // P1-3: Never treat a symlinked `~/.llmpipe/app -> dev-repo` as managed-git (avoids reset --hard on dev repos)
+  let isManagedDir = false;
+  try {
+    const st = fs.lstatSync(managedAppDir);
+    if (!st.isSymbolicLink()) {
+      isManagedDir = fs.realpathSync(installRoot) === fs.realpathSync(managedAppDir);
+    }
+  } catch {
+    isManagedDir = false;
+  }
+
+  const hasGit = fs.existsSync(path.join(installRoot, '.git')) && isLlmpipeOwnedAppDir(installRoot);
+  if (hasGit && isManagedDir) {
+    return { method: 'managed-git', installRoot };
+  }
+  if (hasGit) {
+    return { method: 'source-git', installRoot };
+  }
+
+  // P1-2: Distinguish global-pnpm vs global-npm vs unknown non-git installs via realpath roots
+  const pnpmRoot = opts?.pnpmGlobalRoot !== undefined ? opts.pnpmGlobalRoot : queryGlobalRoot('pnpm');
+  if (pnpmRoot && isDirInside(pnpmRoot, installRoot)) {
+    return { method: 'global-pnpm', installRoot };
+  }
+  const npmRoot = opts?.npmGlobalRoot !== undefined ? opts.npmGlobalRoot : queryGlobalRoot('npm');
+  if (npmRoot && isDirInside(npmRoot, installRoot)) {
+    return { method: 'global-npm', installRoot };
+  }
+  return { method: 'unknown', installRoot };
+}
+
+function validateGitRef(ref: string): string {
+  const trimmed = ref.trim();
+  if (!trimmed || trimmed.startsWith('-') || !/^[A-Za-z0-9._/-]+$/.test(trimmed)) {
+    throw new Error(`Invalid git ref "${ref}"`);
+  }
+  return trimmed;
+}
+
+async function commandExists(cmd: string): Promise<boolean> {
+  try {
+    await execFileAsync('which', [cmd], { timeout: 3_000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function formatSingleLineError(err: unknown): string {
+  const e = err as { message?: string; stderr?: string; stdout?: string };
+  const extra = (e?.stderr || e?.stdout || '').trim();
+  const raw = extra || e?.message || String(err);
+  return raw.replace(/\s+/g, ' ').trim().slice(0, 180);
+}
+
+/** P1-4: Cross-process lockfile preventing concurrent CLI + TUI updates. */
+function acquireUpdateLock(homeDir: string): () => void {
+  fs.mkdirSync(homeDir, { recursive: true, mode: 0o700 });
+  const lockPath = path.join(homeDir, 'update.lock');
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx', 0o600);
+      fs.writeSync(fd, `${process.pid}\n`);
+      fs.closeSync(fd);
+      return () => {
+        try {
+          fs.rmSync(lockPath, { force: true });
+        } catch {
+          // ignore
+        }
+      };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
+      // Check if lock holder PID is still alive
+      let alive = false;
+      try {
+        const pid = Number.parseInt(fs.readFileSync(lockPath, 'utf8').trim(), 10);
+        if (Number.isFinite(pid) && pid > 0) {
+          process.kill(pid, 0);
+          alive = true;
+        }
+      } catch {
+        alive = false;
+      }
+      if (alive || attempt > 0) {
+        throw new Error('Another `llmpipe update` is already running.');
+      }
+      fs.rmSync(lockPath, { force: true });
+    }
+  }
+  throw new Error('Another `llmpipe update` is already running.');
+}
+
+function serviceBelongsToRoot(servicePath: string | null, installRoot: string): boolean {
+  if (!servicePath || !fs.existsSync(servicePath)) return false;
+  try {
+    const content = fs.readFileSync(servicePath, 'utf8');
+    const cliPath = path.join(installRoot, 'dist', 'cli.js');
+    const realCli = fs.existsSync(cliPath) ? fs.realpathSync(cliPath) : cliPath;
+    return content.includes(cliPath) || content.includes(realCli);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Non-blocking self-update across supported install styles:
+ * - `managed-git` (`~/.llmpipe/app` from install.sh): pending marker + reset + install/build + rollback on failure
+ * - `source-git` (developer checkout): refuses dirty trees, strict fast-forward merge, ahead-of-origin aware
+ * - `global-npm` / `global-pnpm`: reinstalls via matching package manager & refreshes autostart service path
+ */
+export async function performSelfUpdate(
+  cfg: Pick<AppConfig, 'home' | 'host' | 'port'>,
+  opts?: {
+    checkOnly?: boolean;
+    cliScriptPath?: string;
+    ownsServer?: boolean;
+    npmGlobalRoot?: string | null;
+    pnpmGlobalRoot?: string | null;
+    log?: (line: string) => void;
+    /** Test hook: override install+build step to verify failure rollback & pending marker recovery. */
+    installAndBuildOverride?: (dir: string) => Promise<void>;
+  },
+): Promise<SelfUpdateResult> {
+  const log = opts?.log ?? (() => {});
+  const info = detectInstallMethod(cfg.home, opts?.cliScriptPath, {
+    npmGlobalRoot: opts?.npmGlobalRoot,
+    pnpmGlobalRoot: opts?.pnpmGlobalRoot,
+  });
+
+  if (info.method === 'unknown') {
+    throw new Error(
+      `Cannot auto-update non-git install at ${info.installRoot}. Re-run install.sh or reinstall via npm/pnpm.`,
+    );
+  }
+
+  if (info.method === 'global-npm' || info.method === 'global-pnpm') {
+    if (opts?.checkOnly) {
+      return {
+        status: 'update-available',
+        method: info.method,
+        installRoot: info.installRoot,
+        message: `Installed via ${info.method} — run \`llmpipe update\` to reinstall latest from GitHub`,
+      };
+    }
+    const releaseLock = acquireUpdateLock(cfg.home);
+    try {
+      const pm = info.method === 'global-pnpm' ? 'pnpm' : 'npm';
+      const pmArgs =
+        info.method === 'global-pnpm'
+          ? ['add', '-g', 'github:listen-hai/llmpipe']
+          : ['install', '-g', 'github:listen-hai/llmpipe'];
+      log(`Updating via ${pm} (${pmArgs.join(' ')})...`);
+      await execFileAsync(pm, pmArgs, { timeout: 180_000 });
+
+      const autostart = getAutostartStatus();
+      let restartedService = false;
+      if (autostart.installed && autostart.running) {
+        // Re-register plist/unit in case global pnpm/npm realpath changed
+        await enableAutostart(cfg, { loadNow: true }).catch(() => {});
+        restartedService = await restartAutostartService(cfg.host, cfg.port);
+      }
+      return {
+        status: 'updated',
+        method: info.method,
+        installRoot: info.installRoot,
+        restartedService,
+        message: restartedService
+          ? `Updated (${info.method}) and restarted background service`
+          : opts?.ownsServer
+            ? `Updated (${info.method}) — quit & re-run \`llmpipe serve --tui\` to load new build`
+            : `Updated (${info.method}) — restart llmpipe to load new build`,
+      };
+    } catch (err) {
+      throw new Error(formatSingleLineError(err));
+    } finally {
+      releaseLock();
+    }
+  }
+
+  const dir = info.installRoot;
+  // P2-6: Prevent git/ssh from hanging on /dev/tty credential prompts inside TUI
+  const gitEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND || 'ssh -oBatchMode=yes',
+  };
+  const git = (args: string[], timeout = 60_000) =>
+    execFileAsync('git', ['-C', dir, ...args], { timeout, env: gitEnv });
+
+  const targetRef =
+    info.method === 'managed-git'
+      ? validateGitRef(process.env.LLMPIPE_REF || 'main')
+      : validateGitRef((await git(['rev-parse', '--abbrev-ref', 'HEAD'])).stdout.trim());
+
+  if (targetRef === 'HEAD') {
+    throw new Error(`Detached HEAD in ${dir}; checkout a branch (e.g. main) before updating.`);
+  }
+
+  const markerRel = (await git(['rev-parse', '--git-path', 'llmpipe-update-pending'])).stdout.trim();
+  const markerPath = path.resolve(dir, markerRel);
+  const hasPendingMarker = fs.existsSync(markerPath);
+
+  const prevSha = (await git(['rev-parse', 'HEAD'])).stdout.trim();
+  const prevShort = prevSha.slice(0, 7);
+
+  // P1-3: Only pass --depth 1 when repo is already shallow
+  const isShallow = (await git(['rev-parse', '--is-shallow-repository'])).stdout.trim() === 'true';
+
+  log(`Checking origin/${targetRef} in ${dir}...`);
+  const fetchArgs = isShallow
+    ? ['fetch', '--depth', '1', 'origin', targetRef]
+    : ['fetch', 'origin', targetRef];
+  await git(fetchArgs, 60_000);
+  // P2-7: Dereference annotated tags to commit SHA
+  const nextSha = (await git(['rev-parse', 'FETCH_HEAD^{commit}'])).stdout.trim();
+  const nextShort = nextSha.slice(0, 7);
+
+  // P2-2: In source-git, if FETCH_HEAD is already an ancestor of HEAD (local commits ahead), report up-to-date
+  let alreadyContainsRemote = prevSha === nextSha;
+  if (!alreadyContainsRemote && info.method === 'source-git') {
+    try {
+      await git(['merge-base', '--is-ancestor', nextSha, 'HEAD']);
+      alreadyContainsRemote = true;
+    } catch {
+      alreadyContainsRemote = false;
+    }
+  }
+
+  if (alreadyContainsRemote && !hasPendingMarker) {
+    return {
+      status: 'up-to-date',
+      method: info.method,
+      installRoot: dir,
+      previousCommit: prevShort,
+      currentCommit: prevShort,
+      message: `Already up to date (${prevShort})`,
+    };
+  }
+
+  if (opts?.checkOnly) {
+    return {
+      status: 'update-available',
+      method: info.method,
+      installRoot: dir,
+      previousCommit: prevShort,
+      currentCommit: nextShort,
+      message: hasPendingMarker
+        ? `Previous build incomplete at ${prevShort} — run \`llmpipe update\` to finish`
+        : `Update available: ${prevShort} → ${nextShort} (run \`llmpipe update\`)`,
+    };
+  }
+
+  const releaseLock = acquireUpdateLock(cfg.home);
+  try {
+    // Always refuse to overwrite uncommitted tracked changes before mutating working tree
+    const dirtyArgs =
+      info.method === 'managed-git' ? ['status', '--porcelain', '--untracked-files=no'] : ['status', '--porcelain'];
+    const dirtyOut = (await git(dirtyArgs)).stdout.trim();
+    if (dirtyOut.length > 0) {
+      throw new Error(`Uncommitted changes in ${dir}; commit or stash them before updating.`);
+    }
+
+    const installAndBuild =
+      opts?.installAndBuildOverride ??
+      (async (targetDir: string) => {
+        const usePnpm = fs.existsSync(path.join(targetDir, 'pnpm-lock.yaml')) && (await commandExists('pnpm'));
+        if (usePnpm) {
+          log('Installing dependencies & building with pnpm...');
+          await execFileAsync('pnpm', ['install', '--frozen-lockfile'], { cwd: targetDir, timeout: 180_000 });
+          await execFileAsync('pnpm', ['run', 'build'], { cwd: targetDir, timeout: 120_000 });
+        } else {
+          log('Installing dependencies & building with npm...');
+          // P2-1: --no-package-lock avoids generating an untracked package-lock.json
+          await execFileAsync('npm', ['install', '--no-package-lock'], { cwd: targetDir, timeout: 180_000 });
+          await execFileAsync('npm', ['run', 'build'], { cwd: targetDir, timeout: 120_000 });
+        }
+        const builtCli = path.join(targetDir, 'dist', 'cli.js');
+        if (fs.existsSync(builtCli)) {
+          fs.chmodSync(builtCli, 0o755);
+        }
+      });
+
+    // P1-1: Write pending marker BEFORE moving HEAD; roll back on install/build failure
+    fs.writeFileSync(markerPath, `${prevSha}\n`, { mode: 0o600 });
+    try {
+      if (prevSha !== nextSha) {
+        log(`Updating ${prevShort} → ${nextShort}...`);
+        if (info.method === 'managed-git') {
+          await git(['reset', '--hard', nextSha]);
+        } else {
+          await git(['merge', '--ff-only', nextSha]);
+        }
+      }
+      await installAndBuild(dir);
+      fs.rmSync(markerPath, { force: true });
+    } catch (err) {
+      if (prevSha !== nextSha) {
+        await git(['reset', '--keep', prevSha]).catch(() => {});
+        await installAndBuild(dir)
+          .then(() => fs.rmSync(markerPath, { force: true }))
+          .catch(() => {});
+      }
+      throw new Error(formatSingleLineError(err));
+    }
+
+    const finalSha = (await git(['rev-parse', 'HEAD'])).stdout.trim().slice(0, 7);
+
+    // P2-4: Only restart autostart service if it actually runs this install root
+    const autostart = getAutostartStatus();
+    let restartedService = false;
+    let restartFailedNote = '';
+    if (autostart.running && serviceBelongsToRoot(autostart.servicePath, dir)) {
+      restartedService = await restartAutostartService(cfg.host, cfg.port);
+      if (!restartedService) {
+        restartFailedNote = ' (service restart failed; run `llmpipe autostart restart`)';
+      }
+    }
+
+    const versionSpan = prevShort === finalSha ? `${finalSha} (rebuilt)` : `${prevShort} → ${finalSha}`;
+    return {
+      status: 'updated',
+      method: info.method,
+      installRoot: dir,
+      previousCommit: prevShort,
+      currentCommit: finalSha,
+      restartedService,
+      message: restartedService
+        ? `Updated ${versionSpan} and restarted background service`
+        : opts?.ownsServer
+          ? `Updated ${versionSpan} — quit & re-run \`llmpipe serve --tui\` to load new build${restartFailedNote}`
+          : `Updated ${versionSpan} — restart llmpipe to load new build${restartFailedNote}`,
+    };
+  } finally {
+    releaseLock();
   }
 }

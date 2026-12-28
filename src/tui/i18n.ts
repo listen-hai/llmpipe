@@ -72,6 +72,7 @@ export interface TuiStrings {
     addWorkspace: string;
     clearWorkspaces: string;
     rotateToken: string;
+    update: string;
     restart: string;
     reset: string;
     uninstall: string;
@@ -84,6 +85,7 @@ export interface TuiStrings {
     confirmDisableAutostart: string;
     confirmClearWs: string;
     confirmRotate: string;
+    confirmUpdate: string;
     confirmReset: string;
     confirmUninstall: (homeDir: string) => string;
     inputHint: string;
@@ -101,6 +103,8 @@ export interface TuiStrings {
     wsInvalid: (msg: string) => string;
     wsCleared: string;
     tokenRotated: string;
+    updating: string;
+    updateFailed: (msg: string) => string;
     restarting: string;
     restarted: (url: string) => string;
     restartUnmanaged: string;
@@ -203,6 +207,7 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       addWorkspace: 'Add Allowed Workspace',
       clearWorkspaces: 'Clear Allowed Workspaces',
       rotateToken: 'Rotate Agent Bearer Token',
+      update: 'Check & Update llmpipe',
       restart: 'Restart Gateway',
       reset: 'Reset Config to Defaults',
       uninstall: 'Uninstall llmpipe Completely',
@@ -215,6 +220,7 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       confirmDisableAutostart: 'Disable login auto-start and stop the background service?',
       confirmClearWs: 'Clear all saved Coding Agent workspaces?',
       confirmRotate: 'Generate a new Agent Bearer token (old token will stop working after restart)?',
+      confirmUpdate: 'Fetch latest llmpipe from GitHub and rebuild now?',
       confirmReset: 'Delete config.json and rotate Agent token to factory defaults?',
       confirmUninstall: (h) => `Type "uninstall" to remove llmpipe, autostart service & ${h} (logins untouched)`,
       inputHint: '[Enter] save   [Esc] cancel',
@@ -233,6 +239,8 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       wsInvalid: (m) => `Invalid workspace: ${m}`,
       wsCleared: 'Cleared all saved workspaces (hot-applied)',
       tokenRotated: 'Rotated Agent token — select "Restart Gateway" to apply',
+      updating: 'Checking & updating llmpipe...',
+      updateFailed: (m) => `Update failed: ${m}`,
       restarting: 'Restarting gateway...',
       restarted: (u) => `Gateway restarted on ${u}`,
       restartUnmanaged: 'External gateway is not service-managed — enable Autostart or run `llmpipe serve --tui`',
@@ -333,6 +341,7 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       addWorkspace: '添加工作区白名单',
       clearWorkspaces: '清空工作区白名单',
       rotateToken: '重置 Agent Token',
+      update: '检查并更新 llmpipe',
       restart: '重启网关',
       reset: '重置配置（恢复默认）',
       uninstall: '彻底卸载 llmpipe',
@@ -345,6 +354,7 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       confirmDisableAutostart: '确定关闭开机自启并停止后台常驻服务？',
       confirmClearWs: '确定清空所有已保存的 Coding Agent 工作区白名单？',
       confirmRotate: '确定重新生成 Agent Token？（重启网关后旧 Token 将失效）',
+      confirmUpdate: '确定从 GitHub 拉取最新版本并重新编译？',
       confirmReset: '确定删除 config.json 并重置 Agent Token 为出厂默认？',
       confirmUninstall: (h) => `请输入 "uninstall" 确认彻底删除 llmpipe、自启服务与 ${h}（不碰个人登录态）`,
       inputHint: '[回车] 保存   [Esc] 取消',
@@ -362,6 +372,8 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       wsInvalid: (m) => `目录无效: ${m}`,
       wsCleared: '已清空工作区白名单（立即热生效）',
       tokenRotated: 'Agent Token 已重新生成 — 请选择「重启网关」生效',
+      updating: '正在检查并更新 llmpipe...',
+      updateFailed: (m) => `更新失败: ${m}`,
       restarting: '正在重启网关...',
       restarted: (u) => `网关已在 ${u} 重启完成`,
       restartUnmanaged: '当前连接的网关不是托管服务 — 请开启「开机自启」或改用 `llmpipe serve --tui`',

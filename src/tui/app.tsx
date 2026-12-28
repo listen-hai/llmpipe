@@ -1,12 +1,14 @@
 import fs from 'node:fs';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, render, Text, useApp, useInput, useWindowSize } from 'ink';
-import { expandHome, loadConfig, loadUserConfig } from '../config.js';
+import { expandHome, loadConfig, loadUserConfig, VERSION } from '../config.js';
 import {
   canonicalWorkspacePath,
+  detectInstallMethod,
   disableAutostart,
   enableAutostart,
   getAutostartStatus,
+  performSelfUpdate,
   resetGatewayConfig,
   restartAutostartService,
   rotateAgentToken,
@@ -71,6 +73,7 @@ type ManageActionId =
   | 'addWorkspace'
   | 'clearWorkspaces'
   | 'rotateToken'
+  | 'update'
   | 'restart'
   | 'reset'
   | 'uninstall';
@@ -79,7 +82,7 @@ type ActiveDialog =
   | { kind: 'input'; action: 'port' | 'defaultModel' | 'addWorkspace'; prompt: string; value: string }
   | {
       kind: 'confirm';
-      action: 'enableYolo' | 'disableAutostart' | 'clearWorkspaces' | 'rotateToken' | 'reset';
+      action: 'enableYolo' | 'disableAutostart' | 'clearWorkspaces' | 'rotateToken' | 'update' | 'reset';
       prompt: string;
     }
   | { kind: 'typed-confirm'; action: 'uninstall'; prompt: string; expected: string; value: string };
@@ -94,6 +97,7 @@ const MANAGE_ACTIONS: ManageActionId[] = [
   'addWorkspace',
   'clearWorkspaces',
   'rotateToken',
+  'update',
   'restart',
   'reset',
   'uninstall',
@@ -314,6 +318,9 @@ function GatewayDashboard({
   const [restartEpoch, setRestartEpoch] = useState(0);
   const [dialog, setDialog] = useState<ActiveDialog | null>(null);
   const [busyRestart, setBusyRestart] = useState(false);
+  const [busyUpdate, setBusyUpdate] = useState(false);
+  const [updateStatusNote, setUpdateStatusNote] = useState<{ text: string; isError: boolean } | null>(null);
+  const installInfo = useMemo(() => detectInstallMethod(homeDir), [homeDir]);
 
   const t = TUI_STRINGS[lang];
   const endpointTable = useMemo(() => buildEndpointTable(t), [t]);
@@ -537,15 +544,32 @@ function GatewayDashboard({
       setDialog({ kind: 'confirm', action: 'rotateToken', prompt: t.managePrompts.confirmRotate });
       return;
     }
+    if (action === 'update') {
+      if (busyUpdate) return;
+      setDialog({ kind: 'confirm', action: 'update', prompt: t.managePrompts.confirmUpdate });
+      return;
+    }
     if (action === 'restart') {
+      if (busyUpdate) {
+        showToast(t.manageMessages.updating);
+        return;
+      }
       handleRestartGateway();
       return;
     }
     if (action === 'reset') {
+      if (busyUpdate) {
+        showToast(t.manageMessages.updating);
+        return;
+      }
       setDialog({ kind: 'confirm', action: 'reset', prompt: t.managePrompts.confirmReset });
       return;
     }
     if (action === 'uninstall') {
+      if (busyUpdate) {
+        showToast(t.manageMessages.updating);
+        return;
+      }
       setDialog({
         kind: 'typed-confirm',
         action: 'uninstall',
@@ -651,6 +675,35 @@ function GatewayDashboard({
           showToast(t.manageMessages.tokenRotated);
           return;
         }
+        if (active.action === 'update') {
+          if (busyUpdate) return;
+          setBusyUpdate(true);
+          showToast(t.manageMessages.updating);
+          void (async () => {
+            try {
+              const res = await performSelfUpdate(
+                {
+                  home: homeDir,
+                  host: '127.0.0.1',
+                  port: savedCfg.port ?? snapshot?.port ?? 42069,
+                },
+                { ownsServer },
+              );
+              const singleLine = res.message.replace(/\s+/g, ' ').trim();
+              setUpdateStatusNote({ text: singleLine, isError: false });
+              if (res.restartedService) setRestartEpoch((e) => e + 1);
+              showToast(singleLine);
+            } catch (err) {
+              const msg = (err instanceof Error ? err.message : String(err)).replace(/\s+/g, ' ').trim();
+              const formatted = t.manageMessages.updateFailed(msg);
+              setUpdateStatusNote({ text: formatted, isError: true });
+              showToast(formatted);
+            } finally {
+              setBusyUpdate(false);
+            }
+          })();
+          return;
+        }
         if (active.action === 'reset') {
           const { newAgentToken } = resetGatewayConfig(homeDir);
           setAgentToken(newAgentToken);
@@ -718,6 +771,10 @@ function GatewayDashboard({
     }
 
     if (input === 'q') {
+      if (busyUpdate) {
+        showToast(t.manageMessages.updating);
+        return;
+      }
       exit();
       return;
     }
@@ -884,8 +941,8 @@ function GatewayDashboard({
     }
 
     if (tab === 'manage') {
-      if (rows < 20) return;
-      // Manage box: row 4 border, row 5 title, row 6 subtitle, row 7 spacer, rows 8..17 items
+      if (rows < 21) return;
+      // Manage box: row 4 border, row 5 title, row 6 subtitle, row 7 spacer, rows 8..18 items
       const itemOffset = ev.row - 8;
       if (itemOffset >= 0 && itemOffset < MANAGE_ACTIONS.length) {
         setManageIdx(itemOffset);
@@ -988,6 +1045,14 @@ function GatewayDashboard({
     },
     { id: 'clearWorkspaces', label: t.manageItems.clearWorkspaces, value: `${currentWs.length} saved`, color: 'yellow' },
     { id: 'rotateToken', label: t.manageItems.rotateToken, value: maskedAgentToken, color: 'yellow' },
+    {
+      id: 'update',
+      label: t.manageItems.update,
+      value: busyUpdate
+        ? t.manageMessages.updating
+        : updateStatusNote?.text || `v${VERSION} (${installInfo.method})`,
+      color: busyUpdate ? 'yellow' : updateStatusNote?.isError ? 'red' : 'green',
+    },
     {
       id: 'restart',
       label: t.manageItems.restart,

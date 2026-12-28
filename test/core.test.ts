@@ -24,7 +24,9 @@ import { RunningSemaphore } from '../src/runtime/semaphore.js';
 import {
   buildLaunchdPlist,
   buildSystemdUnit,
+  detectInstallMethod,
   isLlmpipeOwnedAppDir,
+  performSelfUpdate,
   resetGatewayConfig,
   rotateAgentToken,
   updateGatewaySettings,
@@ -696,6 +698,155 @@ describe('adapter helpers', () => {
       expect(fs.existsSync(path.join(tmpHome, 'config.json'))).toBe(false);
     } finally {
       fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it('detects install methods (managed/source/symlink/pnpm/npm/unknown), handles build rollback & pending recovery, and blocks dirty trees (Round-9 P1-1/2/3)', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'llmpipe-upd-'));
+    const homeDir = path.join(tmpRoot, 'home');
+    const symHomeDir = path.join(tmpRoot, 'sym-home');
+    const remoteDir = path.join(tmpRoot, 'remote.git');
+    const appDir = path.join(homeDir, 'app');
+    const srcDir = path.join(tmpRoot, 'src-repo');
+    const npmRoot = path.join(tmpRoot, 'npm-global');
+    const pnpmRoot = path.join(tmpRoot, 'pnpm-global');
+    const unknownDir = path.join(tmpRoot, 'unknown-copy');
+    try {
+      fs.mkdirSync(homeDir, { recursive: true });
+      fs.mkdirSync(symHomeDir, { recursive: true });
+      fs.mkdirSync(path.join(npmRoot, 'llmpipe', 'dist'), { recursive: true });
+      fs.mkdirSync(path.join(pnpmRoot, 'llmpipe', 'dist'), { recursive: true });
+      fs.mkdirSync(path.join(unknownDir, 'dist'), { recursive: true });
+
+      // P1-2: Distinguish global-npm vs global-pnpm vs unknown
+      expect(
+        detectInstallMethod(homeDir, path.join(npmRoot, 'llmpipe', 'dist', 'cli.js'), {
+          npmGlobalRoot: npmRoot,
+          pnpmGlobalRoot: pnpmRoot,
+        }).method,
+      ).toBe('global-npm');
+      expect(
+        detectInstallMethod(homeDir, path.join(pnpmRoot, 'llmpipe', 'dist', 'cli.js'), {
+          npmGlobalRoot: npmRoot,
+          pnpmGlobalRoot: pnpmRoot,
+        }).method,
+      ).toBe('global-pnpm');
+      expect(
+        detectInstallMethod(homeDir, path.join(unknownDir, 'dist', 'cli.js'), {
+          npmGlobalRoot: npmRoot,
+          pnpmGlobalRoot: pnpmRoot,
+        }).method,
+      ).toBe('unknown');
+      await expect(
+        performSelfUpdate(
+          { home: homeDir, host: '127.0.0.1', port: 42069 },
+          {
+            checkOnly: false,
+            cliScriptPath: path.join(unknownDir, 'dist', 'cli.js'),
+            npmGlobalRoot: npmRoot,
+            pnpmGlobalRoot: pnpmRoot,
+          },
+        ),
+      ).rejects.toThrow(/Cannot auto-update/);
+
+      execFileSync('git', ['init', '--bare', remoteDir], { stdio: 'ignore' });
+      execFileSync('git', ['clone', remoteDir, srcDir], { stdio: 'ignore' });
+      execFileSync('git', ['-C', srcDir, 'config', 'user.email', 'test@example.com']);
+      execFileSync('git', ['-C', srcDir, 'config', 'user.name', 'Test']);
+      fs.writeFileSync(path.join(srcDir, 'package.json'), JSON.stringify({ name: 'llmpipe', version: '1.0.0' }));
+      fs.writeFileSync(path.join(srcDir, '.gitignore'), 'dist/\n');
+      fs.mkdirSync(path.join(srcDir, 'dist'), { recursive: true });
+      fs.writeFileSync(path.join(srcDir, 'dist', 'cli.js'), '#!/usr/bin/env node\n');
+      execFileSync('git', ['-C', srcDir, 'add', 'package.json', '.gitignore'], { stdio: 'ignore' });
+      execFileSync('git', ['-C', srcDir, 'commit', '-m', 'init'], { stdio: 'ignore' });
+      execFileSync('git', ['-C', srcDir, 'branch', '-M', 'main'], { stdio: 'ignore' });
+      execFileSync('git', ['-C', srcDir, 'push', '-u', 'origin', 'main'], { stdio: 'ignore' });
+
+      // P1-3: Symlinked `~/.llmpipe/app -> srcDir` MUST be classified as source-git (never managed-git!)
+      fs.symlinkSync(srcDir, path.join(symHomeDir, 'app'));
+      expect(detectInstallMethod(symHomeDir, path.join(srcDir, 'dist', 'cli.js')).method).toBe('source-git');
+
+      // Clone into real managed `~/.llmpipe/app`
+      execFileSync('git', ['clone', '--branch', 'main', remoteDir, appDir], { stdio: 'ignore' });
+      fs.mkdirSync(path.join(appDir, 'dist'), { recursive: true });
+      fs.writeFileSync(path.join(appDir, 'dist', 'cli.js'), '#!/usr/bin/env node\n');
+      expect(detectInstallMethod(homeDir, path.join(appDir, 'dist', 'cli.js')).method).toBe('managed-git');
+      expect(detectInstallMethod(homeDir, path.join(srcDir, 'dist', 'cli.js')).method).toBe('source-git');
+
+      // Up-to-date check succeeds cleanly
+      const upToDate = await performSelfUpdate(
+        { home: homeDir, host: '127.0.0.1', port: 42069 },
+        { checkOnly: true, cliScriptPath: path.join(appDir, 'dist', 'cli.js') },
+      );
+      expect(upToDate.status).toBe('up-to-date');
+
+      // Push a new commit to remote -> checkOnly detects update-available
+      fs.writeFileSync(path.join(srcDir, 'README.md'), 'v2\n');
+      execFileSync('git', ['-C', srcDir, 'add', 'README.md'], { stdio: 'ignore' });
+      execFileSync('git', ['-C', srcDir, 'commit', '-m', 'update'], { stdio: 'ignore' });
+      execFileSync('git', ['-C', srcDir, 'push', 'origin', 'main'], { stdio: 'ignore' });
+
+      // P2-2: Local commit ahead of origin on source-git reports up-to-date (not false update)
+      fs.writeFileSync(path.join(srcDir, 'LOCAL.md'), 'ahead\n');
+      execFileSync('git', ['-C', srcDir, 'add', 'LOCAL.md'], { stdio: 'ignore' });
+      execFileSync('git', ['-C', srcDir, 'commit', '-m', 'local-ahead'], { stdio: 'ignore' });
+      const aheadRes = await performSelfUpdate(
+        { home: homeDir, host: '127.0.0.1', port: 42069 },
+        { checkOnly: true, cliScriptPath: path.join(srcDir, 'dist', 'cli.js') },
+      );
+      expect(aheadRes.status).toBe('up-to-date');
+
+      const avail = await performSelfUpdate(
+        { home: homeDir, host: '127.0.0.1', port: 42069 },
+        { checkOnly: true, cliScriptPath: path.join(appDir, 'dist', 'cli.js') },
+      );
+      expect(avail.status).toBe('update-available');
+      expect(avail.previousCommit).not.toBe(avail.currentCommit);
+
+      // P1-1: Build failure rolls HEAD back; subsequent retry succeeds instead of falsely saying up-to-date
+      const shaBeforeFail = execFileSync('git', ['-C', appDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+      await expect(
+        performSelfUpdate(
+          { home: homeDir, host: '127.0.0.1', port: 42069 },
+          {
+            checkOnly: false,
+            cliScriptPath: path.join(appDir, 'dist', 'cli.js'),
+            installAndBuildOverride: async () => {
+              throw new Error('simulated build failure');
+            },
+          },
+        ),
+      ).rejects.toThrow(/simulated build failure/);
+      const shaAfterFail = execFileSync('git', ['-C', appDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+      expect(shaAfterFail).toBe(shaBeforeFail);
+
+      // Retry with working build succeeds cleanly and clears pending marker
+      const recovered = await performSelfUpdate(
+        { home: homeDir, host: '127.0.0.1', port: 42069 },
+        {
+          checkOnly: false,
+          cliScriptPath: path.join(appDir, 'dist', 'cli.js'),
+          installAndBuildOverride: async () => {},
+        },
+      );
+      expect(recovered.status).toBe('updated');
+      expect(fs.existsSync(path.join(appDir, '.git', 'llmpipe-update-pending'))).toBe(false);
+
+      // Dirty tracked file MUST refuse update
+      fs.writeFileSync(path.join(appDir, 'package.json'), '{"name":"llmpipe","dirty":true}');
+      fs.writeFileSync(path.join(srcDir, 'README.md'), 'v3\n');
+      execFileSync('git', ['-C', srcDir, 'add', 'README.md'], { stdio: 'ignore' });
+      execFileSync('git', ['-C', srcDir, 'commit', '-m', 'update2'], { stdio: 'ignore' });
+      execFileSync('git', ['-C', srcDir, 'push', 'origin', 'main'], { stdio: 'ignore' });
+      await expect(
+        performSelfUpdate(
+          { home: homeDir, host: '127.0.0.1', port: 42069 },
+          { checkOnly: false, cliScriptPath: path.join(appDir, 'dist', 'cli.js') },
+        ),
+      ).rejects.toThrow(/Uncommitted changes/);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 });

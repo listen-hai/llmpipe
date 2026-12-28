@@ -11,6 +11,7 @@ import {
   enableAutostart,
   getAutostartStatus,
   performCleanUninstall,
+  performSelfUpdate,
   restartAutostartService,
 } from './runtime/service.js';
 
@@ -21,6 +22,7 @@ Usage:
   llmpipe serve [--tui] [--port N]  Start local HTTP/MCP gateway on 127.0.0.1:<port> (default 42069)
   llmpipe tui [--url U]             Attach interactive Ink TUI monitor & manager to a running gateway
   llmpipe autostart <on|off|status|restart>  Manage login auto-start (launchd / systemd --user)
+  llmpipe update [--check]          Check or update llmpipe to latest main (safe on dirty repos)
   llmpipe init                      Interactive setup (writes ~/.llmpipe/config.json)
   llmpipe workspace ...             Hot-manage Coding Agent workspaces (list | add <dir|*> | remove <dir|*> | clear)
   llmpipe status                    Query the running gateway's /status endpoint
@@ -352,6 +354,14 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === 'update' || cmd === 'upgrade') {
+    const cfg = loadConfig();
+    const checkOnly = args.includes('--check');
+    const res = await performSelfUpdate(cfg, { checkOnly, log: console.log });
+    console.log(`✓ ${res.message}`);
+    return;
+  }
+
   if (cmd === 'workspace' || cmd === 'workspaces') {
     runWorkspaceCommand(args.slice(1));
     return;
@@ -394,8 +404,8 @@ async function main(): Promise<void> {
               old.server.closeAllConnections();
             }
             old.server.close();
-            await old.runtime.shutdown();
             try {
+              await old.runtime.shutdown();
               const nextCfg = loadConfig(portFlag ? { ...process.env, LLMPIPE_PORT: portFlag } : process.env);
               const nextActive = await startGatewayServer(nextCfg, { registerSignalHandlers: false });
               cfg = nextCfg;
@@ -406,7 +416,7 @@ async function main(): Promise<void> {
                 agentToken: nextCfg.agentToken,
               };
             } catch (err) {
-              // P1-3: Roll back to previous working config if restarting with new config/port fails
+              // P1-3 / R9 P2-9: Roll back to previous working config if shutdown or startup fails
               const recovered = await startGatewayServer(prevCfg, { registerSignalHandlers: false }).catch(() => null);
               if (recovered) {
                 active = recovered;

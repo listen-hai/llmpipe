@@ -71,7 +71,10 @@ llmpipe init
 llmpipe workspace add ~/Workspace/my-repo
 llmpipe workspace list
 
-# 4. Or run headless daemon (custom port supported) + attach TUI anytime
+# 4. Check & update to latest main anytime
+llmpipe update
+
+# 5. Or run headless daemon (custom port supported) + attach TUI anytime
 llmpipe serve --port 42069
 llmpipe tui
 ```
@@ -82,7 +85,7 @@ Lazy-loaded via dynamic `import()` so headless `llmpipe serve` pays **0ms startu
 - **`[1] Monitor`**: Live 5-hour & weekly quota bars + real-time scrolling traffic log with token counts and **estimated equivalent API cost** (click or `↑↓`/`wheel` + `Enter` detail drawer, click or `[f]` filter, `[r]` refresh, `[c]` clear).
 - **`[2] Models & Access`**: Per-backend access matrix (`API+Agent` vs `Agent`), allowed workspace allowlist, YOLO status, and advertised Model API models.
 - **`[3] Connect`**: Compact URL & token summary plus an endpoints & access table (click or `[y]` copy Base URL, `[t]` copy Agent token, `[s]` toggle mask).
-- **`[4] Manage`**: Local-only control center (never exposed over HTTP) — toggle login auto-start, edit port/default model/YOLO/workspaces, rotate Agent token, restart gateway, reset defaults, or run confirmed zero-residue uninstall.
+- **`[4] Manage`**: Local-only control center (never exposed over HTTP) — toggle login auto-start, edit port/default model/YOLO/workspaces, rotate Agent token, check & update `llmpipe`, restart gateway, reset defaults, or run confirmed zero-residue uninstall.
 
 ---
 

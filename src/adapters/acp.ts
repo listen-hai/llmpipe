@@ -1,0 +1,575 @@
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { Readable, Writable } from 'node:stream';
+import { promisify } from 'node:util';
+import * as acp from '@agentclientprotocol/sdk';
+import { isSameDir, VERSION, type AppConfig } from '../config.js';
+import { killProcessGroup, sanitizeChildEnv, trackChildProcess } from '../runtime/process.js';
+import { RunningSemaphore } from '../runtime/semaphore.js';
+import type { TelemetryHub } from '../runtime/telemetry.js';
+import {
+  GatewayError,
+  type AgentPermissionMode,
+  type AgentRunInput,
+  type AgentRunResult,
+  type BackendId,
+  type BackendQuota,
+  type BackendStatus,
+  type ModelInfo,
+  type NormalizedUsage,
+} from '../types.js';
+
+const execFileAsync = promisify(execFile);
+
+export interface AcpMetadataRefreshResult {
+  models?: ModelInfo[];
+  quota?: Record<string, unknown> | null;
+  loggedIn?: boolean;
+}
+
+/**
+ * Driver profile describing an official ACP-compatible coding agent CLI
+ * (e.g. `agy acp`, `grok agent stdio`, `muse acp`).
+ */
+export interface AcpBackendProfile {
+  backend: BackendId;
+  bin: string | null;
+  acpArgs: string[];
+  versionArgs?: string[];
+  skip: boolean;
+  defaultModel: string;
+  /** Config option id for permission mode (`session/set_config_option`); omit if unsupported. */
+  modeConfigId?: string;
+  /** Config option id for model override (`session/set_config_option`); omit if unsupported. */
+  modelConfigId?: string;
+  /** Config option id for reasoning effort (`session/set_config_option`); omit if unsupported. */
+  effortConfigId?: string;
+  mapPermissionMode: (mode: AgentPermissionMode) => string;
+  /** Optional extra env overrides passed to spawned ACP child (merged after sanitizeChildEnv). */
+  envOverrides?: () => Record<string, string | undefined>;
+  note?: string;
+  /** Optional backend-specific metadata/quota probe (CLI commands or API). */
+  refreshMetadata?: (bin: string) => Promise<AcpMetadataRefreshResult>;
+}
+
+interface ActiveAcpPrompt {
+  text: string;
+  reasoning: string;
+  cwd: string;
+  permissionMode: AgentPermissionMode;
+}
+
+function isPathInsideDir(rootDir: string, candidatePath: string): boolean {
+  if (!candidatePath) return false;
+  let realRoot: string;
+  try {
+    realRoot = fs.realpathSync(rootDir);
+  } catch {
+    return false;
+  }
+  const abs = path.isAbsolute(candidatePath) ? path.resolve(candidatePath) : path.resolve(realRoot, candidatePath);
+  let check = abs;
+  let suffix = '';
+  while (true) {
+    try {
+      const realExisting = fs.realpathSync(check);
+      const finalPath = suffix ? path.join(realExisting, suffix) : realExisting;
+      const rel = path.relative(realRoot, finalPath);
+      return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+    } catch {
+      const parent = path.dirname(check);
+      if (parent === check) return false;
+      suffix = suffix ? path.join(path.basename(check), suffix) : path.basename(check);
+      check = parent;
+    }
+  }
+}
+
+export function isSafeWorkspaceEditRequest(
+  toolCall: { kind?: string; locations?: Array<{ path?: string }> } | undefined,
+  cwd: string,
+): boolean {
+  if (!toolCall || toolCall.kind !== 'edit') return false;
+  const locs = toolCall.locations;
+  if (!Array.isArray(locs) || locs.length === 0) return false;
+  return locs.every((loc) => typeof loc?.path === 'string' && isPathInsideDir(cwd, loc.path));
+}
+
+/**
+ * Only select `allow_once` (NEVER `allow_always`) unless YOLO explicitly falls back.
+ */
+export function pickPermissionOption(
+  options: Array<{ optionId?: string; kind?: string }> | undefined,
+  allow: boolean,
+  allowAlwaysFallback = false,
+): Record<string, unknown> {
+  if (!allow || !options || options.length === 0) {
+    return { outcome: { outcome: 'cancelled' } };
+  }
+  const hit =
+    options.find((o) => o.kind === 'allow_once' && o.optionId) ??
+    (allowAlwaysFallback ? options.find((o) => o.kind === 'allow_always' && o.optionId) : undefined);
+  if (hit?.optionId) {
+    return { outcome: { outcome: 'selected', optionId: hit.optionId } };
+  }
+  return { outcome: { outcome: 'cancelled' } };
+}
+
+/**
+ * Race any ACP RPC promise against an AbortSignal and a hard timeout so no RPC
+ * can ever wedge the single ACP permit forever.
+ */
+function raceWithAbortAndTimeout<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+  timeoutMs: number,
+  backend: BackendId,
+  label: string,
+): Promise<T> {
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(new GatewayError(499, 'cancelled', `Aborted before ${label}`));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      reject(new GatewayError(504, 'acp_timeout', `${backend} ACP timeout on ${label} (${timeoutMs}ms)`));
+    }, timeoutMs);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new GatewayError(499, 'cancelled', `${backend} ACP aborted during ${label}`));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (v) => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+        resolve(v);
+      },
+      (err) => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+/**
+ * Generic Mode B ACP (Agent Client Protocol) adapter over `@agentclientprotocol/sdk`.
+ * Drives any official ACP stdio agent (`agy acp`, `grok agent stdio`, `muse acp`, etc.)
+ * with fail-closed workspace permissions, single-permit serialization, and abort/timeout recovery.
+ */
+export class AcpAdapter {
+  protected readonly cfg: AppConfig;
+  protected readonly profile: AcpBackendProfile;
+  protected readonly telemetry?: TelemetryHub;
+  private readonly semaphore: RunningSemaphore;
+
+  private proc: ChildProcess | null = null;
+  private conn: acp.ClientConnection | null = null;
+  private startPromise: Promise<void> | null = null;
+
+  private installed = false;
+  private cliVersion: string | null = null;
+  private loggedIn = false;
+  private models: ModelInfo[] = [];
+  private quota: BackendQuota | null = null;
+
+  private readonly activePrompts = new Map<string, ActiveAcpPrompt>();
+  private readonly knownSessions = new Map<string, { cwd: string; model: string }>();
+
+  constructor(cfg: AppConfig, profile: AcpBackendProfile, telemetry?: TelemetryHub) {
+    this.cfg = cfg;
+    this.profile = profile;
+    this.telemetry = telemetry;
+    this.semaphore = new RunningSemaphore(1);
+  }
+
+  get isAvailable(): boolean {
+    return this.installed && !this.profile.skip;
+  }
+
+  private buildChildEnv(): NodeJS.ProcessEnv {
+    return sanitizeChildEnv(process.env, this.profile.envOverrides?.());
+  }
+
+  async probe(): Promise<void> {
+    if (this.profile.skip || !this.profile.bin) {
+      this.installed = false;
+      return;
+    }
+    try {
+      const { stdout } = await execFileAsync(this.profile.bin, this.profile.versionArgs ?? ['--version'], {
+        timeout: 10_000,
+        env: this.buildChildEnv(),
+      });
+      this.cliVersion = stdout.trim();
+      this.installed = true;
+      if (this.profile.refreshMetadata) {
+        await this.refreshMetadata().catch((err) => {
+          console.error(
+            `[${this.profile.backend}] initial metadata refresh failed:`,
+            err instanceof Error ? err.message : err,
+          );
+        });
+      } else {
+        this.loggedIn = true;
+      }
+    } catch (err) {
+      this.installed = false;
+      console.error(`[${this.profile.backend}] probe failed:`, err instanceof Error ? err.message : err);
+    }
+  }
+
+  async refreshMetadata(): Promise<void> {
+    if (!this.isAvailable || !this.profile.bin || !this.profile.refreshMetadata) return;
+    const res = await this.profile.refreshMetadata(this.profile.bin);
+    if (res.models && res.models.length > 0) {
+      this.models = res.models;
+    }
+    if (res.quota) {
+      this.quota = { updatedAt: new Date().toISOString(), raw: res.quota };
+      this.telemetry?.notifyQuotaUpdated(this.profile.backend, res.quota);
+    }
+    if (res.loggedIn !== undefined) {
+      this.loggedIn = res.loggedIn;
+    }
+  }
+
+  getModels(): ModelInfo[] {
+    return [...this.models];
+  }
+
+  getStatus(): BackendStatus {
+    return {
+      backend: this.profile.backend,
+      installed: this.installed,
+      version: this.cliVersion,
+      loggedIn: this.loggedIn,
+      modeAEnabled: false,
+      modeBEnabled: this.isAvailable && this.loggedIn,
+      running: this.semaphore.active,
+      suspended: 0,
+      modelsCount: this.models.length,
+      quota: this.quota,
+      ...(this.profile.note ? { note: this.profile.note } : {}),
+    };
+  }
+
+  private killAndResetChild(target: ChildProcess | null): void {
+    if (!target) return;
+    if (target.pid) killProcessGroup(target.pid, 'SIGKILL');
+    if (this.proc === target) {
+      this.proc = null;
+      this.conn = null;
+      this.knownSessions.clear();
+      this.activePrompts.clear();
+    }
+  }
+
+  private async ensureConnection(
+    signal: AbortSignal,
+    rpcTimeoutMs: number,
+  ): Promise<{ conn: acp.ClientConnection; child: ChildProcess }> {
+    if (this.startPromise) {
+      await raceWithAbortAndTimeout(this.startPromise, signal, rpcTimeoutMs, this.profile.backend, 'ensureConnection');
+    }
+    if (this.conn && this.proc && !this.proc.killed && this.proc.exitCode === null) {
+      return { conn: this.conn, child: this.proc };
+    }
+    this.startPromise = this.spawnAcp(signal, rpcTimeoutMs).finally(() => {
+      this.startPromise = null;
+    });
+    await this.startPromise;
+    if (!this.conn || !this.proc) {
+      throw new GatewayError(502, 'spawn_failed', `Failed to establish ${this.profile.backend} ACP connection`, true);
+    }
+    return { conn: this.conn, child: this.proc };
+  }
+
+  private async spawnAcp(signal: AbortSignal, rpcTimeoutMs: number): Promise<void> {
+    if (!this.profile.bin) {
+      throw new GatewayError(501, 'backend_unavailable', `${this.profile.backend} binary is not installed`);
+    }
+    const child = spawn(this.profile.bin, this.profile.acpArgs, {
+      cwd: this.cfg.emptyCwd,
+      env: this.buildChildEnv(),
+      stdio: ['pipe', 'pipe', 'pipe'],
+      detached: true,
+    });
+    trackChildProcess(child);
+    this.proc = child;
+
+    child.on('error', (err) => {
+      console.error(`[${this.profile.backend}-acp error]`, err.message);
+      this.killAndResetChild(child);
+    });
+    child.stdin?.on('error', (err) => {
+      console.error(`[${this.profile.backend}-acp stdin error]`, err.message);
+      this.killAndResetChild(child);
+    });
+    child.stderr?.on('data', (chunk) => {
+      const s = chunk.toString('utf8').trim();
+      if (s) console.error(`[${this.profile.backend}-acp stderr] ${s.slice(0, 300)}`);
+    });
+    child.once('exit', () => {
+      if (this.proc === child) {
+        this.proc = null;
+        this.conn = null;
+        this.knownSessions.clear();
+        this.activePrompts.clear();
+      }
+    });
+
+    const stream = acp.ndJsonStream(Writable.toWeb(child.stdin!), Readable.toWeb(child.stdout!));
+
+    const app = acp
+      .client()
+      .onRequest('session/request_permission', async (ctx) => {
+        const p = ctx.params as unknown as {
+          sessionId?: string;
+          toolCall?: { kind?: string; locations?: Array<{ path?: string }> };
+          options?: Array<{ optionId?: string; kind?: string }>;
+        };
+        const active = p.sessionId ? this.activePrompts.get(p.sessionId) : undefined;
+        const isYolo = active?.permissionMode === 'yolo';
+        const allow =
+          isYolo ||
+          (active?.permissionMode === 'workspace-write' && isSafeWorkspaceEditRequest(p.toolCall, active.cwd));
+        return pickPermissionOption(p.options, allow, isYolo) as never;
+      })
+      .onNotification('session/update', async (ctx) => {
+        const p = ctx.params as unknown as {
+          sessionId?: string;
+          update?: { sessionUpdate?: string; content?: { type?: string; text?: string } };
+        };
+        const active = p.sessionId ? this.activePrompts.get(p.sessionId) : undefined;
+        if (!active || !p.update) return;
+        const kind = p.update.sessionUpdate;
+        const txt = p.update.content?.text;
+        if (!txt) return;
+        if (kind === 'agent_message_chunk') {
+          active.text += txt;
+        } else if (kind === 'agent_thought_chunk') {
+          active.reasoning += txt;
+        }
+      });
+
+    const conn = app.connect(stream);
+    try {
+      await raceWithAbortAndTimeout(
+        conn.agent.request('initialize', {
+          protocolVersion: acp.PROTOCOL_VERSION,
+          clientCapabilities: {},
+          clientInfo: { name: 'llmpipe', version: VERSION },
+        }),
+        signal,
+        Math.min(rpcTimeoutMs, 30_000),
+        this.profile.backend,
+        'initialize',
+      );
+      this.conn = conn;
+    } catch (err) {
+      this.killAndResetChild(child);
+      throw err;
+    }
+  }
+
+  async runAgent(input: AgentRunInput, signal: AbortSignal): Promise<AgentRunResult> {
+    const backend = this.profile.backend;
+    if (!this.isAvailable) {
+      throw new GatewayError(501, 'backend_unavailable', `${backend} backend is not installed`);
+    }
+    if (signal.aborted) throw new GatewayError(499, 'cancelled', 'Agent run cancelled');
+
+    if (input.sessionId) {
+      const existing = this.knownSessions.get(input.sessionId);
+      if (existing && !isSameDir(existing.cwd, input.cwd)) {
+        throw new GatewayError(
+          409,
+          'session_cwd_mismatch',
+          `Cannot continue ${backend} session in a different workspace cwd`,
+        );
+      }
+    }
+
+    const release = await this.semaphore.acquire(signal);
+    const t0 = Date.now();
+    const totalTimeoutMs = input.timeoutMs ?? this.cfg.requestTimeoutMs;
+    const setupTimeoutMs = Math.min(totalTimeoutMs, 30_000);
+
+    let sessionId = input.sessionId || '';
+    const permissionMode = input.permissionMode ?? 'read-only';
+    let targetChild: ChildProcess | null = null;
+    let conn: acp.ClientConnection | null = null;
+    let aborted = false;
+
+    const onAbort = () => {
+      aborted = true;
+      if (conn && sessionId) {
+        conn.agent.notify('session/cancel', { sessionId } as never).catch(() => {});
+      }
+    };
+
+    try {
+      if (signal.aborted) throw new GatewayError(499, 'cancelled', 'Agent run cancelled');
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      const established = await this.ensureConnection(signal, setupTimeoutMs);
+      conn = established.conn;
+      targetChild = established.child;
+
+      const knownExisting = sessionId ? this.knownSessions.get(sessionId) : undefined;
+      let resolvedModel = input.model || knownExisting?.model || this.profile.defaultModel;
+      if (sessionId && !knownExisting) {
+        await raceWithAbortAndTimeout(
+          conn.agent.request('session/load', { sessionId, cwd: input.cwd, mcpServers: [] } as never),
+          signal,
+          setupTimeoutMs,
+          backend,
+          'session/load',
+        );
+      } else if (!sessionId) {
+        const created = (await raceWithAbortAndTimeout(
+          conn.agent.request('session/new', { cwd: input.cwd, mcpServers: [] }),
+          signal,
+          setupTimeoutMs,
+          backend,
+          'session/new',
+        )) as unknown as { sessionId: string; models?: { currentModelId?: string } };
+        sessionId = created.sessionId;
+        resolvedModel = created.models?.currentModelId || resolvedModel;
+      }
+
+      if (this.profile.modeConfigId) {
+        const acpMode = this.profile.mapPermissionMode(permissionMode);
+        try {
+          await raceWithAbortAndTimeout(
+            conn.agent.request('session/set_config_option', {
+              sessionId,
+              configId: this.profile.modeConfigId,
+              value: acpMode,
+            } as never),
+            signal,
+            setupTimeoutMs,
+            backend,
+            `session/set_config_option(${this.profile.modeConfigId})`,
+          );
+        } catch (err) {
+          if (err instanceof GatewayError) throw err;
+          throw new GatewayError(
+            502,
+            'mode_enforcement_failed',
+            `Failed to enforce ${backend} ACP mode "${acpMode}": ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+
+      if (input.model && this.profile.modelConfigId) {
+        try {
+          await raceWithAbortAndTimeout(
+            conn.agent.request('session/set_config_option', {
+              sessionId,
+              configId: this.profile.modelConfigId,
+              value: input.model,
+            } as never),
+            signal,
+            setupTimeoutMs,
+            backend,
+            `session/set_config_option(${this.profile.modelConfigId})`,
+          );
+          resolvedModel = input.model;
+        } catch (err) {
+          if (err instanceof GatewayError) throw err;
+          throw new GatewayError(
+            400,
+            'invalid_model',
+            `Failed to select ${backend} model "${input.model}": ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+
+      this.knownSessions.set(sessionId, { cwd: input.cwd, model: resolvedModel });
+
+      if (input.effort && this.profile.effortConfigId) {
+        await raceWithAbortAndTimeout(
+          conn.agent.request('session/set_config_option', {
+            sessionId,
+            configId: this.profile.effortConfigId,
+            value: input.effort,
+          } as never),
+          signal,
+          setupTimeoutMs,
+          backend,
+          `session/set_config_option(${this.profile.effortConfigId})`,
+        ).catch(() => {});
+        if (signal.aborted) throw new GatewayError(499, 'cancelled', 'Agent run cancelled');
+      }
+
+      const active: ActiveAcpPrompt = { text: '', reasoning: '', cwd: input.cwd, permissionMode };
+      this.activePrompts.set(sessionId, active);
+
+      const remainingMs = Math.max(1_000, totalTimeoutMs - (Date.now() - t0));
+      const res = (await raceWithAbortAndTimeout(
+        conn.agent.request('session/prompt', {
+          sessionId,
+          prompt: [{ type: 'text', text: input.prompt }],
+        }),
+        signal,
+        remainingMs,
+        backend,
+        'session/prompt',
+      )) as unknown as {
+        stopReason?: string;
+        usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number; thoughtTokens?: number };
+      };
+
+      let usage: NormalizedUsage | undefined;
+      if (res.usage) {
+        const p = Number(res.usage.inputTokens || 0);
+        const c = Number(res.usage.outputTokens || 0);
+        const t = Number(res.usage.totalTokens || p + c);
+        usage = {
+          prompt_tokens: p,
+          completion_tokens: c,
+          total_tokens: t,
+          ...(res.usage.thoughtTokens
+            ? { completion_tokens_details: { reasoning_tokens: Number(res.usage.thoughtTokens) } }
+            : {}),
+        };
+      }
+
+      return {
+        sessionId,
+        backend,
+        model: resolvedModel,
+        text: active.text,
+        reasoning: active.reasoning,
+        stopReason: res.stopReason || 'end_turn',
+        usage,
+        durationMs: Date.now() - t0,
+      };
+    } catch (err) {
+      if ((aborted || (err instanceof GatewayError && err.status === 504)) && targetChild) {
+        this.killAndResetChild(targetChild);
+      }
+      throw err;
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+      if (sessionId) this.activePrompts.delete(sessionId);
+      release();
+    }
+  }
+
+  async cancelAgent(sessionId: string): Promise<boolean> {
+    if (!this.conn || !this.activePrompts.has(sessionId)) return false;
+    await this.conn.agent.notify('session/cancel', { sessionId } as never).catch(() => {});
+    return true;
+  }
+
+  async shutdown(): Promise<void> {
+    this.killAndResetChild(this.proc);
+  }
+}

@@ -22,13 +22,22 @@ import { estimateUsageCostUsd } from '../src/runtime/pricing.js';
 import { sanitizeChildEnv } from '../src/runtime/process.js';
 import { RunningSemaphore } from '../src/runtime/semaphore.js';
 import {
+  buildLaunchdPlist,
+  buildSystemdUnit,
+  isLlmpipeOwnedAppDir,
+  resetGatewayConfig,
+  rotateAgentToken,
+  updateGatewaySettings,
+} from '../src/runtime/service.js';
+import {
   normalizeAgyQuota,
   normalizeClaudeQuota,
   normalizeCodexQuota,
   TelemetryHub,
 } from '../src/runtime/telemetry.js';
 import { detectInitialLang } from '../src/tui/i18n.js';
-import { extractSgrMouseEvents } from '../src/tui/mouse.js';
+import { createMouseAwareStdin, extractSgrMouseEvents } from '../src/tui/mouse.js';
+import { PassThrough } from 'node:stream';
 import {
   assertWorkspaceAllowed,
   constantTimeEqual,
@@ -160,6 +169,15 @@ describe('routing', () => {
     });
     // 200k * 3 + 800k * 0.30 + 100k * 15 = 0.60 + 0.24 + 1.50 = $2.34
     expect(usd).toBeCloseTo(2.34, 4);
+
+    // Round-8 P2: free models must always estimate $0, never billed as paid deepseek/kimi
+    expect(
+      estimateUsageCostUsd('opencode', 'opencode/deepseek-v4-flash-free', {
+        prompt_tokens: 100_000,
+        completion_tokens: 10_000,
+        total_tokens: 110_000,
+      }),
+    ).toBe(0);
 
     expect(detectInitialLang({ LLMPIPE_LANG: 'zh' })).toBe('zh');
     expect(detectInitialLang({ LLMPIPE_LANG: 'en', LANG: 'zh_CN.UTF-8' })).toBe('en');
@@ -614,5 +632,70 @@ describe('adapter helpers', () => {
     expect(res2.passthrough).toBe('');
     expect(res2.remainder).toBe('');
     expect(res2.events).toEqual([{ kind: 'press', button: 0, col: 5, row: 14 }]);
+  });
+
+  it('flushes standalone Esc key within 30ms without swallowing or merging (Round-8 P1-1)', async () => {
+    const src = new PassThrough() as unknown as NodeJS.ReadStream;
+    const out = new PassThrough() as unknown as NodeJS.WriteStream;
+    const ctl = createMouseAwareStdin(src, out, () => {});
+    const chunks: string[] = [];
+    ctl.stdin.on('data', (c) => chunks.push(String(c)));
+    (src as unknown as PassThrough).write('\x1b');
+    expect(chunks).toEqual([]);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(chunks.join('')).toBe('\x1b');
+    ctl.dispose();
+  });
+
+  it('escapes launchd/systemd service definitions safely and supports settings/token/reset lifecycle', () => {
+    const plist = buildLaunchdPlist({
+      nodeBin: '/opt/node & bin/node',
+      cliScript: '/Users/me/<test>/cli.js',
+      llmpipeHome: '/Users/me/.llmpipe',
+      userHome: '/Users/me',
+      pathEnv: '/usr/bin:/bin',
+    });
+    expect(plist).toContain('&amp;');
+    expect(plist).toContain('&lt;test&gt;');
+    expect(plist).toContain('<key>RunAtLoad</key>');
+    expect(plist).toContain('gateway.log');
+
+    const unit = buildSystemdUnit({
+      nodeBin: '/usr/bin/node',
+      cliScript: '/home/u/dir "1"%$2/cli.js',
+      llmpipeHome: '/home/u/.llmpipe',
+      userHome: '/home/u',
+      pathEnv: '/usr/bin:/bin',
+    });
+    expect(unit).toContain('ExecStart="/usr/bin/node" "/home/u/dir \\"1\\"%%$$2/cli.js" serve');
+
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'llmpipe-svc-'));
+    try {
+      // Round-8 P1-4: Only treat app dir as llmpipe-owned when package.json declares name="llmpipe"
+      const fakeApp = path.join(tmpHome, 'app');
+      fs.mkdirSync(fakeApp, { recursive: true });
+      fs.writeFileSync(path.join(fakeApp, 'package.json'), JSON.stringify({ name: 'other-project' }));
+      expect(isLlmpipeOwnedAppDir(fakeApp)).toBe(false);
+      fs.writeFileSync(path.join(fakeApp, 'package.json'), JSON.stringify({ name: 'llmpipe' }));
+      expect(isLlmpipeOwnedAppDir(fakeApp)).toBe(true);
+
+      updateGatewaySettings(tmpHome, { port: 43210, allowYolo: true });
+      const loaded = loadConfig({ HOME: os.homedir(), LLMPIPE_HOME: tmpHome });
+      expect(loaded.port).toBe(43210);
+      expect(loaded.allowYolo).toBe(true);
+
+      const tok1 = rotateAgentToken(tmpHome);
+      const tok2 = rotateAgentToken(tmpHome);
+      expect(tok1).toHaveLength(48);
+      expect(tok2).toHaveLength(48);
+      expect(tok1).not.toBe(tok2);
+
+      const { newAgentToken } = resetGatewayConfig(tmpHome);
+      expect(newAgentToken).toHaveLength(48);
+      expect(newAgentToken).not.toBe(tok2);
+      expect(fs.existsSync(path.join(tmpHome, 'config.json'))).toBe(false);
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
   });
 });

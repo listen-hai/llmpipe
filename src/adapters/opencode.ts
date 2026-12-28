@@ -74,7 +74,8 @@ export class OpenCodeAdapter extends AcpAdapter {
         refreshMetadata: async (bin) => {
           const out = await execFileAsync(bin, ['models'], {
             timeout: 15_000,
-            env: sanitizeChildEnv(),
+            cwd: cfg.emptyCwd,
+            env: sanitizeChildEnv(process.env, { OPENCODE_DISABLE_PROJECT_CONFIG: '1' }),
           }).catch(() => null);
           const models = out?.stdout ? parseOpenCodeModelsOutput(out.stdout) : [];
           return {

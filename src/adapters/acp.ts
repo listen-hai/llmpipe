@@ -583,7 +583,13 @@ export class AcpAdapter {
       });
       let res: {
         stopReason?: string;
-        usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number; thoughtTokens?: number };
+        usage?: {
+          inputTokens?: number;
+          outputTokens?: number;
+          totalTokens?: number;
+          thoughtTokens?: number;
+          cachedReadTokens?: number;
+        };
       };
       try {
         res = (await raceWithAbortAndTimeout(
@@ -602,10 +608,12 @@ export class AcpAdapter {
         const p = Number(res.usage.inputTokens || 0);
         const c = Number(res.usage.outputTokens || 0);
         const t = Number(res.usage.totalTokens || p + c);
+        const cached = Number(res.usage.cachedReadTokens || 0);
         usage = {
           prompt_tokens: p,
           completion_tokens: c,
           total_tokens: t,
+          ...(cached > 0 ? { prompt_tokens_details: { cached_tokens: cached } } : {}),
           ...(res.usage.thoughtTokens
             ? { completion_tokens_details: { reasoning_tokens: Number(res.usage.thoughtTokens) } }
             : {}),

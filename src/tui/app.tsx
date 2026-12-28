@@ -1,5 +1,18 @@
+import fs from 'node:fs';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, render, Text, useApp, useInput, useWindowSize } from 'ink';
+import { expandHome, loadConfig, loadUserConfig } from '../config.js';
+import {
+  canonicalWorkspacePath,
+  disableAutostart,
+  enableAutostart,
+  getAutostartStatus,
+  resetGatewayConfig,
+  restartAutostartService,
+  rotateAgentToken,
+  updateGatewaySettings,
+  type AutostartStatus,
+} from '../runtime/service.js';
 import type { NormalizedBackendQuota, NormalizedQuotaWindow, RequestLogEntry } from '../runtime/telemetry.js';
 import type { BackendId } from '../types.js';
 import {
@@ -16,9 +29,16 @@ import { createMouseAwareStdin, type TuiMouseEvent } from './mouse.js';
 
 export interface TuiLaunchOptions {
   baseUrl: string;
+  homeDir: string;
   token?: string | null;
   agentToken?: string | null;
   ownsServer?: boolean;
+  portFlagOverride?: boolean;
+  onRestartEmbedded?: () => Promise<{ baseUrl: string; token?: string | null; agentToken?: string | null }>;
+}
+
+export interface TuiExitResult {
+  requestUninstall?: boolean;
 }
 
 interface MouseEventBus {
@@ -41,10 +61,43 @@ function createMouseEventBus(): MouseEventBus {
   };
 }
 
-type TabId = 'monitor' | 'models' | 'connect';
+type TabId = 'monitor' | 'models' | 'connect' | 'manage';
 type FilterId = 'all' | 'codex' | 'claude' | 'agy' | 'opencode' | 'error';
+type ManageActionId =
+  | 'autostart'
+  | 'port'
+  | 'defaultModel'
+  | 'yolo'
+  | 'addWorkspace'
+  | 'clearWorkspaces'
+  | 'rotateToken'
+  | 'restart'
+  | 'reset'
+  | 'uninstall';
+
+type ActiveDialog =
+  | { kind: 'input'; action: 'port' | 'defaultModel' | 'addWorkspace'; prompt: string; value: string }
+  | {
+      kind: 'confirm';
+      action: 'enableYolo' | 'disableAutostart' | 'clearWorkspaces' | 'rotateToken' | 'reset';
+      prompt: string;
+    }
+  | { kind: 'typed-confirm'; action: 'uninstall'; prompt: string; expected: string; value: string };
+
 const FILTERS: FilterId[] = ['all', 'codex', 'claude', 'agy', 'opencode', 'error'];
 const BACKENDS: BackendId[] = ['codex', 'claude', 'agy', 'opencode'];
+const MANAGE_ACTIONS: ManageActionId[] = [
+  'autostart',
+  'port',
+  'defaultModel',
+  'yolo',
+  'addWorkspace',
+  'clearWorkspaces',
+  'rotateToken',
+  'restart',
+  'reset',
+  'uninstall',
+];
 
 /** Visual column width accounting for double-width CJK characters. */
 function displayWidth(str: string): number {
@@ -225,14 +278,21 @@ function buildEndpointTable(t: TuiStrings) {
 }
 
 function GatewayDashboard({
-  baseUrl,
-  token,
-  agentToken,
+  baseUrl: initialBaseUrl,
+  homeDir,
+  token: initialToken,
+  agentToken: initialAgentToken,
   ownsServer,
+  portFlagOverride,
+  onRestartEmbedded,
   mouseBus,
-}: TuiLaunchOptions & { mouseBus: MouseEventBus }) {
+  onRequestUninstall,
+}: TuiLaunchOptions & { mouseBus: MouseEventBus; onRequestUninstall: () => void }) {
   const { exit } = useApp();
   const { columns, rows } = useWindowSize();
+  const [baseUrl, setBaseUrl] = useState(initialBaseUrl);
+  const [token, setToken] = useState<string | null | undefined>(initialToken);
+  const [agentToken, setAgentToken] = useState<string | null | undefined>(initialAgentToken);
   const [lang, setLang] = useState<UiLang>(() => detectInitialLang());
   const [tab, setTab] = useState<TabId>('monitor');
   const [connected, setConnected] = useState(false);
@@ -247,8 +307,24 @@ function GatewayDashboard({
   const [toast, setToast] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
 
+  // Manage tab state
+  const [manageIdx, setManageIdx] = useState(0);
+  const [autostart, setAutostart] = useState<AutostartStatus>(() => getAutostartStatus());
+  const [savedCfgVersion, setSavedCfgVersion] = useState(0);
+  const [restartEpoch, setRestartEpoch] = useState(0);
+  const [dialog, setDialog] = useState<ActiveDialog | null>(null);
+  const [busyRestart, setBusyRestart] = useState(false);
+
   const t = TUI_STRINGS[lang];
   const endpointTable = useMemo(() => buildEndpointTable(t), [t]);
+  const savedCfg = useMemo(() => {
+    void savedCfgVersion;
+    try {
+      return loadUserConfig(homeDir).config;
+    } catch {
+      return {};
+    }
+  }, [homeDir, savedCfgVersion]);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -256,7 +332,7 @@ function GatewayDashboard({
 
   useEffect(() => {
     if (!toast) return;
-    const timer = setTimeout(() => setToast(null), 3_000);
+    const timer = setTimeout(() => setToast(null), 4_000);
     return () => clearTimeout(timer);
   }, [toast]);
 
@@ -318,7 +394,7 @@ function GatewayDashboard({
       ac.signal,
     );
     return () => ac.abort();
-  }, [baseUrl, token]);
+  }, [baseUrl, token, restartEpoch]);
 
   const activeFilter = FILTERS[filterIdx]!;
 
@@ -353,8 +429,295 @@ function GatewayDashboard({
     });
   };
 
+  const refreshLiveStatus = () => {
+    const headers: Record<string, string> = {};
+    if (token) headers.authorization = `Bearer ${token}`;
+    void fetch(`${baseUrl}/status`, { headers }).catch(() => {});
+  };
+
+  const handleRestartGateway = () => {
+    if (busyRestart) return;
+    setBusyRestart(true);
+    showToast(t.manageMessages.restarting);
+    void (async () => {
+      try {
+        if (ownsServer && onRestartEmbedded) {
+          const next = await onRestartEmbedded();
+          setBaseUrl(next.baseUrl);
+          setToken(next.token);
+          setAgentToken(next.agentToken);
+          setSavedCfgVersion((v) => v + 1);
+          setRestartEpoch((e) => e + 1);
+          setAutostart(getAutostartStatus());
+          showToast(t.manageMessages.restarted(next.baseUrl));
+          return;
+        }
+        const reloaded = loadConfig();
+        const ok = await restartAutostartService(reloaded.host, reloaded.port);
+        setAutostart(getAutostartStatus());
+        if (ok) {
+          const nextUrl = `http://${reloaded.host}:${reloaded.port}`;
+          setBaseUrl(nextUrl);
+          setToken(reloaded.token);
+          setAgentToken(reloaded.agentToken);
+          setRestartEpoch((e) => e + 1);
+          showToast(t.manageMessages.restarted(nextUrl));
+        } else {
+          showToast(t.manageMessages.restartUnmanaged);
+        }
+      } catch (err) {
+        showToast(t.manageMessages.restartFailed(err instanceof Error ? err.message : String(err)));
+      } finally {
+        setBusyRestart(false);
+      }
+    })();
+  };
+
+  const triggerManageAction = (action: ManageActionId) => {
+    const currentPort = savedCfg.port ?? snapshot?.port ?? 42069;
+    const currentModel = savedCfg.defaultModel ?? snapshot?.default_model ?? 'codex/gpt-6.2-sol';
+    const currentYolo = savedCfg.allowYolo ?? snapshot?.allow_yolo ?? false;
+
+    if (action === 'autostart') {
+      if (autostart.installed) {
+        setDialog({ kind: 'confirm', action: 'disableAutostart', prompt: t.managePrompts.confirmDisableAutostart });
+        return;
+      }
+      void (async () => {
+        try {
+          const res = await enableAutostart(
+            { home: homeDir, host: '127.0.0.1', port: currentPort },
+            { loadNow: !ownsServer },
+          );
+          setAutostart(getAutostartStatus());
+          showToast(t.manageMessages.autostartEnabled(res.startedNow));
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : String(err));
+        }
+      })();
+      return;
+    }
+
+    if (action === 'port') {
+      setDialog({ kind: 'input', action: 'port', prompt: t.managePrompts.port, value: String(currentPort) });
+      return;
+    }
+    if (action === 'defaultModel') {
+      setDialog({ kind: 'input', action: 'defaultModel', prompt: t.managePrompts.defaultModel, value: currentModel });
+      return;
+    }
+    if (action === 'yolo') {
+      if (!currentYolo) {
+        setDialog({ kind: 'confirm', action: 'enableYolo', prompt: t.managePrompts.confirmEnableYolo });
+        return;
+      }
+      try {
+        updateGatewaySettings(homeDir, { allowYolo: false });
+        setSavedCfgVersion((v) => v + 1);
+        refreshLiveStatus();
+        showToast(
+          process.env.LLMPIPE_ALLOW_YOLO !== undefined
+            ? t.manageMessages.envOverrideWarn('LLMPIPE_ALLOW_YOLO')
+            : t.manageMessages.yoloToggled(false),
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
+    if (action === 'addWorkspace') {
+      setDialog({ kind: 'input', action: 'addWorkspace', prompt: t.managePrompts.addWorkspace, value: '~/Workspace' });
+      return;
+    }
+    if (action === 'clearWorkspaces') {
+      setDialog({ kind: 'confirm', action: 'clearWorkspaces', prompt: t.managePrompts.confirmClearWs });
+      return;
+    }
+    if (action === 'rotateToken') {
+      setDialog({ kind: 'confirm', action: 'rotateToken', prompt: t.managePrompts.confirmRotate });
+      return;
+    }
+    if (action === 'restart') {
+      handleRestartGateway();
+      return;
+    }
+    if (action === 'reset') {
+      setDialog({ kind: 'confirm', action: 'reset', prompt: t.managePrompts.confirmReset });
+      return;
+    }
+    if (action === 'uninstall') {
+      setDialog({
+        kind: 'typed-confirm',
+        action: 'uninstall',
+        prompt: t.managePrompts.confirmUninstall(homeDir),
+        expected: 'uninstall',
+        value: '',
+      });
+    }
+  };
+
+  const submitDialog = (active: ActiveDialog) => {
+    setDialog(null);
+    try {
+      if (active.kind === 'input') {
+        const raw = active.value.trim();
+        if (active.action === 'port') {
+          const parsed = Number.parseInt(raw, 10);
+          if (!/^\d+$/.test(raw) || parsed < 1 || parsed > 65535) {
+            showToast(t.manageMessages.invalidPort);
+            return;
+          }
+          updateGatewaySettings(homeDir, { port: parsed });
+          setSavedCfgVersion((v) => v + 1);
+          showToast(
+            portFlagOverride
+              ? t.manageMessages.envOverrideWarn('--port')
+              : process.env.LLMPIPE_PORT !== undefined
+                ? t.manageMessages.envOverrideWarn('LLMPIPE_PORT')
+                : t.manageMessages.portSaved(parsed),
+          );
+          return;
+        }
+        if (active.action === 'defaultModel') {
+          if (!raw) return;
+          updateGatewaySettings(homeDir, { defaultModel: raw });
+          setSavedCfgVersion((v) => v + 1);
+          showToast(
+            process.env.LLMPIPE_MODEL !== undefined
+              ? t.manageMessages.envOverrideWarn('LLMPIPE_MODEL')
+              : t.manageMessages.modelSaved(raw),
+          );
+          return;
+        }
+        if (active.action === 'addWorkspace') {
+          if (!raw) return;
+          let normalized: string;
+          if (raw === '*') {
+            normalized = '*';
+          } else {
+            const abs = expandHome(raw);
+            if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) {
+              showToast(t.manageMessages.wsInvalid(`not found: ${abs}`));
+              return;
+            }
+            normalized = fs.realpathSync(abs);
+          }
+          const existing = [...(savedCfg.allowedWorkspaces ?? [])];
+          if (!existing.some((w) => canonicalWorkspacePath(w) === normalized)) {
+            existing.push(normalized);
+            updateGatewaySettings(homeDir, { allowedWorkspaces: existing });
+          }
+          setSavedCfgVersion((v) => v + 1);
+          refreshLiveStatus();
+          showToast(
+            process.env.LLMPIPE_ALLOWED_WORKSPACES !== undefined
+              ? t.manageMessages.envOverrideWarn('LLMPIPE_ALLOWED_WORKSPACES')
+              : t.manageMessages.wsAdded(normalized),
+          );
+          return;
+        }
+      } else if (active.kind === 'confirm') {
+        if (active.action === 'enableYolo') {
+          updateGatewaySettings(homeDir, { allowYolo: true });
+          setSavedCfgVersion((v) => v + 1);
+          refreshLiveStatus();
+          showToast(
+            process.env.LLMPIPE_ALLOW_YOLO !== undefined
+              ? t.manageMessages.envOverrideWarn('LLMPIPE_ALLOW_YOLO')
+              : t.manageMessages.yoloToggled(true),
+          );
+          return;
+        }
+        if (active.action === 'disableAutostart') {
+          disableAutostart();
+          setAutostart(getAutostartStatus());
+          showToast(t.manageMessages.autostartDisabled);
+          return;
+        }
+        if (active.action === 'clearWorkspaces') {
+          updateGatewaySettings(homeDir, { allowedWorkspaces: [] });
+          setSavedCfgVersion((v) => v + 1);
+          refreshLiveStatus();
+          showToast(
+            process.env.LLMPIPE_ALLOWED_WORKSPACES !== undefined
+              ? t.manageMessages.envOverrideWarn('LLMPIPE_ALLOWED_WORKSPACES')
+              : t.manageMessages.wsCleared,
+          );
+          return;
+        }
+        if (active.action === 'rotateToken') {
+          const fresh = rotateAgentToken(homeDir);
+          setAgentToken(fresh);
+          showToast(t.manageMessages.tokenRotated);
+          return;
+        }
+        if (active.action === 'reset') {
+          const { newAgentToken } = resetGatewayConfig(homeDir);
+          setAgentToken(newAgentToken);
+          setSavedCfgVersion((v) => v + 1);
+          refreshLiveStatus();
+          showToast(t.manageMessages.resetDone);
+          return;
+        }
+      } else if (active.kind === 'typed-confirm') {
+        if (active.value.trim().toLowerCase() === active.expected) {
+          onRequestUninstall();
+          exit();
+        } else {
+          showToast(t.manageMessages.cancelled);
+        }
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   useInput((input, key) => {
-    if (input === 'q' || (key.ctrl && input === 'c')) {
+    if (key.ctrl && input === 'c') {
+      exit();
+      return;
+    }
+
+    // Active dialog captures all keys exclusively
+    if (dialog) {
+      if (key.escape) {
+        setDialog(null);
+        showToast(t.manageMessages.cancelled);
+        return;
+      }
+      if (dialog.kind === 'confirm') {
+        if (!key.meta && (key.return || input === 'y' || input === 'Y')) {
+          submitDialog(dialog);
+        } else if (!key.meta && (input === 'n' || input === 'N')) {
+          setDialog(null);
+          showToast(t.manageMessages.cancelled);
+        }
+        return;
+      }
+      // Text input or typed-confirm
+      if (key.return) {
+        submitDialog(dialog);
+        return;
+      }
+      if (key.backspace || key.delete) {
+        setDialog((prev) =>
+          prev && (prev.kind === 'input' || prev.kind === 'typed-confirm')
+            ? { ...prev, value: prev.value.slice(0, -1) }
+            : prev,
+        );
+        return;
+      }
+      if (!key.ctrl && !key.meta && input && input.length > 0 && !/[\r\n\x00-\x1f]/.test(input)) {
+        setDialog((prev) =>
+          prev && (prev.kind === 'input' || prev.kind === 'typed-confirm')
+            ? { ...prev, value: prev.value + input }
+            : prev,
+        );
+      }
+      return;
+    }
+
+    if (input === 'q') {
       exit();
       return;
     }
@@ -377,7 +740,13 @@ function GatewayDashboard({
       setTab('connect');
       return;
     }
-    if (input === 'r') {
+    if (input === '4') {
+      setTab('manage');
+      setAutostart(getAutostartStatus());
+      setSavedCfgVersion((v) => v + 1);
+      return;
+    }
+    if (input === 'r' && tab !== 'manage') {
       showToast(t.toastRefreshing);
       void triggerQuotaRefresh(baseUrl, token)
         .then(() => fetchGatewayModels(baseUrl, token).then(setModels))
@@ -417,6 +786,15 @@ function GatewayDashboard({
         const ok = copyTextToClipboard(effectiveAgentToken);
         showToast(ok ? t.toastCopiedToken : t.toastCopyUnavailable);
       }
+    } else if (tab === 'manage') {
+      if (key.upArrow || input === 'k') {
+        setManageIdx((i) => Math.max(0, i - 1));
+      } else if (key.downArrow || input === 'j') {
+        setManageIdx((i) => Math.min(MANAGE_ACTIONS.length - 1, i + 1));
+      } else if (key.return) {
+        const act = MANAGE_ACTIONS[manageIdx];
+        if (act) triggerManageAction(act);
+      }
     }
   });
 
@@ -430,16 +808,19 @@ function GatewayDashboard({
   const tab1Label = ` ${t.tabs.monitor} `;
   const tab2Label = ` ${t.tabs.models} `;
   const tab3Label = ` ${t.tabs.connect} `;
+  const tab4Label = ` ${t.tabs.manage} `;
   const langBadge = lang === 'en' ? '[EN/中文]' : '[中文/EN]';
 
   const mouseHandlerRef = useRef<(ev: TuiMouseEvent) => void>(() => {});
   mouseHandlerRef.current = (ev: TuiMouseEvent) => {
-    if (columns < 55 || rows < 14) return;
+    if (columns < 55 || rows < 14 || dialog) return;
 
     if (ev.kind === 'wheel-up') {
       if (tab === 'monitor' && visibleLogs.length > 0) {
         const nextIdx = Math.max(0, resolvedIdx - 1);
         setSelectedId(visibleLogs[nextIdx]?.id ?? null);
+      } else if (tab === 'manage') {
+        setManageIdx((i) => Math.max(0, i - 1));
       }
       return;
     }
@@ -447,6 +828,8 @@ function GatewayDashboard({
       if (tab === 'monitor' && visibleLogs.length > 0) {
         const nextIdx = Math.min(visibleLogs.length - 1, resolvedIdx + 1);
         setSelectedId(visibleLogs[nextIdx]?.id ?? null);
+      } else if (tab === 'manage') {
+        setManageIdx((i) => Math.min(MANAGE_ACTIONS.length - 1, i + 1));
       }
       return;
     }
@@ -457,12 +840,15 @@ function GatewayDashboard({
     if (ev.row >= 1 && ev.row <= 3) {
       const rightEdge = columns - 2;
       const langW = displayWidth(langBadge);
+      const t4W = displayWidth(tab4Label);
       const t3W = displayWidth(tab3Label);
       const t2W = displayWidth(tab2Label);
       const t1W = displayWidth(tab1Label);
 
       const langStart = rightEdge - langW + 1;
-      const t3End = langStart - 2;
+      const t4End = langStart - 2;
+      const t4Start = t4End - t4W + 1;
+      const t3End = t4Start - 2;
       const t3Start = t3End - t3W + 1;
       const t2End = t3Start - 2;
       const t2Start = t2End - t2W + 1;
@@ -471,6 +857,12 @@ function GatewayDashboard({
 
       if (ev.col >= langStart && ev.col <= rightEdge) {
         toggleLanguage();
+        return;
+      }
+      if (ev.col >= t4Start && ev.col <= t4End) {
+        setTab('manage');
+        setAutostart(getAutostartStatus());
+        setSavedCfgVersion((v) => v + 1);
         return;
       }
       if (ev.col >= t3Start && ev.col <= t3End) {
@@ -487,6 +879,18 @@ function GatewayDashboard({
       if (ev.col >= t1Start && ev.col <= t1End) {
         setTab('monitor');
         return;
+      }
+      return;
+    }
+
+    if (tab === 'manage') {
+      if (rows < 20) return;
+      // Manage box: row 4 border, row 5 title, row 6 subtitle, row 7 spacer, rows 8..17 items
+      const itemOffset = ev.row - 8;
+      if (itemOffset >= 0 && itemOffset < MANAGE_ACTIONS.length) {
+        setManageIdx(itemOffset);
+        const act = MANAGE_ACTIONS[itemOffset];
+        if (act) triggerManageAction(act);
       }
       return;
     }
@@ -548,20 +952,80 @@ function GatewayDashboard({
   const hitRate =
     summary && summary.totalRequests > 0 ? Math.round((summary.liveOrCachedHits / summary.totalRequests) * 100) : 0;
 
+  const autostartLabel = !autostart.supported
+    ? t.manageAutostartUnsupported
+    : autostart.installed
+      ? autostart.running
+        ? t.manageAutostartOnRunning
+        : t.manageAutostartOnIdle
+      : t.manageAutostartOff;
+
+  const currentPort = savedCfg.port ?? snapshot?.port ?? 42069;
+  const currentModel = savedCfg.defaultModel ?? snapshot?.default_model ?? 'codex/gpt-6.2-sol';
+  const currentYolo = savedCfg.allowYolo ?? snapshot?.allow_yolo ?? false;
+  const currentWs = savedCfg.allowedWorkspaces ?? snapshot?.allowed_workspaces ?? [];
+
+  const manageRows: Array<{ id: ManageActionId; label: string; value: string; color?: string }> = [
+    {
+      id: 'autostart',
+      label: t.manageItems.autostart,
+      value: autostartLabel,
+      color: autostart.installed ? 'green' : 'yellow',
+    },
+    { id: 'port', label: t.manageItems.port, value: String(currentPort), color: 'cyan' },
+    { id: 'defaultModel', label: t.manageItems.defaultModel, value: currentModel, color: 'cyan' },
+    {
+      id: 'yolo',
+      label: t.manageItems.yolo,
+      value: currentYolo ? t.enabled : t.disabled,
+      color: currentYolo ? 'red' : 'green',
+    },
+    {
+      id: 'addWorkspace',
+      label: t.manageItems.addWorkspace,
+      value: currentWs.length > 0 ? `${currentWs.length} (${currentWs[0]}${currentWs.length > 1 ? ', ...' : ''})` : '(none)',
+      color: currentWs.length > 0 ? 'green' : 'gray',
+    },
+    { id: 'clearWorkspaces', label: t.manageItems.clearWorkspaces, value: `${currentWs.length} saved`, color: 'yellow' },
+    { id: 'rotateToken', label: t.manageItems.rotateToken, value: maskedAgentToken, color: 'yellow' },
+    {
+      id: 'restart',
+      label: t.manageItems.restart,
+      value: ownsServer ? t.embedded : autostart.installed ? autostart.label : 'manual',
+      color: 'cyan',
+    },
+    { id: 'reset', label: t.manageItems.reset, value: 'config.json + agent-token', color: 'yellow' },
+    { id: 'uninstall', label: t.manageItems.uninstall, value: '~/.llmpipe + autostart + bin', color: 'red' },
+  ];
+
   return (
     <Box flexDirection="column" width={columns} height={rows}>
-      {/* Top Header */}
-      <Box borderStyle="round" borderColor={connected ? 'cyan' : 'yellow'} paddingX={1} justifyContent="space-between">
-        <Box>
-          <Text bold color="cyan">
+      {/* Top Header (fixed 3-row height so mouse click coordinates never drift) */}
+      <Box
+        borderStyle="round"
+        borderColor={connected ? 'cyan' : 'yellow'}
+        paddingX={1}
+        height={3}
+        flexShrink={0}
+        justifyContent="space-between"
+      >
+        <Box flexShrink={1} overflow="hidden">
+          <Text bold color="cyan" wrap="truncate-end">
             llmpipe
           </Text>
           <Text>  </Text>
-          <Text color={connected ? 'green' : 'yellow'}>
+          <Text color={connected ? 'green' : 'yellow'} wrap="truncate-end">
             {connected ? '●' : '○'} {baseUrl.replace(/^https?:\/\//, '')}
           </Text>
-          <Text dimColor>  up {liveUptime}</Text>
-          {ownsServer ? <Text color="magenta">  {t.embedded}</Text> : <Text dimColor>  {t.attached}</Text>}
+          {columns >= 100 ? <Text dimColor>  up {liveUptime}</Text> : null}
+          {columns >= 115 ? (
+            ownsServer ? (
+              <Text color="magenta"> {t.embedded}</Text>
+            ) : (
+              <Text dimColor> {t.attached}</Text>
+            )
+          ) : null}
+          {columns >= 125 && autostart.installed ? <Text color="green"> {t.autostartBadgeOn}</Text> : null}
           {snapshot?.allow_yolo ? (
             <Text color="red" bold>
               {' '}
@@ -569,7 +1033,7 @@ function GatewayDashboard({
             </Text>
           ) : null}
         </Box>
-        <Box>
+        <Box flexShrink={0}>
           <Text inverse={tab === 'monitor'} color={tab === 'monitor' ? 'cyan' : undefined}>
             {tab1Label}
           </Text>
@@ -582,11 +1046,63 @@ function GatewayDashboard({
             {tab3Label}
           </Text>
           <Text> </Text>
+          <Text inverse={tab === 'manage'} color={tab === 'manage' ? 'cyan' : undefined}>
+            {tab4Label}
+          </Text>
+          <Text> </Text>
           <Text dimColor>{langBadge}</Text>
         </Box>
       </Box>
 
-      {!snapshot ? (
+      {tab === 'manage' ? (
+        <Box flexDirection="column" flexGrow={1} borderStyle="single" borderColor="gray" paddingX={1}>
+          <Text bold color="cyan" wrap="truncate-end">
+            {t.manageTitle}
+          </Text>
+          <Text dimColor wrap="truncate-end">
+            {t.manageSubtitle}
+          </Text>
+          <Box marginTop={1} flexDirection="column">
+            {manageRows.map((row, idx) => {
+              const sel = idx === manageIdx;
+              return (
+                <Box key={row.id} flexDirection="row">
+                  <Box width={30} flexShrink={0}>
+                    <Text color={sel ? 'cyan' : undefined} bold={sel}>
+                      {sel ? '▸ ' : '  '}
+                      {row.label}
+                    </Text>
+                  </Box>
+                  <Box flexGrow={1}>
+                    <Text color={row.color as never} bold={sel} wrap="truncate-end">
+                      {row.value}
+                    </Text>
+                  </Box>
+                </Box>
+              );
+            })}
+          </Box>
+
+          {dialog ? (
+            <Box marginTop={1} flexDirection="column" borderStyle="round" borderColor="yellow" paddingX={1}>
+              <Text bold color="yellow">
+                {dialog.prompt}
+              </Text>
+              {dialog.kind === 'input' || dialog.kind === 'typed-confirm' ? (
+                <Text>
+                  &gt; <Text bold color="white">{dialog.value}</Text>
+                  <Text color="cyan">█</Text>
+                </Text>
+              ) : null}
+              <Text dimColor>{dialog.kind === 'confirm' ? t.managePrompts.confirmHint : t.managePrompts.inputHint}</Text>
+            </Box>
+          ) : autostart.servicePath ? (
+            <Box marginTop={1}>
+              <Text dimColor>Service: {autostart.servicePath}</Text>
+            </Box>
+          ) : null}
+        </Box>
+      ) : !snapshot ? (
         <Box flexGrow={1} alignItems="center" justifyContent="center" flexDirection="column">
           <Text color="yellow">
             {connError ? t.waitingGateway(baseUrl, connError) : t.connectingGateway(baseUrl)}
@@ -864,7 +1380,13 @@ function GatewayDashboard({
       {/* Footer Hotkeys & Toast */}
       <Box justifyContent="space-between" paddingX={1}>
         <Text dimColor>
-          {tab === 'monitor' ? t.footerMonitor : tab === 'connect' ? t.footerConnect : t.footerModels}
+          {tab === 'monitor'
+            ? t.footerMonitor
+            : tab === 'connect'
+              ? t.footerConnect
+              : tab === 'manage'
+                ? t.footerManage
+                : t.footerModels}
         </Text>
         {toast ? <Text color="green">{toast}</Text> : null}
       </Box>
@@ -872,18 +1394,28 @@ function GatewayDashboard({
   );
 }
 
-export async function runTuiApp(options: TuiLaunchOptions): Promise<void> {
+export async function runTuiApp(options: TuiLaunchOptions): Promise<TuiExitResult> {
+  let requestUninstall = false;
   const mouseBus = createMouseEventBus();
   const mouseStdin = createMouseAwareStdin(process.stdin, process.stdout, (ev) => {
     mouseBus.emit(ev);
   });
 
-  const instance = render(<GatewayDashboard {...options} mouseBus={mouseBus} />, {
-    stdin: mouseStdin.stdin,
-    exitOnCtrlC: false,
-    alternateScreen: true,
-    incrementalRendering: true,
-  });
+  const instance = render(
+    <GatewayDashboard
+      {...options}
+      mouseBus={mouseBus}
+      onRequestUninstall={() => {
+        requestUninstall = true;
+      }}
+    />,
+    {
+      stdin: mouseStdin.stdin,
+      exitOnCtrlC: false,
+      alternateScreen: true,
+      incrementalRendering: true,
+    },
+  );
   mouseStdin.enable();
 
   const onSignal = () => {
@@ -902,4 +1434,5 @@ export async function runTuiApp(options: TuiLaunchOptions): Promise<void> {
     mouseStdin.dispose();
     instance.cleanup();
   }
+  return { requestUninstall };
 }

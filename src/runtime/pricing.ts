@@ -16,6 +16,11 @@ export interface TokenPricingRate {
 export function resolvePricingRate(backend: BackendId, model: string): TokenPricingRate | null {
   const m = model.toLowerCase();
 
+  // Check explicit free tiers first (e.g. opencode/deepseek-v4-flash-free, kimi-*-free)
+  if (/(?:^|[-_/])free(?:$|[-_/])/.test(m)) {
+    return { inputPerM: 0, cachedInputPerM: 0, outputPerM: 0 };
+  }
+
   // Anthropic Claude models
   if (backend === 'claude' || m.includes('claude') || m.includes('opus') || m.includes('sonnet') || m.includes('haiku')) {
     if (m.includes('haiku')) return { inputPerM: 1.0, cachedInputPerM: 0.1, outputPerM: 5.0 };
@@ -23,11 +28,13 @@ export function resolvePricingRate(backend: BackendId, model: string): TokenPric
     return { inputPerM: 3.0, cachedInputPerM: 0.3, outputPerM: 15.0 }; // Sonnet default
   }
 
-  // OpenAI / Codex models
-  if (backend === 'codex' || m.includes('gpt-') || m.startsWith('o1') || m.startsWith('o3') || m.startsWith('o4')) {
+  // OpenAI / Codex models (supports both bare `o3` and prefixed `openai/o3`)
+  if (backend === 'codex' || m.includes('gpt-') || /(?:^|\/)o[134](?:$|-)/.test(m)) {
     if (m.includes('nano')) return { inputPerM: 0.1, cachedInputPerM: 0.01, outputPerM: 0.4 };
     if (m.includes('mini')) return { inputPerM: 0.4, cachedInputPerM: 0.04, outputPerM: 1.6 };
-    if (m.includes('pro') || m.startsWith('o1')) return { inputPerM: 10.0, cachedInputPerM: 2.5, outputPerM: 40.0 };
+    if (m.includes('pro') || /(?:^|\/)o1(?:$|-)/.test(m)) {
+      return { inputPerM: 10.0, cachedInputPerM: 2.5, outputPerM: 40.0 };
+    }
     return { inputPerM: 2.5, cachedInputPerM: 0.25, outputPerM: 10.0 };
   }
 
@@ -42,7 +49,6 @@ export function resolvePricingRate(backend: BackendId, model: string): TokenPric
   // Common OpenCode / OpenRouter families
   if (m.includes('deepseek')) return { inputPerM: 0.28, cachedInputPerM: 0.028, outputPerM: 0.42 };
   if (m.includes('kimi') || m.includes('qwen')) return { inputPerM: 0.6, cachedInputPerM: 0.15, outputPerM: 2.5 };
-  if (m.includes('free')) return { inputPerM: 0, cachedInputPerM: 0, outputPerM: 0 };
 
   return null;
 }

@@ -27,6 +27,28 @@ uninstall_llmpipe() {
   echo "llmpipe — Clean Uninstall"
   echo "-------------------------"
 
+  # Remove user-level autostart service (macOS launchd / Linux systemd --user)
+  local launchd_plist="$HOME/Library/LaunchAgents/com.llmpipe.gateway.plist"
+  if [ -f "$launchd_plist" ]; then
+    if command -v launchctl >/dev/null 2>&1; then
+      launchctl bootout "gui/$(id -u)/com.llmpipe.gateway" 2>/dev/null || true
+      launchctl disable "gui/$(id -u)/com.llmpipe.gateway" 2>/dev/null || true
+    fi
+    rm -f "$launchd_plist"
+    echo "✓ Removed $launchd_plist"
+  fi
+  local systemd_unit="$HOME/.config/systemd/user/llmpipe.service"
+  if [ -f "$systemd_unit" ]; then
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl --user disable --now llmpipe.service 2>/dev/null || true
+    fi
+    rm -f "$systemd_unit"
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl --user daemon-reload 2>/dev/null || true
+    fi
+    echo "✓ Removed $systemd_unit"
+  fi
+
   stop_running_gateway
 
   if [ -L "$BIN_LINK" ] || [ -f "$BIN_LINK" ]; then
@@ -43,16 +65,26 @@ uninstall_llmpipe() {
     npm uninstall -g llmpipe >/dev/null 2>&1 || true
   fi
 
-  # Safety (P0-1): Only remove llmpipe-owned entries inside LLMPIPE_HOME, then rmdir if empty
+  # Safety (P0-1 / R8 P1-4): Only remove verified llmpipe-owned entries inside LLMPIPE_HOME
   local removed_any=0
-  for sub in app cwd; do
-    if [ -e "$LLMPIPE_HOME/$sub" ]; then
-      rm -rf "$LLMPIPE_HOME/$sub"
-      echo "✓ Removed $LLMPIPE_HOME/$sub"
+  if [ -d "$LLMPIPE_HOME/app" ]; then
+    if [ -f "$LLMPIPE_HOME/app/package.json" ] && grep -q '"name":[[:space:]]*"llmpipe"' "$LLMPIPE_HOME/app/package.json"; then
+      rm -rf "$LLMPIPE_HOME/app"
+      echo "✓ Removed $LLMPIPE_HOME/app"
       removed_any=1
+    else
+      echo "- Skipped $LLMPIPE_HOME/app (not a verified llmpipe installation)"
     fi
-  done
-  for file in config.json routing.json agent-token; do
+  fi
+  if [ -d "$LLMPIPE_HOME/cwd" ]; then
+    if rmdir "$LLMPIPE_HOME/cwd" 2>/dev/null; then
+      echo "✓ Removed empty $LLMPIPE_HOME/cwd"
+      removed_any=1
+    else
+      echo "- Kept $LLMPIPE_HOME/cwd (non-empty)"
+    fi
+  fi
+  for file in config.json routing.json agent-token gateway.log; do
     if [ -e "$LLMPIPE_HOME/$file" ]; then
       rm -f "$LLMPIPE_HOME/$file"
       echo "✓ Removed $LLMPIPE_HOME/$file"
@@ -126,21 +158,26 @@ else
   git clone --depth 1 --branch "$REF" "$REPO_URL" "$APP_DIR"
 fi
 
-# 3. Install dependencies (`prepare` script builds dist/ automatically)
+# 3. Install dependencies and always rebuild dist/ on update
 cd "$APP_DIR"
 if command -v pnpm >/dev/null 2>&1; then
   pnpm install --frozen-lockfile
+  pnpm run build
 else
   npm install
-fi
-
-if [ ! -f "$APP_DIR/dist/cli.js" ]; then
   npm run build
 fi
 
 # 4. Symlink ~/.local/bin/llmpipe (never edits shell rc files automatically)
 ln -sf "$APP_DIR/dist/cli.js" "$BIN_LINK"
 chmod +x "$APP_DIR/dist/cli.js"
+
+# Restart autostart service automatically if already enabled
+if [ -f "$HOME/Library/LaunchAgents/com.llmpipe.gateway.plist" ] && command -v launchctl >/dev/null 2>&1; then
+  launchctl kickstart -k "gui/$(id -u)/com.llmpipe.gateway" 2>/dev/null || true
+elif [ -f "$HOME/.config/systemd/user/llmpipe.service" ] && command -v systemctl >/dev/null 2>&1; then
+  systemctl --user restart llmpipe.service 2>/dev/null || true
+fi
 
 echo ""
 echo "✓ Installed llmpipe to $BIN_LINK"

@@ -94,8 +94,25 @@ export function createMouseAwareStdin(
 ): MouseAwareStdinController {
   const proxy = new PassThrough();
   let pending = '';
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
   let mouseEnabled = false;
   let disposed = false;
+
+  const clearFlushTimer = () => {
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+  };
+
+  const flushPending = () => {
+    clearFlushTimer();
+    if (!disposed && pending.length > 0) {
+      const toWrite = pending;
+      pending = '';
+      proxy.write(toWrite);
+    }
+  };
 
   const proxied = proxy as unknown as NodeJS.ReadStream;
   Object.defineProperty(proxied, 'isTTY', {
@@ -118,6 +135,7 @@ export function createMouseAwareStdin(
   };
 
   const handleData = (chunk: Buffer | string) => {
+    clearFlushTimer();
     const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
     const { events, passthrough, remainder } = extractSgrMouseEvents(pending + text);
     pending = remainder;
@@ -126,6 +144,10 @@ export function createMouseAwareStdin(
     }
     if (passthrough.length > 0) {
       proxy.write(passthrough);
+    }
+    // P1-1: Flush standalone Esc or incomplete prefix after 30ms so Esc is never swallowed or merged into Meta+<next>
+    if (pending.length > 0 && !disposed) {
+      flushTimer = setTimeout(flushPending, 30);
     }
   };
 
@@ -161,6 +183,7 @@ export function createMouseAwareStdin(
   const dispose = () => {
     if (disposed) return;
     disposed = true;
+    clearFlushTimer();
     disable();
     process.off('exit', onProcessExit);
     source.off('data', handleData);

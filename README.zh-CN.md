@@ -63,24 +63,26 @@ pnpm link --global
 # 1. 前台启动网关并直接进入实时 Ink TUI（模型接口零配置即用，自动复用本机登录态）
 llmpipe serve --tui
 
-# 2. 可选：交互式配置 Coding Agent 工作区白名单与默认模型
-llmpipe init
+# 2. 可选：注册开机自启后台常驻（macOS launchd / Linux systemd --user）
+llmpipe autostart on
 
-# 3. 运行期随时热增删工作区白名单（无需重启网关）
+# 3. 可选：交互式初始化或运行期随时热增删工作区白名单（无需重启网关）
+llmpipe init
 llmpipe workspace add ~/Workspace/my-repo
 llmpipe workspace list
 
-# 4. 也可以后台跑网关，另开终端（或 SSH 上去）随时 attach 监控台
-llmpipe serve
+# 4. 也可以自定义端口后台跑网关，另开终端（或 SSH 上去）随时 attach 监控台
+llmpipe serve --port 42069
 llmpipe tui
 ```
 
 ### 终端监控台（`llmpipe tui` / `llmpipe serve --tui`）
 
 采用动态懒加载，纯后台运行 `llmpipe serve` 时 **0ms 启动开销、0MB React/Ink 内存占用**；支持**中英文切换**（按 `[l]` 或点击右上角 `[EN/中文]`，默认自动跟随系统 `LANG`）与键盘 + 鼠标点击/滚轮（终端内划选文字请按住 `Option`/`Shift`）：
-- **`[1] 实时监控`**：实时 5 小时 & 周配额进度条 + 实时滚动请求流，汇总展示 Token 用量与**估算等值 API 花费**（点击或 `↑↓`/滚轮 + `Enter` 展开详情抽屉、点击或 `[f]` 筛选、`[r]` 刷新、`[c]` 清屏）。
-- **`[2] 模型与权限`**：各后端支持的访问方式（`API+Agent` vs `仅Agent`）、允许的工作区白名单、YOLO 状态与 OpenAI 模型接口可用列表。
-- **`[3] 接入信息`**：极简连接信息（OpenAI Base URL / MCP URL / Token）+ 接口与访问方式对照表（点击或 `[y]` 复制地址、`[t]` 复制 Token、`[s]` 显隐）。
+- **`[1] 监控`**：实时 5 小时 & 周配额进度条 + 实时滚动请求流，汇总展示 Token 用量与**估算等值 API 花费**（点击或 `↑↓`/滚轮 + `Enter` 展开详情抽屉、点击或 `[f]` 筛选、`[r]` 刷新、`[c]` 清屏）。
+- **`[2] 模型`**：各后端支持的访问方式（`API+Agent` vs `仅Agent`）、允许的工作区白名单、YOLO 状态与 OpenAI 模型接口可用列表。
+- **`[3] 接入`**：极简连接信息（OpenAI Base URL / MCP URL / Token）+ 接口与访问方式对照表（点击或 `[y]` 复制地址、`[t]` 复制 Token、`[s]` 显隐）。
+- **`[4] 管理`**：纯本地控制中心（不暴露任何 HTTP 接口）—— 一键开关开机自启、修改端口/默认模型/YOLO/工作区、重置 Token、重启网关、重置默认配置、二次确认彻底卸载。
 
 ---
 

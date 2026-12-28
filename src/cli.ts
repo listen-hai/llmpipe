@@ -1,26 +1,34 @@
 #!/usr/bin/env node
-import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline/promises';
 import { expandHome, loadConfig, loadUserConfig, saveUserConfig, VERSION } from './config.js';
 import { createGatewayRuntime, startGatewayServer } from './http/server.js';
+import {
+  canonicalWorkspacePath,
+  disableAutostart,
+  enableAutostart,
+  getAutostartStatus,
+  performCleanUninstall,
+  restartAutostartService,
+} from './runtime/service.js';
 
 function printHelp(): void {
   console.log(`llmpipe v${VERSION} — Local SDK & ACP Gateway
 
 Usage:
-  llmpipe serve [--tui]  Start the local HTTP/MCP gateway on 127.0.0.1:<port> (default 42069)
-  llmpipe tui [--url U]  Attach interactive Ink TUI monitor to a running gateway
-  llmpipe init           Interactive 20-second setup (writes ~/.llmpipe/config.json)
-  llmpipe workspace ...  Hot-manage Coding Agent workspaces (list | add <dir|*> | remove <dir|*> | clear)
-  llmpipe status         Query the running gateway's /status endpoint
-  llmpipe quotas         Query normalized quotas & estimated spend across backends
-  llmpipe models         List advertised OpenAI Model API models
-  llmpipe doctor         Probe local codex, claude, agy, and opencode binaries & logins directly
-  llmpipe uninstall      Remove all llmpipe files cleanly (never touches ~/.codex or ~/.claude)
-  llmpipe --version      Print version
+  llmpipe serve [--tui] [--port N]  Start local HTTP/MCP gateway on 127.0.0.1:<port> (default 42069)
+  llmpipe tui [--url U]             Attach interactive Ink TUI monitor & manager to a running gateway
+  llmpipe autostart <on|off|status|restart>  Manage login auto-start (launchd / systemd --user)
+  llmpipe init                      Interactive setup (writes ~/.llmpipe/config.json)
+  llmpipe workspace ...             Hot-manage Coding Agent workspaces (list | add <dir|*> | remove <dir|*> | clear)
+  llmpipe status                    Query the running gateway's /status endpoint
+  llmpipe quotas                    Query normalized quotas & estimated spend across backends
+  llmpipe models                    List advertised OpenAI Model API models
+  llmpipe doctor                    Probe local codex, claude, agy, and opencode binaries & logins directly
+  llmpipe uninstall [--yes]         Remove all llmpipe files & autostart cleanly (never touches ~/.codex or ~/.claude)
+  llmpipe --version                 Print version
 
 Key Environment Variables (override ~/.llmpipe/config.json):
   LLMPIPE_PORT=42069                      Loopback bind port
@@ -63,7 +71,7 @@ async function runInitWizard(): Promise<void> {
   const { config: existing } = loadUserConfig(cfg.home);
 
   console.log(`\nllmpipe v${VERSION} — Interactive Setup\n`);
-  console.log('Probing local backends (reusing your existing codex, claude, and agy logins)...');
+  console.log('Probing local backends (reusing your existing codex, claude, agy, and opencode logins)...');
   const runtime = createGatewayRuntime(cfg);
   try {
     await runtime.probeAll();
@@ -155,35 +163,21 @@ async function runInitWizard(): Promise<void> {
   }
 }
 
-function stopRunningGatewayProcesses(llmpipeHome: string, localBin: string): void {
-  const patterns = [path.join(llmpipeHome, 'app', 'dist', 'cli.js'), localBin];
-  const res = spawnSync('pgrep', ['-f', `${patterns[0]}|${patterns[1]}`], { encoding: 'utf8', timeout: 3_000 });
-  if (res.status !== 0 || !res.stdout) return;
-  const pids = res.stdout
-    .split(/\s+/)
-    .map((s) => Number.parseInt(s, 10))
-    .filter((pid) => Number.isFinite(pid) && pid > 0 && pid !== process.pid && pid !== process.ppid);
-  for (const pid of pids) {
-    try {
-      process.kill(pid, 'SIGTERM');
-      console.log(`✓ Stopped running gateway process (pid ${pid})`);
-    } catch {
-      // already exited
-    }
-  }
-}
-
 async function runUninstall(autoYes: boolean): Promise<void> {
   const userHome = process.env.HOME || os.homedir();
   const llmpipeHome = expandHome(process.env.LLMPIPE_HOME?.trim() || path.join(userHome, '.llmpipe'), userHome);
   const localBin = path.join(userHome, '.local', 'bin', 'llmpipe');
+  const autoSt = getAutostartStatus(process.platform, userHome);
 
   console.log('\nllmpipe — Clean Uninstall');
   console.log('The following llmpipe-owned entries will be removed:');
-  console.log(`  • ${llmpipeHome}/{app,cwd,config.json,routing.json,agent-token} (+ empty parent dir)`);
+  if (autoSt.servicePath) {
+    console.log(`  • ${autoSt.servicePath}  (autostart service, if present)`);
+  }
+  console.log(`  • ${llmpipeHome}/{app,cwd,config.json,agent-token,gateway.log} (+ empty parent dir)`);
   console.log(`  • ${localBin}  (if present)`);
   console.log('  • Global npm/pnpm "llmpipe" package (if installed)');
-  console.log('\nYour personal ~/.codex, ~/.claude, and Antigravity logins are NEVER touched.\n');
+  console.log('\nYour personal ~/.codex, ~/.claude, Antigravity, and OpenCode logins are NEVER touched.\n');
 
   if (!autoYes) {
     if (!process.stdin.isTTY) {
@@ -191,9 +185,9 @@ async function runUninstall(autoYes: boolean): Promise<void> {
     }
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
     try {
-      const ans = (await rl.question('Proceed with clean uninstall? (y/N): ')).trim().toLowerCase();
+      const ans = (await rl.question('Proceed with uninstall? (y/N): ')).trim().toLowerCase();
       if (ans !== 'y' && ans !== 'yes') {
-        console.log('Cancelled.');
+        console.log('Aborted.');
         return;
       }
     } finally {
@@ -201,72 +195,47 @@ async function runUninstall(autoYes: boolean): Promise<void> {
     }
   }
 
-  // P1-2: Stop any running gateway processes first so they don't keep serving or recreate files
-  stopRunningGatewayProcesses(llmpipeHome, localBin);
-  await new Promise((r) => setTimeout(r, 300));
-
-  // 1. Remove ~/.local/bin/llmpipe symlink if present (separate existence check from unlink error)
-  let binExists = false;
-  try {
-    fs.lstatSync(localBin);
-    binExists = true;
-  } catch {
-    binExists = false;
-  }
-  if (binExists) {
-    fs.rmSync(localBin, { force: true });
-    console.log(`✓ Removed ${localBin}`);
-  } else {
-    console.log(`- Not present: ${localBin}`);
-  }
-
-  // 2. Uninstall global npm / pnpm package if installed
-  for (const [pm, pmArgs] of [
-    ['pnpm', ['remove', '-g', 'llmpipe']],
-    ['npm', ['uninstall', '-g', 'llmpipe']],
-  ] as const) {
-    const res = spawnSync(pm, [...pmArgs], { stdio: 'ignore', timeout: 15_000 });
-    if (res.status === 0) {
-      console.log(`✓ Checked/removed global ${pm} package`);
-    }
-  }
-
-  // 3. P0-1: Remove ONLY llmpipe-owned entries inside llmpipeHome, then rmdir if empty!
-  for (const sub of ['app', 'cwd']) {
-    const target = path.join(llmpipeHome, sub);
-    if (fs.existsSync(target)) {
-      fs.rmSync(target, { recursive: true, force: true });
-      console.log(`✓ Removed ${target}`);
-    }
-  }
-  for (const file of ['config.json', 'routing.json', 'agent-token']) {
-    const target = path.join(llmpipeHome, file);
-    if (fs.existsSync(target)) {
-      fs.rmSync(target, { force: true });
-      console.log(`✓ Removed ${target}`);
-    }
-  }
-  if (fs.existsSync(llmpipeHome)) {
-    try {
-      fs.rmdirSync(llmpipeHome);
-      console.log(`✓ Removed empty directory ${llmpipeHome}`);
-    } catch {
-      console.log(`- Kept ${llmpipeHome} (contains unrelated files)`);
-    }
-  }
-
+  await performCleanUninstall(console.log);
   console.log('\n✓ llmpipe has been cleanly removed.\n');
 }
 
-function canonicalWorkspacePath(raw: string): string {
-  const trimmed = raw.trim();
-  if (trimmed === '*') return '*';
-  const abs = expandHome(trimmed);
-  try {
-    return fs.realpathSync(abs);
-  } catch {
-    return abs;
+async function runAutostartCommand(subArgs: string[]): Promise<void> {
+  const cfg = loadConfig();
+  const action = subArgs[0] || 'status';
+
+  if (action === 'status') {
+    const st = getAutostartStatus();
+    console.log(JSON.stringify(st, null, 2));
+    return;
   }
+  if (action === 'on' || action === 'enable') {
+    const res = await enableAutostart(cfg, { loadNow: !subArgs.includes('--no-start') });
+    console.log(`✓ ${res.message}`);
+    if (process.env.LLMPIPE_TOKEN) {
+      console.log('Note: LLMPIPE_TOKEN env var is not persisted to the service file; background service uses ~/.llmpipe/agent-token.');
+    }
+    return;
+  }
+  if (action === 'off' || action === 'disable') {
+    const res = disableAutostart();
+    console.log(
+      res.removed
+        ? `✓ Disabled autostart and removed ${res.servicePath}`
+        : '- Autostart was not enabled',
+    );
+    return;
+  }
+  if (action === 'restart') {
+    const ok = await restartAutostartService(cfg.host, cfg.port);
+    if (!ok) {
+      throw new Error(
+        'Could not restart background service (either autostart is not enabled or another process is holding the port).',
+      );
+    }
+    console.log('✓ Restarted background llmpipe service');
+    return;
+  }
+  throw new Error(`Unknown autostart action "${action}" (expected: status, on, off, restart)`);
 }
 
 function runWorkspaceCommand(subArgs: string[]): void {
@@ -366,16 +335,20 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Only treat `--tui` as shorthand for `serve --tui`; reject unknown leading flags cleanly!
-  if (first && first.startsWith('-') && first !== '--tui') {
+  if (first && first.startsWith('-') && first !== '--tui' && first !== '--port' && !first.startsWith('--port=')) {
     console.error(`Unknown option: ${first}`);
     printHelp();
     process.exit(1);
   }
-  const cmd = !first || first === '--tui' ? 'serve' : first;
+  const cmd = !first || first.startsWith('-') ? 'serve' : first;
 
   if (cmd === 'init') {
     await runInitWizard();
+    return;
+  }
+
+  if (cmd === 'autostart') {
+    await runAutostartCommand(args.slice(1));
     return;
   }
 
@@ -398,21 +371,62 @@ async function main(): Promise<void> {
     if (withTui) {
       process.env.LLMPIPE_TUI_MODE = '1';
     }
-    const cfg = loadConfig();
-    const { server, runtime } = await startGatewayServer(cfg, { registerSignalHandlers: !withTui });
+    const portFlag = getFlagValue(args, '--port');
+    const envWithPort = portFlag ? { ...process.env, LLMPIPE_PORT: portFlag } : process.env;
+    let cfg = loadConfig(envWithPort);
+    let active = await startGatewayServer(cfg, { registerSignalHandlers: !withTui });
 
     if (withTui) {
+      let exitResult: { requestUninstall?: boolean } = {};
       try {
         const { runTuiApp } = await import('./tui/app.js');
-        await runTuiApp({
+        exitResult = await runTuiApp({
           baseUrl: `http://${cfg.host}:${cfg.port}`,
+          homeDir: cfg.home,
           token: cfg.token,
           agentToken: cfg.agentToken,
           ownsServer: true,
+          portFlagOverride: Boolean(portFlag),
+          onRestartEmbedded: async () => {
+            const old = active;
+            const prevCfg = cfg;
+            if ('closeAllConnections' in old.server && typeof old.server.closeAllConnections === 'function') {
+              old.server.closeAllConnections();
+            }
+            old.server.close();
+            await old.runtime.shutdown();
+            try {
+              const nextCfg = loadConfig(portFlag ? { ...process.env, LLMPIPE_PORT: portFlag } : process.env);
+              const nextActive = await startGatewayServer(nextCfg, { registerSignalHandlers: false });
+              cfg = nextCfg;
+              active = nextActive;
+              return {
+                baseUrl: `http://${nextCfg.host}:${nextCfg.port}`,
+                token: nextCfg.token,
+                agentToken: nextCfg.agentToken,
+              };
+            } catch (err) {
+              // P1-3: Roll back to previous working config if restarting with new config/port fails
+              const recovered = await startGatewayServer(prevCfg, { registerSignalHandlers: false }).catch(() => null);
+              if (recovered) {
+                active = recovered;
+                cfg = prevCfg;
+              }
+              throw err;
+            }
+          },
         });
       } finally {
-        server.close();
-        await runtime.shutdown();
+        if ('closeAllConnections' in active.server && typeof active.server.closeAllConnections === 'function') {
+          active.server.closeAllConnections();
+        }
+        active.server.close();
+        await active.runtime.shutdown();
+      }
+      if (exitResult.requestUninstall) {
+        console.log('\nllmpipe — Clean Uninstall');
+        await performCleanUninstall(console.log);
+        console.log('\n✓ llmpipe has been cleanly removed.\n');
       }
       process.exit(0);
     }
@@ -436,10 +450,10 @@ async function main(): Promise<void> {
       console.log(`[llmpipe] Agent Bearer token stored at: ${cfg.home}/agent-token (mode 0600)`);
     }
     for (const st of [
-      runtime.codex.getStatus(),
-      runtime.claude.getStatus(),
-      runtime.agy.getStatus(),
-      runtime.opencode.getStatus(),
+      active.runtime.codex.getStatus(),
+      active.runtime.claude.getStatus(),
+      active.runtime.agy.getStatus(),
+      active.runtime.opencode.getStatus(),
     ]) {
       const access =
         st.modeAEnabled && st.modeBEnabled
@@ -466,12 +480,18 @@ async function main(): Promise<void> {
     const customUrl = getFlagValue(args, '--url');
     const baseUrl = (customUrl || `http://${cfg.host}:${cfg.port}`).replace(/\/+$/, '');
     const { runTuiApp } = await import('./tui/app.js');
-    await runTuiApp({
+    const exitResult = await runTuiApp({
       baseUrl,
+      homeDir: cfg.home,
       token: cfg.token,
       agentToken: cfg.agentToken,
       ownsServer: false,
     });
+    if (exitResult.requestUninstall) {
+      console.log('\nllmpipe — Clean Uninstall');
+      await performCleanUninstall(console.log);
+      console.log('\n✓ llmpipe has been cleanly removed.\n');
+    }
     return;
   }
 
@@ -508,6 +528,7 @@ async function main(): Promise<void> {
             node: process.version,
             home: cfg.home,
             configFile: cfg.hasConfigFile ? cfg.configPath : null,
+            autostart: getAutostartStatus(),
             backends: {
               codex: runtime.codex.getStatus(),
               claude: runtime.claude.getStatus(),

@@ -10,7 +10,7 @@ export function detectInitialLang(env: NodeJS.ProcessEnv = process.env): UiLang 
 }
 
 export interface TuiStrings {
-  tabs: { monitor: string; models: string; connect: string };
+  tabs: { monitor: string; models: string; connect: string; manage: string };
   tooSmallTitle: (cols: number, rows: number) => string;
   tooSmallHint: string;
   waitingGateway: (url: string, err: string) => string;
@@ -18,6 +18,7 @@ export interface TuiStrings {
   startHint: string;
   embedded: string;
   attached: string;
+  autostartBadgeOn: string;
   backendsQuotas: string;
   liveTraffic: string;
   filterLabel: string;
@@ -57,9 +58,60 @@ export interface TuiStrings {
   notLoggedIn: string;
   modelsViaAcp: (n: number) => string;
   estApiValue: string;
+  manageTitle: string;
+  manageSubtitle: string;
+  manageAutostartOnRunning: string;
+  manageAutostartOnIdle: string;
+  manageAutostartOff: string;
+  manageAutostartUnsupported: string;
+  manageItems: {
+    autostart: string;
+    port: string;
+    defaultModel: string;
+    yolo: string;
+    addWorkspace: string;
+    clearWorkspaces: string;
+    rotateToken: string;
+    restart: string;
+    reset: string;
+    uninstall: string;
+  };
+  managePrompts: {
+    port: string;
+    defaultModel: string;
+    addWorkspace: string;
+    confirmEnableYolo: string;
+    confirmDisableAutostart: string;
+    confirmClearWs: string;
+    confirmRotate: string;
+    confirmReset: string;
+    confirmUninstall: (homeDir: string) => string;
+    inputHint: string;
+    confirmHint: string;
+  };
+  manageMessages: {
+    envOverrideWarn: (envName: string) => string;
+    autostartEnabled: (startedNow: boolean) => string;
+    autostartDisabled: string;
+    portSaved: (port: number) => string;
+    invalidPort: string;
+    modelSaved: (model: string) => string;
+    yoloToggled: (on: boolean) => string;
+    wsAdded: (dir: string) => string;
+    wsInvalid: (msg: string) => string;
+    wsCleared: string;
+    tokenRotated: string;
+    restarting: string;
+    restarted: (url: string) => string;
+    restartUnmanaged: string;
+    restartFailed: (msg: string) => string;
+    resetDone: string;
+    cancelled: string;
+  };
   footerMonitor: string;
   footerConnect: string;
   footerModels: string;
+  footerManage: string;
   toastRefreshing: string;
   toastRefreshed: string;
   toastRefreshFailed: (msg: string) => string;
@@ -89,7 +141,7 @@ export interface TuiStrings {
 
 export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
   en: {
-    tabs: { monitor: '[1] Monitor', models: '[2] Models & Access', connect: '[3] Connect' },
+    tabs: { monitor: '[1] Monitor', models: '[2] Models', connect: '[3] Connect', manage: '[4] Manage' },
     tooSmallTitle: (c, r) => `Terminal too small (${c}x${r})`,
     tooSmallHint: 'Resize to at least 55x14 to view llmpipe TUI, or press q to quit.',
     waitingGateway: (u, e) => `Waiting for gateway at ${u} (${e})...`,
@@ -97,6 +149,7 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
     startHint: 'Start gateway with `llmpipe serve` or `llmpipe serve --tui`',
     embedded: '[embedded]',
     attached: '[attached]',
+    autostartBadgeOn: '[autostart]',
     backendsQuotas: 'BACKENDS & QUOTAS',
     liveTraffic: 'LIVE TRAFFIC',
     filterLabel: 'Filter',
@@ -111,8 +164,8 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
     yoloLabel: 'YOLO',
     enabled: 'ENABLED',
     disabled: 'disabled',
-    noneConfigured: '(none — run `llmpipe workspace add <dir>`)',
-    workspaceTip: 'Hot-manage workspaces anytime: `llmpipe workspace add <dir>` (no restart)',
+    noneConfigured: '(none — add in [4] Manage or `llmpipe workspace add <dir>`)',
+    workspaceTip: 'Hot-manage workspaces anytime: [4] Manage or `llmpipe workspace add <dir>`',
     connectionTitle: 'CONNECTION',
     tokensVisible: 'visible',
     tokensMasked: 'masked',
@@ -136,9 +189,61 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
     notLoggedIn: 'not logged in',
     modelsViaAcp: (n) => `${n} models via opencode acp`,
     estApiValue: 'est.',
-    footerMonitor: '[↑↓/wheel] select  [Enter/click] details  [f] filter  [r] refresh  [c] clear  [l] 中文  [1-3] tabs  [q] quit',
-    footerConnect: '[y/click] copy URL  [t/click] copy token  [s] reveal  [l] 中文  [1-3] tabs  [q] quit',
-    footerModels: '[r] refresh  [l] 中文  [1-3] tabs  [q] quit',
+    manageTitle: 'GATEWAY SETTINGS & LIFECYCLE (LOCAL ONLY)',
+    manageSubtitle: 'Local process actions — never exposed over HTTP. Safe zero-residue uninstall.',
+    manageAutostartOnRunning: 'ON (running)',
+    manageAutostartOnIdle: 'ON (starts on login)',
+    manageAutostartOff: 'OFF',
+    manageAutostartUnsupported: 'unsupported OS',
+    manageItems: {
+      autostart: 'Auto-start on login',
+      port: 'Listen Port',
+      defaultModel: 'Default Model',
+      yolo: 'Allow YOLO permission',
+      addWorkspace: 'Add Allowed Workspace',
+      clearWorkspaces: 'Clear Allowed Workspaces',
+      rotateToken: 'Rotate Agent Bearer Token',
+      restart: 'Restart Gateway',
+      reset: 'Reset Config to Defaults',
+      uninstall: 'Uninstall llmpipe Completely',
+    },
+    managePrompts: {
+      port: 'Enter new loopback port (1-65535)',
+      defaultModel: 'Enter default Model API model (e.g. codex/gpt-6.2-sol or claude/sonnet)',
+      addWorkspace: 'Enter workspace directory path (or * for any directory)',
+      confirmEnableYolo: 'Enable unsandboxed YOLO permission mode for Coding Agent requests?',
+      confirmDisableAutostart: 'Disable login auto-start and stop the background service?',
+      confirmClearWs: 'Clear all saved Coding Agent workspaces?',
+      confirmRotate: 'Generate a new Agent Bearer token (old token will stop working after restart)?',
+      confirmReset: 'Delete config.json and rotate Agent token to factory defaults?',
+      confirmUninstall: (h) => `Type "uninstall" to remove llmpipe, autostart service & ${h} (logins untouched)`,
+      inputHint: '[Enter] save   [Esc] cancel',
+      confirmHint: '[y / Enter] confirm   [n / Esc] cancel',
+    },
+    manageMessages: {
+      envOverrideWarn: (e) => `Saved, but ${e} env var currently overrides config.json`,
+      autostartEnabled: (now) =>
+        now ? 'Autostart enabled & background service started' : 'Autostart registered (will start on login)',
+      autostartDisabled: 'Autostart disabled & service file removed',
+      portSaved: (p) => `Saved port ${p} — select "Restart Gateway" to apply`,
+      invalidPort: 'Port must be an integer between 1 and 65535',
+      modelSaved: (m) => `Saved default model "${m}" — restart gateway to apply`,
+      yoloToggled: (on) => `YOLO ${on ? 'ENABLED' : 'disabled'} (hot-applied)`,
+      wsAdded: (d) => `Added workspace ${d} (hot-applied)`,
+      wsInvalid: (m) => `Invalid workspace: ${m}`,
+      wsCleared: 'Cleared all saved workspaces (hot-applied)',
+      tokenRotated: 'Rotated Agent token — select "Restart Gateway" to apply',
+      restarting: 'Restarting gateway...',
+      restarted: (u) => `Gateway restarted on ${u}`,
+      restartUnmanaged: 'External gateway is not service-managed — enable Autostart or run `llmpipe serve --tui`',
+      restartFailed: (m) => `Restart failed: ${m}`,
+      resetDone: 'Config reset to defaults — restart gateway to apply',
+      cancelled: 'Cancelled',
+    },
+    footerMonitor: '[↑↓/wheel] select  [Enter/click] details  [f] filter  [r] refresh  [c] clear  [l] 中文  [1-4] tabs  [q] quit',
+    footerConnect: '[y/click] copy URL  [t/click] copy token  [s] reveal  [l] 中文  [1-4] tabs  [q] quit',
+    footerModels: '[r] refresh  [l] 中文  [1-4] tabs  [q] quit',
+    footerManage: '[↑↓/wheel] select  [Enter/click] run  [l] 中文  [1-4] tabs  [q] quit',
     toastRefreshing: 'Refreshing quotas & models...',
     toastRefreshed: 'Quotas & models refreshed',
     toastRefreshFailed: (m) => `Refresh failed: ${m}`,
@@ -166,7 +271,7 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
     },
   },
   zh: {
-    tabs: { monitor: '[1] 实时监控', models: '[2] 模型与权限', connect: '[3] 接入信息' },
+    tabs: { monitor: '[1] 监控', models: '[2] 模型', connect: '[3] 接入', manage: '[4] 管理' },
     tooSmallTitle: (c, r) => `终端窗口过小 (${c}x${r})`,
     tooSmallHint: '请将终端调整至至少 55x14，或按 q 退出。',
     waitingGateway: (u, e) => `等待网关 ${u} (${e})...`,
@@ -174,6 +279,7 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
     startHint: '请运行 `llmpipe serve` 或 `llmpipe serve --tui` 启动网关',
     embedded: '[内嵌网关]',
     attached: '[已挂载]',
+    autostartBadgeOn: '[开机自启]',
     backendsQuotas: '后端状态与配额',
     liveTraffic: '实时请求流',
     filterLabel: '筛选',
@@ -188,8 +294,8 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
     yoloLabel: 'YOLO',
     enabled: '已开启',
     disabled: '未开启',
-    noneConfigured: '(未配置 — 运行 `llmpipe workspace add <目录>` 添加)',
-    workspaceTip: '运行期随时热管理白名单：`llmpipe workspace add <目录>`（无需重启）',
+    noneConfigured: '(未配置 — 可在 [4] 管理 或 `llmpipe workspace add <目录>` 添加)',
+    workspaceTip: '运行期随时热管理白名单：[4] 管理 或 `llmpipe workspace add <目录>`',
     connectionTitle: '连接配置',
     tokensVisible: '已显示',
     tokensMasked: '已隐藏',
@@ -213,9 +319,60 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
     notLoggedIn: '未登录',
     modelsViaAcp: (n) => `opencode acp 已就绪 (${n} 个模型)`,
     estApiValue: '估算',
-    footerMonitor: '[↑↓/滚轮] 选择  [回车/点击] 详情  [f] 筛选  [r] 刷新  [c] 清屏  [l] EN  [1-3] 切换  [q] 退出',
-    footerConnect: '[y/点击] 复制地址  [t/点击] 复制Token  [s] 显隐  [l] EN  [1-3] 切换  [q] 退出',
-    footerModels: '[r] 刷新  [l] EN  [1-3] 切换  [q] 退出',
+    manageTitle: '网关设置与生命周期管理（仅本地进程执行）',
+    manageSubtitle: '所有修改/自启/卸载均仅在本地 TUI 进程执行，不暴露任何 HTTP 接口。',
+    manageAutostartOnRunning: '已开启（运行中）',
+    manageAutostartOnIdle: '已开启（下次登录自启）',
+    manageAutostartOff: '未开启',
+    manageAutostartUnsupported: '当前系统不支持',
+    manageItems: {
+      autostart: '开机自启（后台常驻）',
+      port: '修改监听端口',
+      defaultModel: '修改默认模型',
+      yolo: '允许 YOLO 权限模式',
+      addWorkspace: '添加工作区白名单',
+      clearWorkspaces: '清空工作区白名单',
+      rotateToken: '重置 Agent Token',
+      restart: '重启网关',
+      reset: '重置配置（恢复默认）',
+      uninstall: '彻底卸载 llmpipe',
+    },
+    managePrompts: {
+      port: '输入新的本地监听端口 (1-65535)',
+      defaultModel: '输入默认模型（例如 codex/gpt-6.2-sol 或 claude/sonnet）',
+      addWorkspace: '输入允许访问的目录路径（或输入 * 允许任意目录）',
+      confirmEnableYolo: '确定开启无沙箱 YOLO 权限模式？（允许 Coding Agent 免审批执行命令与写入）',
+      confirmDisableAutostart: '确定关闭开机自启并停止后台常驻服务？',
+      confirmClearWs: '确定清空所有已保存的 Coding Agent 工作区白名单？',
+      confirmRotate: '确定重新生成 Agent Token？（重启网关后旧 Token 将失效）',
+      confirmReset: '确定删除 config.json 并重置 Agent Token 为出厂默认？',
+      confirmUninstall: (h) => `请输入 "uninstall" 确认彻底删除 llmpipe、自启服务与 ${h}（不碰个人登录态）`,
+      inputHint: '[回车] 保存   [Esc] 取消',
+      confirmHint: '[y / 回车] 确认   [n / Esc] 取消',
+    },
+    manageMessages: {
+      envOverrideWarn: (e) => `已保存，但当前环境变量 ${e} 优先级更高`,
+      autostartEnabled: (now) => (now ? '开机自启已开启并启动后台服务' : '已注册开机自启（下次登录自动生效）'),
+      autostartDisabled: '已关闭开机自启并删除服务文件',
+      portSaved: (p) => `端口已保存为 ${p} — 请选择「重启网关」生效`,
+      invalidPort: '端口必须是 1 到 65535 之间的整数',
+      modelSaved: (m) => `默认模型已保存为 "${m}" — 重启网关后生效`,
+      yoloToggled: (on) => `YOLO 权限已${on ? '开启' : '关闭'}（立即热生效）`,
+      wsAdded: (d) => `已添加工作区 ${d}（立即热生效）`,
+      wsInvalid: (m) => `目录无效: ${m}`,
+      wsCleared: '已清空工作区白名单（立即热生效）',
+      tokenRotated: 'Agent Token 已重新生成 — 请选择「重启网关」生效',
+      restarting: '正在重启网关...',
+      restarted: (u) => `网关已在 ${u} 重启完成`,
+      restartUnmanaged: '当前连接的网关不是托管服务 — 请开启「开机自启」或改用 `llmpipe serve --tui`',
+      restartFailed: (m) => `重启失败: ${m}`,
+      resetDone: '配置已重置为默认 — 重启网关后生效',
+      cancelled: '已取消',
+    },
+    footerMonitor: '[↑↓/滚轮] 选择  [回车/点击] 详情  [f] 筛选  [r] 刷新  [c] 清屏  [l] EN  [1-4] 切换  [q] 退出',
+    footerConnect: '[y/点击] 复制地址  [t/点击] 复制Token  [s] 显隐  [l] EN  [1-4] 切换  [q] 退出',
+    footerModels: '[r] 刷新  [l] EN  [1-4] 切换  [q] 退出',
+    footerManage: '[↑↓/滚轮] 选择  [回车/点击] 执行  [l] EN  [1-4] 切换  [q] 退出',
     toastRefreshing: '正在刷新配额与模型...',
     toastRefreshed: '配额与模型已刷新',
     toastRefreshFailed: (m) => `刷新失败: ${m}`,

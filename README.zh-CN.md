@@ -19,6 +19,7 @@ v1 通过把多轮工具对话压平成纯文本 + 注入 XML `<tool_call>` 提�
 | **Codex** (`codex/*`) | **主力支持**（`isolatedDynamicTools`、`dynamicTools`、`thread/inject_items`、原生 `outputSchema`、图片） | **完整原生 Agent**（`thread/start`、`thread/resume`、按轮强制 `sandboxPolicy`） | `codex app-server`（JSON-RPC） |
 | **Claude** (`claude/*`) | **支持**（进程内原始 JSON Schema MCP 服务、并行 `toolu_*` 调用、原生 base64 图片与 PDF） | **完整原生 Agent**（完整 `claude_code` preset、原生工具、会话恢复） | `@anthropic-ai/claude-agent-sdk` |
 | **Antigravity** (`agy/*`) | 刻意不开放（不做去壳模型代理，避免降智与合规风险，详见 [COMPLIANCE.md](COMPLIANCE.md)） | **完整原生 Agent**（常驻 `agy acp`、模型/思考深度切换、工作区范围权限校验） | `agy acp` + `@agentclientprotocol/sdk` |
+| **OpenCode** (`opencode/*`) | 刻意不开放（走 Mode B 原生 ACP Agent） | **完整原生 Agent**（常驻 `opencode acp`、`plan`/`build` 模式、复用已配好的 OpenCode providers） | `opencode acp` + `@agentclientprotocol/sdk` |
 
 ---
 
@@ -82,7 +83,7 @@ llmpipe tui
 采用动态懒加载，纯后台运行 `llmpipe serve` 时 **0ms 启动开销、0MB React/Ink 内存占用**：
 - **`[1] Monitor`**：三家（Codex / Claude / Agy）5 小时 & 周配额进度条 + 实时滚动请求流（`↑↓` + `Enter` 展开详情抽屉、`[f]` 过滤、`[r]` 刷新配额、`[c]` 清屏）。
 - **`[2] Models & Routing`**：已发现的模型列表、`aliases` / `fallbacks` 规则、允许工作区与安全状态。
-- **`[3] Connect`**：标准通用接入示例（OpenAI Chat Completions、Responses API、MCP Streamable HTTP、Quotas/Telemetry API），支持 `[←/→]` 切换、`[s]` 显隐 token、`[y]` 一键复制。
+- **`[3] Connect`**：极简连接信息（Base URL / MCP URL / Token）+ 一眼看清的接口与能力对照表（`[y]` 复制 Base URL、`[t]` 复制 Mode B Token、`[s]` 显隐）。
 
 ---
 

@@ -285,6 +285,7 @@ describe('deterministic fake-subprocess state machine regressions (P0-A, P0-B, P
       LLMPIPE_CODEX_BIN: fakeCodex,
       LLMPIPE_SKIP_CLAUDE: '1',
       LLMPIPE_SKIP_AGY: '1',
+      LLMPIPE_SKIP_OPENCODE: '1',
       LLMPIPE_ALLOWED_WORKSPACES: '*',
       LLMPIPE_ALLOW_YOLO: '1',
     });
@@ -675,6 +676,7 @@ describe('deterministic fake-subprocess state machine regressions (P0-A, P0-B, P
       LLMPIPE_AGY_BIN: fakeAgy,
       LLMPIPE_SKIP_CLAUDE: '1',
       LLMPIPE_SKIP_CODEX: '1',
+      LLMPIPE_SKIP_OPENCODE: '1',
       LLMPIPE_ALLOWED_WORKSPACES: ws,
     });
     const rt = createGatewayRuntime(cfg);

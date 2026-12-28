@@ -20,8 +20,8 @@ export interface TuiLaunchOptions {
 }
 
 type TabId = 'monitor' | 'routing' | 'connect';
-type FilterId = 'all' | 'codex' | 'claude' | 'agy' | 'error';
-const FILTERS: FilterId[] = ['all', 'codex', 'claude', 'agy', 'error'];
+type FilterId = 'all' | 'codex' | 'claude' | 'agy' | 'opencode' | 'error';
+const FILTERS: FilterId[] = ['all', 'codex', 'claude', 'agy', 'opencode', 'error'];
 
 function formatUptime(sec: number): string {
   const h = Math.floor(sec / 3600);
@@ -108,14 +108,14 @@ function BackendRow({
 
   return (
     <Box flexDirection="row" flexWrap="wrap">
-      <Box width={11}>
+      <Box width={12}>
         <Text color={dotColor}>{dot} </Text>
-        <Text bold>{backend.padEnd(7)}</Text>
+        <Text bold>{backend.padEnd(8)}</Text>
       </Box>
-      <Box width={14}>
-        <Text dimColor>{(versionShort || (st.installed ? 'installed' : 'missing')).padEnd(13)}</Text>
+      <Box width={13}>
+        <Text dimColor>{(versionShort || (st.installed ? 'installed' : 'missing')).padEnd(12)}</Text>
       </Box>
-      <Box width={9}>
+      <Box width={8}>
         <Text color={modeLabel === 'off' ? 'red' : 'cyan'}>{modeLabel.padEnd(7)}</Text>
       </Box>
       <Box width={14}>
@@ -127,7 +127,13 @@ function BackendRow({
         {quota.windows.length > 0 ? (
           quota.windows.slice(0, 4).map((w) => <QuotaWindowChip key={w.name} win={w} />)
         ) : (
-          <Text dimColor>{st.loggedIn ? 'no quota telemetry yet' : st.note || 'not logged in'}</Text>
+          <Text dimColor>
+            {st.loggedIn
+              ? backend === 'opencode'
+                ? `${st.modelsCount} models via opencode acp`
+                : 'no quota telemetry yet'
+              : st.note || 'not logged in'}
+          </Text>
         )}
         {quota.overage ? (
           <Text color="red" bold>
@@ -144,69 +150,56 @@ function maskSecret(secret: string): string {
   return `${secret.slice(0, 4)}••••••${secret.slice(-2)}`;
 }
 
-function buildSnippets(baseUrl: string, tokenDisplay: string, agentTokenDisplay: string, defaultModel: string) {
-  const authFlag = tokenDisplay !== '(none)' ? ` -H "Authorization: Bearer ${tokenDisplay}"` : '';
-  return [
-    {
-      title: 'OpenAI Chat Completions (Mode A)',
-      code: [
-        `curl ${baseUrl}/v1/chat/completions \\`,
-        `  -H "Content-Type: application/json" \\`,
-        ...(tokenDisplay !== '(none)' ? [`  -H "Authorization: Bearer ${tokenDisplay}" \\`] : []),
-        `  -d '{`,
-        `    "model": "${defaultModel}",`,
-        `    "stream": true,`,
-        `    "messages": [{"role": "user", "content": "Hello!"}]`,
-        `  }'`,
-      ].join('\n'),
-    },
-    {
-      title: 'OpenAI Responses API (Mode A)',
-      code: [
-        `curl ${baseUrl}/v1/responses \\`,
-        `  -H "Content-Type: application/json" \\`,
-        ...(tokenDisplay !== '(none)' ? [`  -H "Authorization: Bearer ${tokenDisplay}" \\`] : []),
-        `  -d '{`,
-        `    "model": "${defaultModel}",`,
-        `    "instructions": "Be concise.",`,
-        `    "input": "Summarize the repo layout"`,
-        `  }'`,
-      ].join('\n'),
-    },
-    {
-      title: 'MCP Streamable HTTP Client Config (Mode B)',
-      code: JSON.stringify(
-        {
-          mcpServers: {
-            llmpipe: {
-              url: `${baseUrl}/mcp`,
-              headers: {
-                Authorization: `Bearer ${agentTokenDisplay}`,
-              },
-            },
-          },
-        },
-        null,
-        2,
-      ),
-    },
-    {
-      title: 'Quotas & Telemetry API (Pull / SSE / MCP)',
-      code: [
-        `# Pull normalized quotas across codex, claude, and agy:`,
-        `curl${authFlag} ${baseUrl}/v1/quotas`,
-        ``,
-        `# Pull recent structured request logs:`,
-        `curl${authFlag} "${baseUrl}/v1/logs?limit=50"`,
-        ``,
-        `# Subscribe to real-time SSE telemetry stream:`,
-        `curl -N${authFlag} ${baseUrl}/v1/events/stream`,
-        ``,
-        `# Or call MCP read-only tool "gateway_quotas" on POST ${baseUrl}/mcp`,
-      ].join('\n'),
-    },
-  ];
-}
+const ENDPOINT_TABLE: Array<{ method: string; path: string; mode: string; supports: string }> = [
+  {
+    method: 'POST',
+    path: '/v1/chat/completions',
+    mode: 'Mode A',
+    supports: 'codex, claude · stream, tools, reasoning, json_schema(codex), img/pdf',
+  },
+  {
+    method: 'POST',
+    path: '/v1/responses',
+    mode: 'Mode A',
+    supports: 'codex, claude · SSE, previous_response_id, tools, json_schema(codex)',
+  },
+  {
+    method: 'GET ',
+    path: '/v1/models',
+    mode: 'Mode A',
+    supports: 'advertised models & aliases',
+  },
+  {
+    method: 'POST',
+    path: '/mcp',
+    mode: 'Mode B',
+    supports: 'codex, claude, agy, opencode · agent_run/start/result/cancel, gateway_quotas',
+  },
+  {
+    method: 'POST',
+    path: '/v1/agents/run',
+    mode: 'Mode B',
+    supports: 'codex, claude, agy, opencode · REST mirror (read-only / ws-write / yolo)',
+  },
+  {
+    method: 'GET ',
+    path: '/v1/quotas',
+    mode: 'Status',
+    supports: 'normalized 5h/weekly quotas (?refresh=1)',
+  },
+  {
+    method: 'GET ',
+    path: '/v1/logs',
+    mode: 'Status',
+    supports: 'metadata-only request logs (DELETE to clear)',
+  },
+  {
+    method: 'GET ',
+    path: '/v1/events/stream',
+    mode: 'Status',
+    supports: 'real-time SSE (snapshot, request, quota, status)',
+  },
+];
 
 function GatewayDashboard({ baseUrl, token, agentToken, ownsServer }: TuiLaunchOptions) {
   const { exit } = useApp();
@@ -220,7 +213,6 @@ function GatewayDashboard({ baseUrl, token, agentToken, ownsServer }: TuiLaunchO
   const [filterIdx, setFilterIdx] = useState(0);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [showDetail, setShowDetail] = useState(false);
-  const [snippetIdx, setSnippetIdx] = useState(0);
   const [revealSecret, setRevealSecret] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
@@ -307,22 +299,7 @@ function GatewayDashboard({ baseUrl, token, agentToken, ownsServer }: TuiLaunchO
     ? revealSecret
       ? effectiveAgentToken
       : maskSecret(effectiveAgentToken)
-    : '<read ~/.llmpipe/agent-token>';
-
-  const snippets = useMemo(
-    () => buildSnippets(baseUrl, maskedToken, maskedAgentToken, snapshot?.default_model || 'codex/gpt-6.2-sol'),
-    [baseUrl, maskedToken, maskedAgentToken, snapshot?.default_model],
-  );
-  const rawSnippetsForCopy = useMemo(
-    () =>
-      buildSnippets(
-        baseUrl,
-        token || '(none)',
-        effectiveAgentToken || '<read ~/.llmpipe/agent-token>',
-        snapshot?.default_model || 'codex/gpt-6.2-sol',
-      ),
-    [baseUrl, token, effectiveAgentToken, snapshot?.default_model],
-  );
+    : '~/.llmpipe/agent-token';
 
   useInput((input, key) => {
     if (input === 'q' || (key.ctrl && input === 'c')) {
@@ -375,15 +352,14 @@ function GatewayDashboard({ baseUrl, token, agentToken, ownsServer }: TuiLaunchO
           .catch(() => showToast('Failed to clear logs'));
       }
     } else if (tab === 'connect') {
-      if (key.leftArrow || input === 'h') {
-        setSnippetIdx((i) => (i - 1 + snippets.length) % snippets.length);
-      } else if (key.rightArrow || input === 'l' || key.tab) {
-        setSnippetIdx((i) => (i + 1) % snippets.length);
-      } else if (input === 's') {
+      if (input === 's') {
         setRevealSecret((v) => !v);
       } else if (input === 'y') {
-        const ok = copyTextToClipboard(rawSnippetsForCopy[snippetIdx]!.code);
-        showToast(ok ? 'Copied snippet to clipboard' : 'Clipboard copy unavailable');
+        const ok = copyTextToClipboard(`${baseUrl}/v1`);
+        showToast(ok ? `Copied ${baseUrl}/v1` : 'Clipboard copy unavailable');
+      } else if (input === 't' && effectiveAgentToken) {
+        const ok = copyTextToClipboard(effectiveAgentToken);
+        showToast(ok ? 'Copied Mode B Bearer token' : 'Clipboard copy unavailable');
       }
     }
   });
@@ -404,7 +380,7 @@ function GatewayDashboard({ baseUrl, token, agentToken, ownsServer }: TuiLaunchO
     : '--:--:--';
   void tick;
 
-  const listHeight = Math.max(3, rows - (showDetail && selectedEntry ? 21 : 15));
+  const listHeight = Math.max(3, rows - (showDetail && selectedEntry ? 22 : 16));
   const startRow = Math.max(0, Math.min(resolvedIdx - Math.floor(listHeight / 2), Math.max(0, visibleLogs.length - listHeight)));
   const windowLogs = visibleLogs.slice(startRow, startRow + listHeight);
 
@@ -468,6 +444,7 @@ function GatewayDashboard({ baseUrl, token, agentToken, ownsServer }: TuiLaunchO
             <BackendRow backend="codex" snapshot={snapshot} quota={snapshot.quotas.codex} />
             <BackendRow backend="claude" snapshot={snapshot} quota={snapshot.quotas.claude} />
             <BackendRow backend="agy" snapshot={snapshot} quota={snapshot.quotas.agy} />
+            <BackendRow backend="opencode" snapshot={snapshot} quota={snapshot.quotas.opencode} />
           </Box>
 
           {/* Live Traffic */}
@@ -623,20 +600,84 @@ function GatewayDashboard({ baseUrl, token, agentToken, ownsServer }: TuiLaunchO
           </Box>
         </Box>
       ) : (
-        <Box flexDirection="column" flexGrow={1} borderStyle="single" borderColor="gray" paddingX={1}>
-          <Box justifyContent="space-between" marginBottom={1}>
-            <Text bold color="cyan">
-              CONNECT SNIPPETS ({snippetIdx + 1}/{snippets.length}) — {snippets[snippetIdx]!.title}
-            </Text>
-            <Text dimColor>Token: {revealSecret ? 'visible' : 'masked'} ([s] toggle)</Text>
+        <Box flexDirection="column" flexGrow={1}>
+          {/* Compact Connection Info */}
+          <Box flexDirection="column" borderStyle="single" borderColor="cyan" paddingX={1}>
+            <Box justifyContent="space-between">
+              <Text bold color="cyan">
+                CONNECTION
+              </Text>
+              <Text dimColor>Tokens: {revealSecret ? 'visible' : 'masked'} ([s] toggle)</Text>
+            </Box>
+            <Box flexDirection="row" flexWrap="wrap">
+              <Box width="50%">
+                <Text dimColor>OpenAI Base URL: </Text>
+                <Text bold color="green">
+                  {baseUrl}/v1
+                </Text>
+              </Box>
+              <Box width="50%">
+                <Text dimColor>Mode A Token: </Text>
+                <Text>{maskedToken}</Text>
+              </Box>
+              <Box width="50%">
+                <Text dimColor>MCP Endpoint:    </Text>
+                <Text bold color="blue">
+                  {baseUrl}/mcp
+                </Text>
+              </Box>
+              <Box width="50%">
+                <Text dimColor>Mode B Token: </Text>
+                <Text color="yellow">{maskedAgentToken}</Text>
+              </Box>
+            </Box>
           </Box>
-          <Box flexDirection="column" borderStyle="round" borderColor="cyan" paddingX={1} paddingY={0} flexGrow={1}>
-            <Text>{snippets[snippetIdx]!.code}</Text>
-          </Box>
-          <Box marginTop={1}>
-            <Text dimColor>
-              Switch template: [←/→ or Tab] | Copy raw snippet: [y] | Toggle token mask: [s]
+
+          {/* Compact Endpoints & Capabilities Table */}
+          <Box flexDirection="column" borderStyle="single" borderColor="gray" paddingX={1} flexGrow={1}>
+            <Text bold color="white">
+              ENDPOINTS & CAPABILITIES
             </Text>
+            <Box flexDirection="row">
+              <Box width={27}>
+                <Text dimColor bold>
+                  ENDPOINT
+                </Text>
+              </Box>
+              <Box width={9}>
+                <Text dimColor bold>
+                  MODE
+                </Text>
+              </Box>
+              <Box flexGrow={1}>
+                <Text dimColor bold>
+                  SUPPORTS
+                </Text>
+              </Box>
+            </Box>
+            {ENDPOINT_TABLE.map((row) => (
+              <Box key={row.path} flexDirection="row">
+                <Box width={27}>
+                  <Text color={row.method.startsWith('POST') ? 'green' : 'cyan'}>{row.method} </Text>
+                  <Text bold>{row.path}</Text>
+                </Box>
+                <Box width={9}>
+                  <Text color={row.mode === 'Mode A' ? 'cyan' : row.mode === 'Mode B' ? 'blue' : 'gray'}>
+                    {row.mode}
+                  </Text>
+                </Box>
+                <Box flexGrow={1}>
+                  <Text wrap="truncate-end">{row.supports}</Text>
+                </Box>
+              </Box>
+            ))}
+            <Box marginTop={1}>
+              <Text dimColor>
+                Backends: <Text color="green">codex</Text> (A+B) · <Text color="green">claude</Text> (A+B) ·{' '}
+                <Text color="blue">agy</Text> (B/ACP) · <Text color="blue">opencode</Text> (B/ACP) | Default:{' '}
+                <Text color="white">{snapshot.default_model}</Text>
+              </Text>
+            </Box>
           </Box>
         </Box>
       )}
@@ -647,7 +688,7 @@ function GatewayDashboard({ baseUrl, token, agentToken, ownsServer }: TuiLaunchO
           {tab === 'monitor'
             ? '[↑↓] select  [Enter] details  [f] filter  [r] refresh  [c] clear  [1-3] tabs  [q] quit'
             : tab === 'connect'
-              ? '[←/→] template  [y] copy  [s] reveal token  [1-3] tabs  [q] quit'
+              ? '[y] copy base URL  [t] copy Mode B token  [s] reveal tokens  [1-3] tabs  [q] quit'
               : '[r] refresh  [1-3] tabs  [q] quit'}
         </Text>
         {toast ? <Text color="green">{toast}</Text> : null}

@@ -5,6 +5,7 @@ import { z } from 'zod';
 import type { AgyAdapter } from '../adapters/agy.js';
 import type { ClaudeAdapter } from '../adapters/claude.js';
 import type { CodexAdapter } from '../adapters/codex.js';
+import type { OpenCodeAdapter } from '../adapters/opencode.js';
 import { reloadRuntimePolicy, type AppConfig } from '../config.js';
 import type { TelemetryHub } from '../runtime/telemetry.js';
 import { assertWorkspaceAllowed } from '../security.js';
@@ -15,6 +16,7 @@ export interface AgentOrchestratorDeps {
   codex: CodexAdapter;
   claude: ClaudeAdapter;
   agy: AgyAdapter;
+  opencode: OpenCodeAdapter;
   telemetry: TelemetryHub;
   refreshQuotas: () => Promise<void>;
 }
@@ -340,6 +342,7 @@ export class AgentDelegationService {
     if (backend === 'codex') return this.deps.codex.cancelAgent(id);
     if (backend === 'claude') return this.deps.claude.cancelAgent(id);
     if (backend === 'agy') return this.deps.agy.cancelAgent(id);
+    if (backend === 'opencode') return this.deps.opencode.cancelAgent(id);
     return false;
   }
 
@@ -355,6 +358,7 @@ export class AgentDelegationService {
       codex: this.deps.codex.getStatus(),
       claude: this.deps.claude.getStatus(),
       agy: this.deps.agy.getStatus(),
+      opencode: this.deps.opencode.getStatus(),
     };
     const normalized = this.deps.telemetry.buildNormalizedQuotas(statuses);
     // Strip verbose `raw` payloads for MCP agent context hygiene
@@ -375,6 +379,7 @@ export class AgentDelegationService {
     if (input.backend === 'codex') return this.deps.codex.runAgent(input, signal);
     if (input.backend === 'claude') return this.deps.claude.runAgent(input, signal);
     if (input.backend === 'agy') return this.deps.agy.runAgent(input, signal);
+    if (input.backend === 'opencode') return this.deps.opencode.runAgent(input, signal);
     throw new GatewayError(400, 'invalid_backend', `Unknown backend: ${String(input.backend)}`);
   }
 }
@@ -386,7 +391,7 @@ export function createAgentMcpServer(service: AgentDelegationService, httpSignal
   });
 
   const agentInputShape = {
-    backend: z.enum(['codex', 'claude', 'agy']).describe('Target native agent backend'),
+    backend: z.enum(['codex', 'claude', 'agy', 'opencode']).describe('Target native agent backend'),
     cwd: z.string().describe('Absolute path to workspace (must be inside LLMPIPE_ALLOWED_WORKSPACES)'),
     prompt: z.string().describe('Task prompt for the agent'),
     model: z.string().optional().describe('Optional model override'),
@@ -472,7 +477,7 @@ export function createAgentMcpServer(service: AgentDelegationService, httpSignal
     {
       description: 'Cancel an active native agent turn by backend and run_id or session_id.',
       inputSchema: {
-        backend: z.enum(['codex', 'claude', 'agy']),
+        backend: z.enum(['codex', 'claude', 'agy', 'opencode']),
         session_id: z.string().describe('run_id or session_id to cancel'),
       },
     },

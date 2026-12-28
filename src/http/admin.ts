@@ -4,6 +4,7 @@ import { z } from 'zod';
 import type { AgyAdapter } from '../adapters/agy.js';
 import type { ClaudeAdapter } from '../adapters/claude.js';
 import type { CodexAdapter } from '../adapters/codex.js';
+import type { OpenCodeAdapter } from '../adapters/opencode.js';
 import { reloadRuntimePolicy, VERSION, type AppConfig } from '../config.js';
 import type { AgentDelegationService } from '../mcp/server.js';
 import type { RoutingStore } from '../routing.js';
@@ -16,13 +17,14 @@ export interface AdminDeps {
   codex: CodexAdapter;
   claude: ClaudeAdapter;
   agy: AgyAdapter;
+  opencode: OpenCodeAdapter;
   agents: AgentDelegationService;
   telemetry: TelemetryHub;
   refreshQuotas: () => Promise<void>;
 }
 
 const AgentRunBodySchema = z.object({
-  backend: z.enum(['codex', 'claude', 'agy']),
+  backend: z.enum(['codex', 'claude', 'agy', 'opencode']),
   cwd: z.string(),
   prompt: z.string(),
   model: z.string().optional(),
@@ -33,7 +35,7 @@ const AgentRunBodySchema = z.object({
 });
 
 const AgentCancelBodySchema = z.object({
-  backend: z.enum(['codex', 'claude', 'agy']),
+  backend: z.enum(['codex', 'claude', 'agy', 'opencode']),
   session_id: z.string(),
 });
 
@@ -63,7 +65,7 @@ export function registerAdminRoutes(app: Hono, deps: AdminDeps): void {
         object: 'model',
         created: now,
         owned_by: `alias:${target}`,
-        llmpipe_modes: resolved.backend === 'agy' ? ['agent'] : ['model'],
+        llmpipe_modes: resolved.backend === 'agy' || resolved.backend === 'opencode' ? ['agent'] : ['model'],
       });
     }
 
@@ -76,6 +78,7 @@ export function registerAdminRoutes(app: Hono, deps: AdminDeps): void {
       codex: deps.codex.getStatus(),
       claude: deps.claude.getStatus(),
       agy: deps.agy.getStatus(),
+      opencode: deps.opencode.getStatus(),
     };
     return {
       version: VERSION,
@@ -115,6 +118,7 @@ export function registerAdminRoutes(app: Hono, deps: AdminDeps): void {
       codex: deps.codex.getStatus(),
       claude: deps.claude.getStatus(),
       agy: deps.agy.getStatus(),
+      opencode: deps.opencode.getStatus(),
     };
     return c.json({
       updated_at: new Date().toISOString(),
@@ -266,9 +270,15 @@ export function registerAdminRoutes(app: Hono, deps: AdminDeps): void {
           err.status as 400 | 401 | 403 | 409 | 500 | 501 | 502 | 504,
         );
       }
+      if (err instanceof z.ZodError || err instanceof SyntaxError) {
+        return c.json(
+          { error: { message: err.message, code: 'invalid_request' } },
+          400,
+        );
+      }
       return c.json(
-        { error: { message: err instanceof Error ? err.message : String(err), code: 'invalid_request' } },
-        400,
+        { error: { message: err instanceof Error ? err.message : String(err), code: 'upstream_error' } },
+        502,
       );
     }
   });

@@ -41,10 +41,12 @@ export interface AppConfig {
   claudeBin: string | null;
   codexBin: string | null;
   agyBin: string | null;
+  opencodeBin: string | null;
   claudeModeAEnabled: boolean;
   skipClaude: boolean;
   skipCodex: boolean;
   skipAgy: boolean;
+  skipOpencode: boolean;
   allowedWorkspaces: string[];
   allowYolo: boolean;
   allowedWorkspacesFromEnv: boolean;
@@ -202,10 +204,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     claudeBin: whichBinary('claude', env.LLMPIPE_CLAUDE_BIN),
     codexBin: whichBinary('codex', env.LLMPIPE_CODEX_BIN),
     agyBin: whichBinary('agy', env.LLMPIPE_AGY_BIN),
+    opencodeBin: whichBinary('opencode', env.LLMPIPE_OPENCODE_BIN),
     claudeModeAEnabled,
     skipClaude: parseBoolOptional(env.LLMPIPE_SKIP_CLAUDE) ?? false,
     skipCodex: parseBoolOptional(env.LLMPIPE_SKIP_CODEX) ?? false,
     skipAgy: parseBoolOptional(env.LLMPIPE_SKIP_AGY) ?? false,
+    skipOpencode: parseBoolOptional(env.LLMPIPE_SKIP_OPENCODE) ?? false,
     allowedWorkspaces,
     allowYolo,
     allowedWorkspacesFromEnv,

@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { parseAgyModelsOutput, parseAgyUsageOutput } from '../src/adapters/agy.js';
 import { buildClaudeUserContentBlocks, buildToolNameMapper } from '../src/adapters/claude.js';
 import { buildCodexInjectItems } from '../src/adapters/codex.js';
+import { parseOpenCodeModelsOutput } from '../src/adapters/opencode.js';
 import { loadConfig, reloadRuntimePolicy, saveUserConfig } from '../src/config.js';
 import { convertResponsesInputToMessages } from '../src/http/responses.js';
 import {
@@ -104,6 +105,7 @@ describe('routing', () => {
     expect(parseBackendModel('codex/gpt-6.2-sol')).toEqual({ backend: 'codex', model: 'gpt-6.2-sol' });
     expect(parseBackendModel('claude/sonnet')).toEqual({ backend: 'claude', model: 'sonnet' });
     expect(parseBackendModel('agy/gemini-4-neon-high')).toEqual({ backend: 'agy', model: 'gemini-4-neon-high' });
+    expect(parseBackendModel('opencode/big-pickle')).toEqual({ backend: 'opencode', model: 'big-pickle' });
     expect(parseBackendModel('gpt-6.2-sol')).toEqual({ backend: 'codex', model: 'gpt-6.2-sol' });
     expect(parseBackendModel('sonnet')).toEqual({ backend: 'claude', model: 'sonnet' });
   });
@@ -367,6 +369,11 @@ describe('adapter helpers', () => {
       'Fetching...\ngemini-4-neon-high\tGemini Neon (High)\nclaude-opus-5-5-high\tClaude Opus\n',
     );
     expect(models.map((m) => m.id)).toEqual(['agy/gemini-4-neon-high', 'agy/claude-opus-5-5-high']);
+
+    const ocModels = parseOpenCodeModelsOutput(
+      'opencode/big-pickle\nopenrouter/anthropic/claude-sonnet-4.5\nnot-a-model\n',
+    );
+    expect(ocModels.map((m) => m.id)).toEqual(['opencode/big-pickle', 'openrouter/anthropic/claude-sonnet-4.5']);
 
     const usage = parseAgyUsageOutput(
       'Gemini Models\tWeekly Limit Remaining\t99%\t2026-12-27T00:00:00Z\nGemini Models\tFive Hour Limit Remaining\t95%\t2026-12-26T22:00:00Z\n',

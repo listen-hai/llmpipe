@@ -438,9 +438,16 @@ export class AcpAdapter {
           setupTimeoutMs,
           backend,
           'session/new',
-        )) as unknown as { sessionId: string; models?: { currentModelId?: string } };
+        )) as unknown as {
+          sessionId: string;
+          models?: { currentModelId?: string };
+          configOptions?: Array<{ id?: string; currentValue?: string }>;
+        };
         sessionId = created.sessionId;
-        resolvedModel = created.models?.currentModelId || resolvedModel;
+        const optModel = this.profile.modelConfigId
+          ? created.configOptions?.find((c) => c.id === this.profile.modelConfigId)?.currentValue
+          : undefined;
+        resolvedModel = created.models?.currentModelId || optModel || resolvedModel;
       }
 
       if (this.profile.modeConfigId) {

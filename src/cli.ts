@@ -73,17 +73,19 @@ async function runInitWizard(): Promise<void> {
   const codexSt = runtime.codex.getStatus();
   const claudeSt = runtime.claude.getStatus();
   const agySt = runtime.agy.getStatus();
+  const opencodeSt = runtime.opencode.getStatus();
 
   const fmt = (st: typeof codexSt) =>
     !st.installed
-      ? `✕ ${st.backend.padEnd(7)} not installed`
+      ? `✕ ${st.backend.padEnd(9)} not installed`
       : st.loggedIn
-        ? `✓ ${st.backend.padEnd(7)} ${(st.version || 'installed').slice(0, 22).padEnd(23)} logged in (${st.modelsCount} models)`
-        : `○ ${st.backend.padEnd(7)} ${(st.version || 'installed').slice(0, 22).padEnd(23)} not logged in — ${st.note || ''}`;
+        ? `✓ ${st.backend.padEnd(9)} ${(st.version || 'installed').slice(0, 22).padEnd(23)} ready (${st.modelsCount} models)`
+        : `○ ${st.backend.padEnd(9)} ${(st.version || 'installed').slice(0, 22).padEnd(23)} not logged in — ${st.note || ''}`;
 
   console.log(`  ${fmt(codexSt)}`);
   console.log(`  ${fmt(claudeSt)}`);
-  console.log(`  ${fmt(agySt)}\n`);
+  console.log(`  ${fmt(agySt)}`);
+  console.log(`  ${fmt(opencodeSt)}\n`);
 
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   try {
@@ -423,7 +425,12 @@ async function main(): Promise<void> {
     if (!cfg.token) {
       console.log(`[llmpipe] Mode B Bearer token stored at: ${cfg.home}/agent-token (mode 0600)`);
     }
-    for (const st of [runtime.codex.getStatus(), runtime.claude.getStatus(), runtime.agy.getStatus()]) {
+    for (const st of [
+      runtime.codex.getStatus(),
+      runtime.claude.getStatus(),
+      runtime.agy.getStatus(),
+      runtime.opencode.getStatus(),
+    ]) {
       console.log(
         `[llmpipe] backend=${st.backend} installed=${st.installed} loggedIn=${st.loggedIn} modeA=${st.modeAEnabled} modeB=${st.modeBEnabled} models=${st.modelsCount}${
           st.version ? ` (${st.version})` : ''
@@ -487,6 +494,7 @@ async function main(): Promise<void> {
               codex: runtime.codex.getStatus(),
               claude: runtime.claude.getStatus(),
               agy: runtime.agy.getStatus(),
+              opencode: runtime.opencode.getStatus(),
             },
           },
           null,

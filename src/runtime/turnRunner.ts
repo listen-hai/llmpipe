@@ -106,7 +106,7 @@ export class TurnRunner {
   resolveTargets(
     requestedModel: string,
     req: ChatCompletionRequest,
-    stickyBackendModel?: { backend: 'codex' | 'claude' | 'agy'; model: string } | null,
+    stickyBackendModel?: { backend: 'codex' | 'claude' | 'agy' | 'opencode'; model: string } | null,
   ): ResolvedTarget[] {
     const { nonSystem } = extractSystemPrompt(req.messages);
     const trailingTools = extractTrailingToolResults(nonSystem);
@@ -227,7 +227,7 @@ export class TurnRunner {
       new GatewayError(
         400,
         'mode_not_supported',
-        'agy backend is Mode B (Native Agent via /mcp or /v1/agents/run) only; Mode A is intentionally disabled for agy.',
+        `${target.backend} backend is Mode B (Native ACP Agent via /mcp or /v1/agents/run) only; Mode A is intentionally disabled for ${target.backend}.`,
         false,
       ),
     );

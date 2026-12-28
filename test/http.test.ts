@@ -16,6 +16,7 @@ describe('HTTP gateway security, CSRF, fallback, and admin routes', () => {
         LLMPIPE_SKIP_CLAUDE: '1',
         LLMPIPE_SKIP_CODEX: '1',
         LLMPIPE_SKIP_AGY: '1',
+        LLMPIPE_SKIP_OPENCODE: '1',
         LLMPIPE_ALLOWED_WORKSPACES: tmpHome,
       });
       const rt = createGatewayRuntime(cfg);
@@ -131,6 +132,7 @@ describe('HTTP gateway security, CSRF, fallback, and admin routes', () => {
         LLMPIPE_SKIP_CLAUDE: '1',
         LLMPIPE_SKIP_CODEX: '1',
         LLMPIPE_SKIP_AGY: '1',
+        LLMPIPE_SKIP_OPENCODE: '1',
       });
       const rt = createGatewayRuntime(cfg);
       rt.routing.update({

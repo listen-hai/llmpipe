@@ -33,6 +33,9 @@ export function parseBackendModel(spec: string): { backend: BackendId; model: st
   if (trimmed.startsWith('agy/')) {
     return { backend: 'agy', model: trimmed.slice('agy/'.length) };
   }
+  if (trimmed.startsWith('opencode/')) {
+    return { backend: 'opencode', model: trimmed.slice('opencode/'.length) };
+  }
   // Bare Claude aliases (sonnet, opus, haiku, claude-*) route to claude; bare gpt-* route to codex
   const lc = trimmed.toLowerCase();
   if (lc.startsWith('gpt-') || lc.startsWith('o1') || lc.startsWith('o3') || lc.startsWith('o4')) {

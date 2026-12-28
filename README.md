@@ -19,6 +19,7 @@ v1 wrapped CLIs by flattening multi-turn tool histories into plain text and inje
 | **Codex** (`codex/*`) | **Primary** (`isolatedDynamicTools`, `dynamicTools`, `thread/inject_items`, native `outputSchema`, images) | **Full Agent** (`thread/start`, `thread/resume`, per-turn `sandboxPolicy`) | `codex app-server` (JSON-RPC) |
 | **Claude** (`claude/*`) | **Supported** (in-process raw JSON Schema MCP server, parallel `toolu_*` calls, base64 images & PDFs) | **Full Agent** (full `claude_code` preset, native tools, session resume) | `@anthropic-ai/claude-agent-sdk` |
 | **Antigravity** (`agy/*`) | Disabled by design (no stripped raw-model proxy; see [COMPLIANCE.md](COMPLIANCE.md)) | **Full Agent** (persistent `agy acp`, model/effort switching, workspace-scoped permissions) | `agy acp` + `@agentclientprotocol/sdk` |
+| **OpenCode** (`opencode/*`) | Disabled by design (use Mode B native ACP agent) | **Full Agent** (persistent `opencode acp`, `plan`/`build` modes, all configured OpenCode providers) | `opencode acp` + `@agentclientprotocol/sdk` |
 
 ---
 
@@ -82,7 +83,7 @@ llmpipe tui
 Lazy-loaded via dynamic `import()` so headless `llmpipe serve` pays **0ms startup and 0MB RAM** for React/Ink:
 - **`[1] Monitor`**: Live 5-hour & weekly quota bars for Codex, Claude, and Agy + real-time scrolling traffic log (`↑↓` + `Enter` detail drawer, `[f]` filter, `[r]` refresh, `[c]` clear).
 - **`[2] Models & Routing`**: Advertised models, aliases, fallback chains, and active workspace/security settings.
-- **`[3] Connect`**: Ready-to-copy standard snippets for OpenAI Chat Completions, Responses API, MCP Streamable HTTP, and Telemetry API (`[←/→]` switch, `[s]` reveal token, `[y]` copy).
+- **`[3] Connect`**: Clean URL & token summary plus a compact endpoints & capabilities table (`[y]` copy Base URL, `[t]` copy Mode B token, `[s]` toggle mask).
 
 ---
 

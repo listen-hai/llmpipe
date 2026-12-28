@@ -439,7 +439,9 @@ export class TelemetryHub {
           ? normalizeCodexQuota(raw)
           : backend === 'claude'
             ? normalizeClaudeQuota(raw, this.claudeWindows)
-            : normalizeAgyQuota(raw);
+            : backend === 'agy'
+              ? normalizeAgyQuota(raw)
+              : { windows: [] };
       return {
         backend,
         installed: st.installed,
@@ -456,6 +458,7 @@ export class TelemetryHub {
       codex: normalizeOne('codex', statuses.codex),
       claude: normalizeOne('claude', statuses.claude),
       agy: normalizeOne('agy', statuses.agy),
+      opencode: normalizeOne('opencode', statuses.opencode),
     };
   }
 }

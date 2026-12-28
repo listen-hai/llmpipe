@@ -180,32 +180,65 @@ function quotaBar(rem: number | null, width = 10): { bar: string; color: 'green'
   return { bar: '█'.repeat(filled) + '░'.repeat(width - filled), color };
 }
 
-function QuotaWindowChip({ win }: { win: NormalizedQuotaWindow }) {
-  const { bar, color } = quotaBar(win.remainingPercent, 10);
+function shortQuotaName(name: string, compact: boolean): string {
+  if (!compact) return name;
+  return name
+    .replace(/^gemini-/, 'gem-')
+    .replace(/^claude\/gpt-/, 'c/g-')
+    .replace(/weekly/g, 'wk')
+    .replace(/sonnet/g, 'son');
+}
+
+function QuotaWindowChip({
+  win,
+  barWidth,
+  showReset,
+  compact,
+}: {
+  win: NormalizedQuotaWindow;
+  barWidth: number;
+  showReset: boolean;
+  compact: boolean;
+}) {
+  const { bar, color } = quotaBar(win.remainingPercent, barWidth);
   const pct = win.remainingPercent === null ? 'n/a' : `${Math.round(win.remainingPercent)}%`;
-  const rst = formatResetCountdown(win.resetsAt);
+  const rst = showReset ? formatResetCountdown(win.resetsAt) : '';
+  const label = shortQuotaName(win.name, compact);
   return (
-    <Box marginRight={2}>
-      <Text dimColor>{win.name} </Text>
-      <Text color={color}>[{bar}]</Text>
-      <Text bold color={color}>
-        {' '}
-        {pct.padStart(4)}
+    <Box marginRight={compact ? 1 : 2} flexShrink={0}>
+      <Text wrap="truncate-end">
+        <Text dimColor>{label} </Text>
+        {barWidth > 0 ? <Text color={color}>[{bar}] </Text> : null}
+        <Text bold color={color}>
+          {pct}
+        </Text>
+        {rst ? <Text dimColor> ({rst})</Text> : null}
       </Text>
-      {rst ? <Text dimColor> ({rst})</Text> : null}
     </Box>
   );
+}
+
+function estimateChipWidth(win: NormalizedQuotaWindow, barWidth: number, showReset: boolean, compact: boolean): number {
+  const label = shortQuotaName(win.name, compact);
+  const pct = win.remainingPercent === null ? 'n/a' : `${Math.round(win.remainingPercent)}%`;
+  const rst = showReset ? formatResetCountdown(win.resetsAt) : '';
+  const barCols = barWidth > 0 ? barWidth + 3 : 0; // "[bar] "
+  const rstCols = rst ? rst.length + 3 : 0; // " (1h44m)"
+  const gap = compact ? 1 : 2;
+  return label.length + 1 + barCols + pct.length + rstCols + gap;
 }
 
 function BackendRow({
   backend,
   snapshot,
   quota,
+  columns,
   t,
 }: {
   backend: BackendId;
   snapshot: GatewayStatusSnapshot;
   quota: NormalizedBackendQuota;
+  columns: number;
   t: TuiStrings;
 }) {
   const st = snapshot.backends[backend];
@@ -224,8 +257,37 @@ function BackendRow({
     .replace(/\s*\(.*\)$/, '')
     .slice(0, 12);
 
+  // Adaptive single-line quota layout: never wrap chips onto multiple lines
+  const wins = quota.windows.slice(0, 4);
+  const availCols = Math.max(16, columns - 56);
+  const fits = (bw: number, showRst: boolean, cmp: boolean) =>
+    wins.reduce((sum, w) => sum + estimateChipWidth(w, bw, showRst, cmp), 0) <= availCols;
+
+  let barWidth = 10;
+  let showReset = true;
+  let compact = false;
+  if (wins.length > 0 && !fits(10, true, false)) {
+    if (fits(8, true, true)) {
+      barWidth = 8;
+      showReset = true;
+      compact = true;
+    } else if (fits(6, false, true)) {
+      barWidth = 6;
+      showReset = false;
+      compact = true;
+    } else if (fits(4, false, true)) {
+      barWidth = 4;
+      showReset = false;
+      compact = true;
+    } else {
+      barWidth = 0;
+      showReset = false;
+      compact = true;
+    }
+  }
+
   return (
-    <Box flexDirection="row" flexWrap="nowrap">
+    <Box flexDirection="row" flexWrap="nowrap" height={1} overflow="hidden">
       <Box width={12} flexShrink={0}>
         <Text color={dotColor}>{dot} </Text>
         <Text bold>{backend.padEnd(8)}</Text>
@@ -242,8 +304,16 @@ function BackendRow({
         </Text>
       </Box>
       <Box flexGrow={1} flexDirection="row" flexWrap="nowrap" overflow="hidden">
-        {quota.windows.length > 0 ? (
-          quota.windows.slice(0, 4).map((w) => <QuotaWindowChip key={w.name} win={w} />)
+        {wins.length > 0 ? (
+          wins.map((w) => (
+            <QuotaWindowChip
+              key={w.name}
+              win={w}
+              barWidth={barWidth}
+              showReset={showReset}
+              compact={compact}
+            />
+          ))
         ) : (
           <Text dimColor wrap="truncate-end">
             {st.loggedIn
@@ -254,9 +324,11 @@ function BackendRow({
           </Text>
         )}
         {quota.overage ? (
-          <Text color="red" bold>
-            [OVERAGE]
-          </Text>
+          <Box flexShrink={0}>
+            <Text color="red" bold>
+              [OVERAGE]
+            </Text>
+          </Box>
         ) : null}
       </Box>
     </Box>
@@ -1182,7 +1254,7 @@ function GatewayDashboard({
               {t.backendsQuotas}
             </Text>
             {BACKENDS.map((b) => (
-              <BackendRow key={b} backend={b} snapshot={snapshot} quota={snapshot.quotas[b]} t={t} />
+              <BackendRow key={b} backend={b} snapshot={snapshot} quota={snapshot.quotas[b]} columns={columns} t={t} />
             ))}
           </Box>
 

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { isSafeWorkspaceEditRequest, pickPermissionOption } from '../src/adapters/acp.js';
 import { parseAgyModelsOutput, parseAgyUsageOutput } from '../src/adapters/agy.js';
 import { buildClaudeUserContentBlocks, buildToolNameMapper } from '../src/adapters/claude.js';
 import { buildCodexInjectItems } from '../src/adapters/codex.js';
@@ -16,7 +17,8 @@ import {
   isOneShotRequest,
   NativeLedger,
 } from '../src/ledger.js';
-import { parseBackendModel, RoutingStore } from '../src/routing.js';
+import { parseBackendModel, resolveBackendTarget } from '../src/routing.js';
+import { estimateUsageCostUsd } from '../src/runtime/pricing.js';
 import { sanitizeChildEnv } from '../src/runtime/process.js';
 import { RunningSemaphore } from '../src/runtime/semaphore.js';
 import {
@@ -25,6 +27,8 @@ import {
   normalizeCodexQuota,
   TelemetryHub,
 } from '../src/runtime/telemetry.js';
+import { detectInitialLang } from '../src/tui/i18n.js';
+import { extractSgrMouseEvents } from '../src/tui/mouse.js';
 import {
   assertWorkspaceAllowed,
   constantTimeEqual,
@@ -110,23 +114,57 @@ describe('routing', () => {
     expect(parseBackendModel('sonnet')).toEqual({ backend: 'claude', model: 'sonnet' });
   });
 
-  it('persists aliases/fallbacks atomically, ignores prototype keys, and rejects cycles', () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llmpipe-route-'));
+  it('resolves backend targets directly without cross-backend fallback mutation', () => {
+    expect(resolveBackendTarget('codex/gpt-6.2-sol')).toEqual({
+      requested: 'codex/gpt-6.2-sol',
+      resolved: 'codex/gpt-6.2-sol',
+      backend: 'codex',
+      model: 'gpt-6.2-sol',
+    });
+    expect(resolveBackendTarget('gpt-6.2-sol')).toMatchObject({ backend: 'codex', model: 'gpt-6.2-sol' });
+    expect(resolveBackendTarget('sonnet')).toMatchObject({ backend: 'claude', model: 'sonnet' });
+  });
+
+  it('blocks dangling symlink workspace escapes (Round-7 P1-1) and prefers reject_once on deny (Round-7 P1-4)', () => {
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'llmpipe-acp-ws-'));
+    const outsideTarget = path.join(os.tmpdir(), `llmpipe-outside-${Date.now()}.txt`);
+    const danglingLink = path.join(ws, 'escape.txt');
     try {
-      const store = new RoutingStore(dir);
-      store.update({
-        aliases: { 'gpt-4o': 'codex/gpt-6.2-sol' },
-        fallbacks: { 'codex/*': ['claude/sonnet'] },
+      fs.symlinkSync(outsideTarget, danglingLink);
+      expect(isSafeWorkspaceEditRequest({ kind: 'edit', locations: [{ path: danglingLink }] }, ws)).toBe(false);
+      expect(
+        isSafeWorkspaceEditRequest({ kind: 'edit', locations: [{ path: path.join(ws, 'new-safe.ts') }] }, ws),
+      ).toBe(true);
+
+      const opts = [
+        { optionId: 'a1', kind: 'allow_once' },
+        { optionId: 'r1', kind: 'reject_once' },
+      ];
+      expect(pickPermissionOption(opts, false)).toEqual({ outcome: { outcome: 'selected', optionId: 'r1' } });
+      expect(pickPermissionOption([{ optionId: 'a1', kind: 'allow_once' }], false)).toEqual({
+        outcome: { outcome: 'cancelled' },
       });
-      const chain = store.resolveChain('gpt-4o', true);
-      expect(chain.map((t) => `${t.backend}/${t.model}`)).toEqual(['codex/gpt-6.2-sol', 'claude/sonnet']);
-      expect(store.resolveChain('gpt-4o', false)).toHaveLength(1);
-      // Prototype property lookup safety (P2)
-      expect(store.resolve('constructor').resolved).toBe('constructor');
-      expect(() => store.update({ aliases: { a: 'b', b: 'a' }, fallbacks: {} })).toThrow(/cycle/);
+      expect(pickPermissionOption(opts, true)).toEqual({ outcome: { outcome: 'selected', optionId: 'a1' } });
     } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(ws, { recursive: true, force: true });
     }
+  });
+
+  it('estimates API-equivalent USD cost with cache discount and detects EN/ZH UI language', () => {
+    // Claude Sonnet: $3/M uncached input, $0.30/M cached input, $15/M output
+    const usd = estimateUsageCostUsd('claude', 'sonnet', {
+      prompt_tokens: 1_000_000,
+      completion_tokens: 100_000,
+      total_tokens: 1_100_000,
+      prompt_tokens_details: { cached_tokens: 800_000 },
+    });
+    // 200k * 3 + 800k * 0.30 + 100k * 15 = 0.60 + 0.24 + 1.50 = $2.34
+    expect(usd).toBeCloseTo(2.34, 4);
+
+    expect(detectInitialLang({ LLMPIPE_LANG: 'zh' })).toBe('zh');
+    expect(detectInitialLang({ LLMPIPE_LANG: 'en', LANG: 'zh_CN.UTF-8' })).toBe('en');
+    expect(detectInitialLang({ LANG: 'zh_CN.UTF-8' })).toBe('zh');
+    expect(detectInitialLang({ LANG: 'en_US.UTF-8' })).toBe('en');
   });
 });
 
@@ -559,5 +597,22 @@ describe('adapter helpers', () => {
     } finally {
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }
+  });
+
+  it('extracts SGR mouse clicks, wheels, and preserves non-mouse keys and split chunks', () => {
+    const res1 = extractSgrMouseEvents('a\x1b[<0;42;2M\x1b[<0;42;2m\x1b[<64;10;15M\x1b[<65;10;15Mb\x1b[<0;5');
+    expect(res1.passthrough).toBe('ab');
+    expect(res1.remainder).toBe('\x1b[<0;5');
+    expect(res1.events).toEqual([
+      { kind: 'press', button: 0, col: 42, row: 2 },
+      { kind: 'release', button: 0, col: 42, row: 2 },
+      { kind: 'wheel-up', button: 0, col: 10, row: 15 },
+      { kind: 'wheel-down', button: 1, col: 10, row: 15 },
+    ]);
+
+    const res2 = extractSgrMouseEvents(res1.remainder + ';14M');
+    expect(res2.passthrough).toBe('');
+    expect(res2.remainder).toBe('');
+    expect(res2.events).toEqual([{ kind: 'press', button: 0, col: 5, row: 14 }]);
   });
 });

@@ -7,7 +7,6 @@ import { OpenCodeAdapter } from '../adapters/opencode.js';
 import { ensureDirectories, type AppConfig } from '../config.js';
 import { NativeLedger } from '../ledger.js';
 import { AgentDelegationService, handleMcpHttpRequest } from '../mcp/server.js';
-import { RoutingStore } from '../routing.js';
 import { killAllTrackedChildren } from '../runtime/process.js';
 import { TelemetryHub } from '../runtime/telemetry.js';
 import { TurnRunner } from '../runtime/turnRunner.js';
@@ -19,7 +18,6 @@ import { handleResponses } from './responses.js';
 export interface GatewayRuntime {
   app: Hono;
   cfg: AppConfig;
-  routing: RoutingStore;
   ledger: NativeLedger;
   telemetry: TelemetryHub;
   runner: TurnRunner;
@@ -35,7 +33,6 @@ export interface GatewayRuntime {
 export function createGatewayRuntime(cfg: AppConfig): GatewayRuntime {
   ensureDirectories(cfg);
 
-  const routing = new RoutingStore(cfg.home);
   const ledger = new NativeLedger();
   const telemetry = new TelemetryHub();
   const codex = new CodexAdapter(cfg, ledger, telemetry);
@@ -60,18 +57,18 @@ export function createGatewayRuntime(cfg: AppConfig): GatewayRuntime {
     return inFlightRefresh;
   };
 
-  const runner = new TurnRunner({ cfg, routing, ledger, codex, claude });
+  const runner = new TurnRunner({ cfg, ledger, codex, claude });
   const agents = new AgentDelegationService({ cfg, codex, claude, agy, opencode, telemetry, refreshQuotas });
 
   const app = new Hono();
   app.use('*', securityMiddleware(cfg));
 
-  registerAdminRoutes(app, { cfg, routing, codex, claude, agy, opencode, agents, telemetry, refreshQuotas });
+  registerAdminRoutes(app, { cfg, codex, claude, agy, opencode, agents, telemetry, refreshQuotas });
 
   app.post('/v1/chat/completions', (c) => handleChatCompletions(c, { cfg, runner, telemetry }));
   app.post('/v1/responses', (c) => handleResponses(c, { cfg, ledger, runner, telemetry }));
 
-  // Mode B: Streamable HTTP MCP Delegation Server
+  // Coding Agent: Streamable HTTP MCP Delegation Server
   app.all('/mcp', async (c) => handleMcpHttpRequest(c.req.raw, agents));
 
   // P1-7: Idempotent shutdown Promise so concurrent signal/TUI exits never double-close or truncate cleanup
@@ -80,7 +77,6 @@ export function createGatewayRuntime(cfg: AppConfig): GatewayRuntime {
   return {
     app,
     cfg,
-    routing,
     ledger,
     telemetry,
     runner,

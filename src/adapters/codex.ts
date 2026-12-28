@@ -3,8 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { promisify } from 'node:util';
-import type { AppConfig } from '../config.js';
-import { isSameDir } from '../config.js';
+import { isSameDir, VERSION, type AppConfig } from '../config.js';
 import {
   extractSystemPrompt,
   extractTrailingToolResults,
@@ -425,7 +424,7 @@ export class CodexAdapter {
 
     try {
       await this.rpcRequest('initialize', {
-        clientInfo: { name: 'llmpipe', version: '2.0.0' },
+        clientInfo: { name: 'llmpipe', version: VERSION },
         capabilities: { experimentalApi: true },
       });
       this.sendRaw({ jsonrpc: '2.0', method: 'initialized', params: {} });

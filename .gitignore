@@ -1,7 +1,5 @@
 node_modules/
 dist/
-target/
-docs/
 .DS_Store
 *.log
 *.tmp

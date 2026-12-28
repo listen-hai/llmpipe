@@ -1,35 +1,32 @@
-# llmpipe v2
+# llmpipe
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-**Local TypeScript SDK & ACP gateway for your personal Codex, Claude Code, and Antigravity logins** — with native OpenAI Chat Completions, OpenAI Responses API, Streamable HTTP MCP agent delegation, normalized quota telemetry, and a lazy-loaded Ink TUI.
-
-> Looking for the archived v0.1.0 Rust + SwiftUI menu bar app? See the [`v0.1-legacy`](https://github.com/listen-hai/llmpipe/tree/v0.1-legacy) branch.
+**Local TypeScript SDK & ACP gateway for your personal Codex, Claude Code, Antigravity, and OpenCode logins** — exposing native OpenAI Chat Completions, OpenAI Responses API, Streamable HTTP MCP coding agent delegation, normalized quota & token cost monitoring, and a lazy-loaded Ink TUI (English / 中文).
 
 ---
 
-## Why v2?
+## Supported Backends & Access
 
-v1 wrapped CLIs by flattening multi-turn tool histories into plain text and injecting XML `<tool_call>` prompts — degrading reasoning, breaking native tool schemas, and wasting prompt cache.
+`llmpipe` communicates strictly through **official SDKs and native protocols** — zero monkey patches, zero OAuth token extraction, and zero XML prompt-wrapping hacks:
 
-**v2 talks strictly to official SDKs and native protocols** (zero patches, zero token extraction, zero XML tool hacks):
-
-| Backend | Mode A — Model API<br>`/v1/chat/completions` & `/v1/responses` | Mode B — Native Agent<br>`/mcp` & `/v1/agents/run` | Underlying Official Protocol / SDK |
+| Backend | OpenAI Model API<br>`/v1/chat/completions` & `/v1/responses` | Coding Agent Delegation<br>`/mcp` & `/v1/agents/run` | Official Protocol / SDK |
 | --- | --- | --- | --- |
-| **Codex** (`codex/*`) | **Primary** (`isolatedDynamicTools`, `dynamicTools`, `thread/inject_items`, native `outputSchema`, images) | **Full Agent** (`thread/start`, `thread/resume`, per-turn `sandboxPolicy`) | `codex app-server` (JSON-RPC) |
-| **Claude** (`claude/*`) | **Supported** (in-process raw JSON Schema MCP server, parallel `toolu_*` calls, base64 images & PDFs) | **Full Agent** (full `claude_code` preset, native tools, session resume) | `@anthropic-ai/claude-agent-sdk` |
-| **Antigravity** (`agy/*`) | Disabled by design (no stripped raw-model proxy; see [COMPLIANCE.md](COMPLIANCE.md)) | **Full Agent** (persistent `agy acp`, model/effort switching, workspace-scoped permissions) | `agy acp` + `@agentclientprotocol/sdk` |
-| **OpenCode** (`opencode/*`) | Disabled by design (use Mode B native ACP agent) | **Full Agent** (persistent `opencode acp`, `plan`/`build` modes, all configured OpenCode providers) | `opencode acp` + `@agentclientprotocol/sdk` |
+| **Codex** (`codex/*`) | **Full** (`isolatedDynamicTools`, `dynamicTools`, `thread/inject_items`, native `outputSchema`, images) | **Full** (`thread/start`, `thread/resume`, per-turn `sandboxPolicy`) | `codex app-server` (JSON-RPC) |
+| **Claude** (`claude/*`) | **Full** (in-process raw JSON Schema MCP server, parallel `toolu_*` calls, base64 images & PDFs) | **Full** (full `claude_code` preset, native tools, session resume) | `@anthropic-ai/claude-agent-sdk` |
+| **Antigravity** (`agy/*`) | Not exposed by design (see [COMPLIANCE.md](COMPLIANCE.md)) | **Full** (persistent `agy acp`, model/effort switching, workspace-scoped permissions) | `agy acp` + `@agentclientprotocol/sdk` |
+| **OpenCode** (`opencode/*`) | Not exposed by design (ACP coding agent only) | **Full** (persistent `opencode acp`, ask-by-default permissions, all configured OpenCode providers) | `opencode acp` + `@agentclientprotocol/sdk` |
 
 ---
 
 ## Prerequisites
 
 - **Node.js >= 22** (Bun 1.3+ also works for running)
-- Sign in to whichever official CLIs you already use (no OAuth token extraction — `llmpipe` reuses your existing local logins directly):
+- Sign in to whichever official CLIs you already use (`llmpipe` reuses your existing local logins directly — never extracts OAuth tokens):
   - `codex login`
   - `claude`
   - `agy login`
+  - `opencode` (optional; reuses your configured providers)
 
 ---
 
@@ -63,13 +60,13 @@ pnpm link --global
 ## Quick Start
 
 ```bash
-# 1. Start the gateway with the interactive live Ink TUI (Mode A works immediately with zero config!)
+# 1. Start the gateway with the interactive live Ink TUI (Model API works immediately with zero config)
 llmpipe serve --tui
 
-# 2. Optional: 20-second interactive setup for Mode B allowed workspaces & defaults
+# 2. Optional: interactive setup for Coding Agent allowed workspaces & defaults
 llmpipe init
 
-# 3. Hot-add or remove Mode B workspaces at runtime (no gateway restart needed!)
+# 3. Hot-add or remove Coding Agent workspaces at runtime (no gateway restart needed)
 llmpipe workspace add ~/Workspace/my-repo
 llmpipe workspace list
 
@@ -80,10 +77,10 @@ llmpipe tui
 
 ### Interactive TUI (`llmpipe tui` / `llmpipe serve --tui`)
 
-Lazy-loaded via dynamic `import()` so headless `llmpipe serve` pays **0ms startup and 0MB RAM** for React/Ink:
-- **`[1] Monitor`**: Live 5-hour & weekly quota bars for Codex, Claude, and Agy + real-time scrolling traffic log (`↑↓` + `Enter` detail drawer, `[f]` filter, `[r]` refresh, `[c]` clear).
-- **`[2] Models & Routing`**: Advertised models, aliases, fallback chains, and active workspace/security settings.
-- **`[3] Connect`**: Clean URL & token summary plus a compact endpoints & capabilities table (`[y]` copy Base URL, `[t]` copy Mode B token, `[s]` toggle mask).
+Lazy-loaded via dynamic `import()` so headless `llmpipe serve` pays **0ms startup and 0MB RAM** for React/Ink. Supports **English & 中文** (`[l]` or click `[EN/中文]`, auto-detected from `LANG`) plus full keyboard and mouse clicks/wheel (hold `Option`/`Shift` to drag-select text):
+- **`[1] Monitor`**: Live 5-hour & weekly quota bars + real-time scrolling traffic log with token counts and **estimated equivalent API cost** (click or `↑↓`/`wheel` + `Enter` detail drawer, click or `[f]` filter, `[r]` refresh, `[c]` clear).
+- **`[2] Models & Access`**: Per-backend access matrix (`API+Agent` vs `Agent`), allowed workspace allowlist, YOLO status, and advertised Model API models.
+- **`[3] Connect`**: Compact URL & token summary plus an endpoints & access table (click or `[y]` copy Base URL, `[t]` copy Agent token, `[s]` toggle mask).
 
 ---
 
@@ -91,11 +88,11 @@ Lazy-loaded via dynamic `import()` so headless `llmpipe serve` pays **0ms startu
 
 All endpoints bind strictly to `127.0.0.1:42069` (loopback only, Host + Origin CSRF guard, `Content-Type: application/json` required on writes).
 
-### Mode A — OpenAI-Compatible Model APIs
+### OpenAI-Compatible Model API
 
-- **`POST /v1/chat/completions`**: Streaming & non-streaming, native parallel function calling, reasoning deltas (`reasoning_content`), `response_format: { type: "json_schema" }` (Codex), multimodal base64 images & PDFs (Claude & Codex), `Idempotency-Key` replay, alias & fallback chains.
+- **`POST /v1/chat/completions`**: Streaming & non-streaming, native parallel function calling, reasoning deltas (`reasoning_content`), `response_format: { type: "json_schema" }` (Codex), multimodal base64 images & PDFs (Claude & Codex), `Idempotency-Key` replay.
 - **`POST /v1/responses`**: OpenAI Responses API with `previous_response_id` state continuation, monotonic `sequence_number` SSE, native `function_call` / `function_call_output`, `text.format: { type: "json_schema" }` (Codex), and `input_image` / `input_file`.
-- **`GET /v1/models`**: Lists advertised Mode A models and configured aliases.
+- **`GET /v1/models`**: Lists available OpenAI Model API models.
 
 ```bash
 curl http://127.0.0.1:42069/v1/responses \
@@ -107,23 +104,22 @@ curl http://127.0.0.1:42069/v1/responses \
   }'
 ```
 
-### Mode B — Native Coding Agent Delegation (`/mcp` & `/v1/agents/*`)
+### Native Coding Agent Delegation (`/mcp` & `/v1/agents/*`)
 
 Always protected by Bearer auth (`~/.llmpipe/agent-token`, mode `0600`, or `LLMPIPE_TOKEN`) and explicit directory allowlisting (`LLMPIPE_ALLOWED_WORKSPACES`).
 
 - **MCP Streamable HTTP (`POST /mcp`)** exposes:
-  - `agent_run` — synchronous native coding agent turn (`backend: "codex" | "claude" | "agy"`, `permission_mode: "read-only" | "workspace-write" | "yolo"`)
+  - `agent_run` — synchronous native coding agent turn (`backend: "codex" | "claude" | "agy" | "opencode"`, `permission_mode: "read-only" | "workspace-write" | "yolo"`)
   - `agent_start` / `agent_result` / `agent_cancel` / `agent_list` — non-blocking background runs for long tasks
-  - `gateway_quotas` — read-only normalized remaining quotas across all 3 backends so agents can inspect usage directly
+  - `gateway_quotas` — read-only normalized remaining quotas & estimated spend summary
 - **REST mirror**: `POST /v1/agents/run`, `POST /v1/agents/cancel`, `GET /v1/agents`
 
-### Telemetry, Quotas & Routing APIs
+### Monitoring & Quota APIs
 
-- **`GET /v1/quotas`** (`?refresh=1` optional) / **`llmpipe quotas`** — unified normalized 5h & weekly quota windows across Codex, Claude, and Agy
-- **`GET /v1/logs?limit=100`** / **`DELETE /v1/logs`** — metadata-only ring buffer (never stores prompt/response bodies)
+- **`GET /v1/quotas`** (`?refresh=1` optional) / **`llmpipe quotas`** — unified normalized 5h & weekly quota windows + token/spend summary
+- **`GET /v1/logs?limit=100`** / **`DELETE /v1/logs`** — metadata-only ring buffer with token & estimated cost breakdown (never stores prompt/response bodies)
 - **`GET /v1/events/stream`** — real-time SSE stream (`snapshot`, `request`, `quota`, `status`, `logs_cleared`)
 - **`GET /status`** / **`POST /status/refresh`**
-- **`GET /routing`** / **`PUT /routing`** — atomic alias & fallback chain updates persisted to `~/.llmpipe/routing.json`
 
 ---
 
@@ -134,19 +130,20 @@ Settings follow the precedence: **Environment Variables > `~/.llmpipe/config.jso
 | Environment Variable | Default | Description |
 | --- | --- | --- |
 | `LLMPIPE_PORT` | `42069` | Loopback listen port (`127.0.0.1` only) |
-| `LLMPIPE_HOME` | `~/.llmpipe` | All gateway state (`config.json`, `routing.json`, `agent-token`, `cwd/`) |
-| `LLMPIPE_MODEL` | `codex/gpt-6.2-sol` | Default Mode A model |
-| `LLMPIPE_TOKEN` | *(unset)* | Optional Bearer token protecting all endpoints (Mode B always uses `agent-token` if unset) |
-| `LLMPIPE_ALLOWED_WORKSPACES` | *(empty)* | Comma-separated absolute roots for Mode B (or `*` for any directory) |
-| `LLMPIPE_ALLOW_YOLO` | `0` | Set `1` to opt into Mode B `permission_mode="yolo"` |
-| `LLMPIPE_MCP_SERVER_NAME` | `llmpipe` | Internal MCP tool prefix for Claude Mode A (`mcp__<name>__*`) |
-| `LLMPIPE_DISABLE_CLAUDE_MODE_A` | `0` | Set `1` to keep Claude in Mode B only |
+| `LLMPIPE_HOME` | `~/.llmpipe` | All gateway state (`config.json`, `agent-token`, `cwd/`) |
+| `LLMPIPE_LANG` | *(auto)* | TUI language (`en` or `zh`; auto-detected from `LANG`) |
+| `LLMPIPE_MODEL` | `codex/gpt-6.2-sol` | Default OpenAI Model API model |
+| `LLMPIPE_TOKEN` | *(unset)* | Optional Bearer token protecting all endpoints (Coding Agent always uses `agent-token` if unset) |
+| `LLMPIPE_ALLOWED_WORKSPACES` | *(empty)* | Comma-separated absolute roots for Coding Agent (or `*` for any directory) |
+| `LLMPIPE_ALLOW_YOLO` | `0` | Set `1` to opt into Coding Agent `permission_mode="yolo"` |
+| `LLMPIPE_MCP_SERVER_NAME` | `llmpipe` | Internal MCP tool prefix for Claude Model API (`mcp__<name>__*`) |
+| `LLMPIPE_DISABLE_CLAUDE_MODE_A` | `0` | Set `1` to keep Claude as Coding Agent only |
 
 ---
 
 ## Clean Uninstall (Zero Residue)
 
-Everything `llmpipe` creates lives inside `~/.llmpipe/` (plus `~/.local/bin/llmpipe` if installed via `install.sh`). Your `~/.codex`, `~/.claude`, and Antigravity logins are never modified.
+Everything `llmpipe` creates lives inside `~/.llmpipe/` (plus `~/.local/bin/llmpipe` if installed via `install.sh`). Your `~/.codex`, `~/.claude`, Antigravity, and OpenCode logins are never modified.
 
 ```bash
 # Built-in CLI uninstaller
@@ -155,6 +152,19 @@ llmpipe uninstall
 # Or via the install script
 curl -fsSL https://raw.githubusercontent.com/listen-hai/llmpipe/main/scripts/install.sh | bash -s -- --uninstall
 ```
+
+---
+
+## Contributing
+
+Contributions are welcome! To develop locally:
+
+```bash
+pnpm install
+pnpm typecheck && pnpm build && pnpm test
+```
+
+Adding a new ACP-compatible coding agent backend is straightforward — subclass `AcpAdapter` in `src/adapters/acp.ts` (see `src/adapters/agy.ts` and `src/adapters/opencode.ts` as minimal examples). Please keep all backends strictly on official SDKs / protocols (see [COMPLIANCE.md](COMPLIANCE.md)).
 
 ---
 

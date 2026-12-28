@@ -7,13 +7,11 @@ import type { CodexAdapter } from '../adapters/codex.js';
 import type { OpenCodeAdapter } from '../adapters/opencode.js';
 import { reloadRuntimePolicy, VERSION, type AppConfig } from '../config.js';
 import type { AgentDelegationService } from '../mcp/server.js';
-import type { RoutingStore } from '../routing.js';
 import type { TelemetryHub } from '../runtime/telemetry.js';
 import { GatewayError } from '../types.js';
 
 export interface AdminDeps {
   cfg: AppConfig;
-  routing: RoutingStore;
   codex: CodexAdapter;
   claude: ClaudeAdapter;
   agy: AgyAdapter;
@@ -42,12 +40,11 @@ const AgentCancelBodySchema = z.object({
 export function registerAdminRoutes(app: Hono, deps: AdminDeps): void {
   app.get('/healthz', (c) => c.text('ok'));
 
-  // `/v1/models` advertises Mode A chat-completion models (codex + claude); Mode B agy models are on `/status`
+  // `/v1/models` advertises OpenAI Model API models (codex + claude)
   app.get('/v1/models', (c) => {
     const models = [...deps.codex.getModels(), ...deps.claude.getModels()].filter((m) =>
       m.modes.includes('model'),
     );
-    const aliases = deps.routing.get().aliases;
     const now = Math.floor(Date.now() / 1000);
     const data: Array<Record<string, unknown>> = models.map((m) => ({
       id: m.id,
@@ -58,22 +55,14 @@ export function registerAdminRoutes(app: Hono, deps: AdminDeps): void {
       llmpipe_modes: m.modes,
     }));
 
-    for (const [alias, target] of Object.entries(aliases)) {
-      const resolved = deps.routing.resolve(target);
-      data.push({
-        id: alias,
-        object: 'model',
-        created: now,
-        owned_by: `alias:${target}`,
-        llmpipe_modes: resolved.backend === 'agy' || resolved.backend === 'opencode' ? ['agent'] : ['model'],
-      });
-    }
-
     return c.json({ object: 'list', data });
   });
 
-  const buildStatusPayload = () => {
-    reloadRuntimePolicy(deps.cfg);
+  const buildStatusPayload = (notifyOnReload = true) => {
+    const reloaded = reloadRuntimePolicy(deps.cfg);
+    if (reloaded && notifyOnReload) {
+      deps.telemetry.notifyStatusChanged();
+    }
     const backends = {
       codex: deps.codex.getStatus(),
       claude: deps.claude.getStatus(),
@@ -93,15 +82,14 @@ export function registerAdminRoutes(app: Hono, deps: AdminDeps): void {
       summary: deps.telemetry.getSummary(),
       quotas: deps.telemetry.buildNormalizedQuotas(backends),
       backends,
-      routing: deps.routing.get(),
     };
   };
 
-  app.get('/status', (c) => c.json(buildStatusPayload()));
+  app.get('/status', (c) => c.json(buildStatusPayload(true)));
 
   app.post('/status/refresh', async (c) => {
     await deps.refreshQuotas();
-    const payload = buildStatusPayload();
+    const payload = buildStatusPayload(true);
     return c.json({ ok: true, backends: payload.backends, quotas: payload.quotas });
   });
 
@@ -141,7 +129,7 @@ export function registerAdminRoutes(app: Hono, deps: AdminDeps): void {
     return c.json({ ok: true });
   });
 
-  // P1-4: Subscribe BEFORE taking snapshot, capture signal eagerly, bound queue at 256, zero per-loop listeners!
+  // Subscribe BEFORE taking snapshot, capture signal eagerly, bound queue at 256, zero per-loop listeners
   app.get('/v1/events/stream', (c) => {
     const signal = c.req.raw.signal;
     return streamSSE(c, async (stream) => {
@@ -184,12 +172,13 @@ export function registerAdminRoutes(app: Hono, deps: AdminDeps): void {
         } else if (ev.type === 'logs_cleared') {
           push('logs_cleared', { ts: ev.ts, summary: deps.telemetry.getSummary() });
         } else if (ev.type === 'quota' || ev.type === 'status') {
-          const snap = buildStatusPayload();
+          const snap = buildStatusPayload(false);
           push(ev.type, {
             backends: snap.backends,
             quotas: snap.quotas,
-            routing: snap.routing,
             summary: snap.summary,
+            allowed_workspaces: snap.allowed_workspaces,
+            allow_yolo: snap.allow_yolo,
           });
         }
       });
@@ -198,7 +187,7 @@ export function registerAdminRoutes(app: Hono, deps: AdminDeps): void {
       queue.unshift({
         event: 'snapshot',
         data: JSON.stringify({
-          status: buildStatusPayload(),
+          status: buildStatusPayload(false),
           logs: deps.telemetry.getLogs(100),
         }),
       });
@@ -227,22 +216,7 @@ export function registerAdminRoutes(app: Hono, deps: AdminDeps): void {
     });
   });
 
-  app.get('/routing', (c) => c.json(deps.routing.get()));
-
-  app.put('/routing', async (c) => {
-    try {
-      const body = await c.req.json();
-      const updated = deps.routing.update(body);
-      deps.telemetry.notifyStatusChanged();
-      return c.json(updated);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const status = err instanceof GatewayError ? err.status : 400;
-      return c.json({ error: { message: msg, code: 'invalid_routing' } }, status as 400);
-    }
-  });
-
-  // Mode B REST mirror alongside `/mcp`
+  // Coding Agent REST mirror alongside `/mcp`
   app.get('/v1/agents', (c) => c.json({ sessions: deps.agents.listSessions() }));
 
   app.post('/v1/agents/run', async (c) => {
@@ -267,7 +241,7 @@ export function registerAdminRoutes(app: Hono, deps: AdminDeps): void {
       if (err instanceof GatewayError) {
         return c.json(
           { error: { message: err.message, code: err.code } },
-          err.status as 400 | 401 | 403 | 409 | 500 | 501 | 502 | 504,
+          err.status as 400 | 401 | 403 | 404 | 409 | 500 | 501 | 502 | 504,
         );
       }
       if (err instanceof z.ZodError || err instanceof SyntaxError) {

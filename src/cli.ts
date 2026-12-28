@@ -14,23 +14,24 @@ Usage:
   llmpipe serve [--tui]  Start the local HTTP/MCP gateway on 127.0.0.1:<port> (default 42069)
   llmpipe tui [--url U]  Attach interactive Ink TUI monitor to a running gateway
   llmpipe init           Interactive 20-second setup (writes ~/.llmpipe/config.json)
-  llmpipe workspace ...  Hot-manage Mode B allowed workspaces (list | add <dir|*> | remove <dir|*> | clear)
+  llmpipe workspace ...  Hot-manage Coding Agent workspaces (list | add <dir|*> | remove <dir|*> | clear)
   llmpipe status         Query the running gateway's /status endpoint
-  llmpipe quotas         Query normalized quota windows across codex, claude, and agy
-  llmpipe models         List advertised models from the running gateway
-  llmpipe doctor         Probe local codex, claude, and agy binaries & credentials directly
+  llmpipe quotas         Query normalized quotas & estimated spend across backends
+  llmpipe models         List advertised OpenAI Model API models
+  llmpipe doctor         Probe local codex, claude, agy, and opencode binaries & logins directly
   llmpipe uninstall      Remove all llmpipe files cleanly (never touches ~/.codex or ~/.claude)
   llmpipe --version      Print version
 
 Key Environment Variables (override ~/.llmpipe/config.json):
   LLMPIPE_PORT=42069                      Loopback bind port
   LLMPIPE_HOME=~/.llmpipe                 Gateway state & config root
+  LLMPIPE_LANG=en|zh                      TUI display language (auto-detected from LANG)
   LLMPIPE_TOKEN=<secret>                  Optional Bearer auth token for all endpoints
-  LLMPIPE_MODEL=codex/gpt-6.2-sol         Default model
-  LLMPIPE_ALLOWED_WORKSPACES=/path1,...   Allowlisted roots for Mode B (or "*" for any directory)
-  LLMPIPE_ALLOW_YOLO=1                    Opt-in to enable Mode B permission_mode="yolo"
-  LLMPIPE_MCP_SERVER_NAME=llmpipe         MCP server prefix for Claude Mode A tools (default: llmpipe)
-  LLMPIPE_DISABLE_CLAUDE_MODE_A=1         Disable Claude Mode A (keep Claude in Mode B only)
+  LLMPIPE_MODEL=codex/gpt-6.2-sol         Default Model API model
+  LLMPIPE_ALLOWED_WORKSPACES=/path1,...   Allowlisted roots for Coding Agent (or "*" for any directory)
+  LLMPIPE_ALLOW_YOLO=1                    Opt-in to enable Coding Agent permission_mode="yolo"
+  LLMPIPE_MCP_SERVER_NAME=llmpipe         Internal MCP tool prefix for Claude Model API (default: llmpipe)
+  LLMPIPE_DISABLE_CLAUDE_MODE_A=1         Disable Claude Model API (keep Claude as Coding Agent only)
 `);
 }
 
@@ -96,8 +97,8 @@ async function runInitWizard(): Promise<void> {
           ? '~/Workspace'
           : '';
     const wsPrompt = defaultWs
-      ? `Mode B allowed workspace roots (comma-separated, "*" for any, "none" to disable) [${defaultWs}]: `
-      : `Mode B allowed workspace roots (comma-separated, "*" for any, Enter to disable): `;
+      ? `Coding Agent allowed workspace roots (comma-separated, "*" for any, "none" to disable) [${defaultWs}]: `
+      : `Coding Agent allowed workspace roots (comma-separated, "*" for any, Enter to disable): `;
     const wsAns = (await rl.question(wsPrompt)).trim();
     let allowedWorkspaces: string[];
     if (!wsAns) {
@@ -121,7 +122,7 @@ async function runInitWizard(): Promise<void> {
     let allowYolo = false;
     if (allowedWorkspaces.length > 0) {
       const yoloDefault = existing.allowYolo ? 'Y/n' : 'y/N';
-      const yoloAns = (await rl.question(`Allow opt-in Mode B "yolo" permission mode? (${yoloDefault}): `)).trim().toLowerCase();
+      const yoloAns = (await rl.question(`Allow opt-in Coding Agent "yolo" permission mode? (${yoloDefault}): `)).trim().toLowerCase();
       allowYolo = yoloAns === '' ? Boolean(existing.allowYolo) : yoloAns === 'y' || yoloAns === 'yes';
     }
 
@@ -129,7 +130,7 @@ async function runInitWizard(): Promise<void> {
       existing.defaultModel ||
       runtime.codex.getModels()[0]?.id ||
       (claudeSt.loggedIn ? 'claude/sonnet' : 'codex/gpt-6.2-sol');
-    const modelAns = (await rl.question(`Default Mode A model [${suggestedModel}]: `)).trim();
+    const modelAns = (await rl.question(`Default Model API model [${suggestedModel}]: `)).trim();
     const defaultModel = modelAns || suggestedModel;
 
     const currentPort = existing.port ?? 42069;
@@ -147,7 +148,7 @@ async function runInitWizard(): Promise<void> {
     });
 
     console.log(`\n✓ Saved configuration to ${savedPath} (mode 0600)`);
-    console.log(`✓ Mode B Bearer token: ${path.join(cfg.home, 'agent-token')} (mode 0600)`);
+    console.log(`✓ Coding Agent Bearer token: ${path.join(cfg.home, 'agent-token')} (mode 0600)`);
     console.log(`\nNext step:\n  llmpipe serve --tui\n`);
   } finally {
     rl.close();
@@ -257,11 +258,30 @@ async function runUninstall(autoYes: boolean): Promise<void> {
   console.log('\n✓ llmpipe has been cleanly removed.\n');
 }
 
+function canonicalWorkspacePath(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === '*') return '*';
+  const abs = expandHome(trimmed);
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
 function runWorkspaceCommand(subArgs: string[]): void {
   const cfg = loadConfig();
   const action = subArgs[0] || 'list';
   const { config: existing } = loadUserConfig(cfg.home);
   const current = [...(existing.allowedWorkspaces ?? [])];
+
+  const printReloadNote = () => {
+    if (cfg.allowedWorkspacesFromEnv) {
+      console.log('Note: LLMPIPE_ALLOWED_WORKSPACES is currently set in env and overrides config.json.');
+    } else {
+      console.log('Takes effect immediately on running gateways (no restart needed).');
+    }
+  };
 
   if (action === 'list' || action === 'ls') {
     if (cfg.allowedWorkspacesFromEnv) {
@@ -270,7 +290,7 @@ function runWorkspaceCommand(subArgs: string[]): void {
       if (cfg.allowedWorkspaces.length === 0) console.log('  (none)');
       console.log(`\nSaved in ${cfg.configPath}:`);
     } else {
-      console.log(`Allowed Mode B workspaces (${cfg.configPath}):`);
+      console.log(`Allowed Coding Agent workspaces (${cfg.configPath}):`);
     }
     if (current.length === 0) {
       console.log('  (none)');
@@ -295,18 +315,15 @@ function runWorkspaceCommand(subArgs: string[]): void {
       }
       normalized = fs.realpathSync(abs);
     }
-    if (!current.includes(normalized)) {
+    const alreadyExists = current.some((w) => canonicalWorkspacePath(w) === normalized);
+    if (!alreadyExists) {
       current.push(normalized);
       saveUserConfig(cfg.home, { ...existing, allowedWorkspaces: current });
       console.log(`✓ Added workspace: ${normalized}`);
     } else {
       console.log(`- Already allowed: ${normalized}`);
     }
-    if (cfg.allowedWorkspacesFromEnv) {
-      console.log('Note: LLMPIPE_ALLOWED_WORKSPACES is currently set in env and overrides config.json.');
-    } else {
-      console.log('Takes effect immediately on running gateways (no restart needed).');
-    }
+    printReloadNote();
     return;
   }
 
@@ -315,29 +332,22 @@ function runWorkspaceCommand(subArgs: string[]): void {
     if (!rawTarget) {
       throw new Error('Usage: llmpipe workspace remove <path | "*">');
     }
-    const targetAbs = rawTarget === '*' ? '*' : expandHome(rawTarget);
-    let targetReal = targetAbs;
-    if (rawTarget !== '*') {
-      try {
-        targetReal = fs.realpathSync(targetAbs);
-      } catch {
-        // allow removing paths that were already deleted from disk
-      }
-    }
-    const next = current.filter((w) => w !== rawTarget && w !== targetAbs && w !== targetReal);
+    const targetCanonical = canonicalWorkspacePath(rawTarget);
+    const next = current.filter((w) => w.trim() !== rawTarget && canonicalWorkspacePath(w) !== targetCanonical);
     if (next.length === current.length) {
       console.log(`- Not in allowlist: ${rawTarget}`);
       return;
     }
     saveUserConfig(cfg.home, { ...existing, allowedWorkspaces: next });
-    console.log(`✓ Removed workspace: ${targetReal}`);
-    console.log('Takes effect immediately on running gateways (no restart needed).');
+    console.log(`✓ Removed workspace: ${targetCanonical}`);
+    printReloadNote();
     return;
   }
 
   if (action === 'clear') {
     saveUserConfig(cfg.home, { ...existing, allowedWorkspaces: [] });
-    console.log('✓ Cleared all saved Mode B workspaces (takes effect immediately).');
+    console.log('✓ Cleared all saved Coding Agent workspaces.');
+    printReloadNote();
     return;
   }
 
@@ -409,21 +419,21 @@ async function main(): Promise<void> {
 
     console.log(`[llmpipe] v${VERSION} listening on http://${cfg.host}:${cfg.port}`);
     console.log(
-      `[llmpipe] Mode A (OpenAI): http://${cfg.host}:${cfg.port}/v1/chat/completions  &  /v1/responses`,
+      `[llmpipe] Model API:    http://${cfg.host}:${cfg.port}/v1/chat/completions  &  /v1/responses`,
     );
     console.log(
-      `[llmpipe] Mode B (MCP):    http://${cfg.host}:${cfg.port}/mcp (allowed workspaces: ${
+      `[llmpipe] Coding Agent: http://${cfg.host}:${cfg.port}/mcp (allowed workspaces: ${
         cfg.allowedWorkspaces.length > 0 ? cfg.allowedWorkspaces.join(', ') : 'none configured'
       }, yolo: ${cfg.allowYolo ? 'ENABLED' : 'disabled'})`,
     );
     console.log(
-      `[llmpipe] Telemetry:       http://${cfg.host}:${cfg.port}/v1/quotas  &  /v1/events/stream  (run 'llmpipe tui' to monitor)`,
+      `[llmpipe] Monitor API:  http://${cfg.host}:${cfg.port}/v1/quotas  &  /v1/events/stream  (run 'llmpipe tui' to monitor)`,
     );
     if (!cfg.hasConfigFile && cfg.allowedWorkspaces.length === 0) {
-      console.log(`[llmpipe] Tip: run 'llmpipe init' to configure Mode B workspaces and defaults.`);
+      console.log(`[llmpipe] Tip: run 'llmpipe init' to configure Coding Agent workspaces and defaults.`);
     }
     if (!cfg.token) {
-      console.log(`[llmpipe] Mode B Bearer token stored at: ${cfg.home}/agent-token (mode 0600)`);
+      console.log(`[llmpipe] Agent Bearer token stored at: ${cfg.home}/agent-token (mode 0600)`);
     }
     for (const st of [
       runtime.codex.getStatus(),
@@ -431,8 +441,16 @@ async function main(): Promise<void> {
       runtime.agy.getStatus(),
       runtime.opencode.getStatus(),
     ]) {
+      const access =
+        st.modeAEnabled && st.modeBEnabled
+          ? 'api+agent'
+          : st.modeBEnabled
+            ? 'agent-only'
+            : st.modeAEnabled
+              ? 'api-only'
+              : 'off';
       console.log(
-        `[llmpipe] backend=${st.backend} installed=${st.installed} loggedIn=${st.loggedIn} modeA=${st.modeAEnabled} modeB=${st.modeBEnabled} models=${st.modelsCount}${
+        `[llmpipe] backend=${st.backend} installed=${st.installed} loggedIn=${st.loggedIn} access=${access} models=${st.modelsCount}${
           st.version ? ` (${st.version})` : ''
         }`,
       );

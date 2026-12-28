@@ -11,8 +11,7 @@ import {
   type SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import type { AppConfig } from '../config.js';
-import { isSameDir } from '../config.js';
+import { isSameDir, VERSION, type AppConfig } from '../config.js';
 import {
   extractSystemPrompt,
   extractTrailingToolResults,
@@ -768,7 +767,7 @@ export class ClaudeAdapter {
   ) {
     const mcp = createSdkMcpServer({
       name: this.cfg.mcpServerName,
-      version: '2.0.0',
+      version: VERSION,
       alwaysLoad: true,
       timeout: this.cfg.toolWaitTimeoutMs,
       tools: [],

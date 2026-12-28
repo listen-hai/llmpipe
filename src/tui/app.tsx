@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, render, Text, useApp, useInput, useWindowSize } from 'ink';
 import type { NormalizedBackendQuota, NormalizedQuotaWindow, RequestLogEntry } from '../runtime/telemetry.js';
 import type { BackendId } from '../types.js';
@@ -11,6 +11,8 @@ import {
   type AdvertisedModel,
   type GatewayStatusSnapshot,
 } from './client.js';
+import { detectInitialLang, TUI_STRINGS, type TuiStrings, type UiLang } from './i18n.js';
+import { createMouseAwareStdin, type TuiMouseEvent } from './mouse.js';
 
 export interface TuiLaunchOptions {
   baseUrl: string;
@@ -19,9 +21,48 @@ export interface TuiLaunchOptions {
   ownsServer?: boolean;
 }
 
-type TabId = 'monitor' | 'routing' | 'connect';
+interface MouseEventBus {
+  subscribe: (fn: (ev: TuiMouseEvent) => void) => () => void;
+  emit: (ev: TuiMouseEvent) => void;
+}
+
+function createMouseEventBus(): MouseEventBus {
+  const listeners = new Set<(ev: TuiMouseEvent) => void>();
+  return {
+    subscribe: (fn) => {
+      listeners.add(fn);
+      return () => {
+        listeners.delete(fn);
+      };
+    },
+    emit: (ev) => {
+      for (const fn of listeners) fn(ev);
+    },
+  };
+}
+
+type TabId = 'monitor' | 'models' | 'connect';
 type FilterId = 'all' | 'codex' | 'claude' | 'agy' | 'opencode' | 'error';
 const FILTERS: FilterId[] = ['all', 'codex', 'claude', 'agy', 'opencode', 'error'];
+const BACKENDS: BackendId[] = ['codex', 'claude', 'agy', 'opencode'];
+
+/** Visual column width accounting for double-width CJK characters. */
+function displayWidth(str: string): number {
+  let w = 0;
+  for (const ch of str) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (
+      (code >= 0x4e00 && code <= 0x9fff) ||
+      (code >= 0x3000 && code <= 0x303f) ||
+      (code >= 0xff00 && code <= 0xffef)
+    ) {
+      w += 2;
+    } else {
+      w += 1;
+    }
+  }
+  return w;
+}
 
 function formatUptime(sec: number): string {
   const h = Math.floor(sec / 3600);
@@ -38,8 +79,20 @@ function formatDuration(ms: number): string {
 
 function formatTokens(n?: number): string {
   if (n === undefined || n === null) return '-';
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
   if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
   return String(n);
+}
+
+function formatCostUsd(usd?: number, detailed = false): string {
+  if (usd === undefined || usd === null || !Number.isFinite(usd)) return '-';
+  if (usd <= 0) return '$0.00';
+  if (detailed) {
+    if (usd < 0.01) return `~$${usd.toFixed(4)}`;
+    return `~$${usd.toFixed(3)}`;
+  }
+  if (usd < 0.005) return '<$0.01';
+  return `~$${usd.toFixed(2)}`;
 }
 
 function formatTime(iso: string): string {
@@ -91,48 +144,56 @@ function BackendRow({
   backend,
   snapshot,
   quota,
+  t,
 }: {
   backend: BackendId;
   snapshot: GatewayStatusSnapshot;
   quota: NormalizedBackendQuota;
+  t: TuiStrings;
 }) {
   const st = snapshot.backends[backend];
   const dot = !st.installed ? '✕' : st.loggedIn ? '●' : '○';
   const dotColor = !st.installed ? 'red' : st.loggedIn ? 'green' : 'yellow';
-  const modeLabel =
-    st.modeAEnabled && st.modeBEnabled ? 'A+B' : st.modeBEnabled ? 'B-only' : st.modeAEnabled ? 'A-only' : 'off';
+  const accessLabel =
+    st.modeAEnabled && st.modeBEnabled
+      ? t.accessApiAgent
+      : st.modeBEnabled
+        ? t.accessAgentOnly
+        : st.modeAEnabled
+          ? t.accessApiOnly
+          : t.accessOff;
   const versionShort = (st.version || '')
     .replace(/^codex-cli\s+/i, 'v')
     .replace(/\s*\(.*\)$/, '')
     .slice(0, 12);
 
   return (
-    <Box flexDirection="row" flexWrap="wrap">
-      <Box width={12}>
+    <Box flexDirection="row" flexWrap="nowrap">
+      <Box width={12} flexShrink={0}>
         <Text color={dotColor}>{dot} </Text>
         <Text bold>{backend.padEnd(8)}</Text>
       </Box>
-      <Box width={13}>
+      <Box width={13} flexShrink={0}>
         <Text dimColor>{(versionShort || (st.installed ? 'installed' : 'missing')).padEnd(12)}</Text>
       </Box>
-      <Box width={8}>
-        <Text color={modeLabel === 'off' ? 'red' : 'cyan'}>{modeLabel.padEnd(7)}</Text>
+      <Box width={11} flexShrink={0}>
+        <Text color={accessLabel === t.accessOff ? 'red' : 'cyan'}>{accessLabel}</Text>
       </Box>
-      <Box width={14}>
+      <Box width={14} flexShrink={0}>
         <Text dimColor>
           run:{st.running} sus:{st.suspended}
         </Text>
       </Box>
-      <Box flexGrow={1} flexDirection="row" flexWrap="wrap">
+      <Box flexGrow={1} flexDirection="row" flexWrap="nowrap" overflow="hidden">
         {quota.windows.length > 0 ? (
           quota.windows.slice(0, 4).map((w) => <QuotaWindowChip key={w.name} win={w} />)
         ) : (
-          <Text dimColor>
+          <Text dimColor wrap="truncate-end">
             {st.loggedIn
               ? backend === 'opencode'
-                ? `${st.modelsCount} models via opencode acp`
-                : 'no quota telemetry yet'
-              : st.note || 'not logged in'}
+                ? t.modelsViaAcp(st.modelsCount)
+                : t.noQuotaYet
+              : st.note || t.notLoggedIn}
           </Text>
         )}
         {quota.overage ? (
@@ -150,60 +211,29 @@ function maskSecret(secret: string): string {
   return `${secret.slice(0, 4)}••••••${secret.slice(-2)}`;
 }
 
-const ENDPOINT_TABLE: Array<{ method: string; path: string; mode: string; supports: string }> = [
-  {
-    method: 'POST',
-    path: '/v1/chat/completions',
-    mode: 'Mode A',
-    supports: 'codex, claude · stream, tools, reasoning, json_schema(codex), img/pdf',
-  },
-  {
-    method: 'POST',
-    path: '/v1/responses',
-    mode: 'Mode A',
-    supports: 'codex, claude · SSE, previous_response_id, tools, json_schema(codex)',
-  },
-  {
-    method: 'GET ',
-    path: '/v1/models',
-    mode: 'Mode A',
-    supports: 'advertised models & aliases',
-  },
-  {
-    method: 'POST',
-    path: '/mcp',
-    mode: 'Mode B',
-    supports: 'codex, claude, agy, opencode · agent_run/start/result/cancel, gateway_quotas',
-  },
-  {
-    method: 'POST',
-    path: '/v1/agents/run',
-    mode: 'Mode B',
-    supports: 'codex, claude, agy, opencode · REST mirror (read-only / ws-write / yolo)',
-  },
-  {
-    method: 'GET ',
-    path: '/v1/quotas',
-    mode: 'Status',
-    supports: 'normalized 5h/weekly quotas (?refresh=1)',
-  },
-  {
-    method: 'GET ',
-    path: '/v1/logs',
-    mode: 'Status',
-    supports: 'metadata-only request logs (DELETE to clear)',
-  },
-  {
-    method: 'GET ',
-    path: '/v1/events/stream',
-    mode: 'Status',
-    supports: 'real-time SSE (snapshot, request, quota, status)',
-  },
-];
+function buildEndpointTable(t: TuiStrings) {
+  return [
+    { method: 'POST', path: '/v1/chat/completions', access: t.accessModelApi, supports: t.endpointSupports.chat },
+    { method: 'POST', path: '/v1/responses', access: t.accessModelApi, supports: t.endpointSupports.responses },
+    { method: 'GET ', path: '/v1/models', access: t.accessModelApi, supports: t.endpointSupports.models },
+    { method: 'POST', path: '/mcp', access: t.accessCodingAgent, supports: t.endpointSupports.mcp },
+    { method: 'POST', path: '/v1/agents/run', access: t.accessCodingAgent, supports: t.endpointSupports.agentsRun },
+    { method: 'GET ', path: '/v1/quotas', access: t.accessMonitor, supports: t.endpointSupports.quotas },
+    { method: 'GET ', path: '/v1/logs', access: t.accessMonitor, supports: t.endpointSupports.logs },
+    { method: 'GET ', path: '/v1/events/stream', access: t.accessMonitor, supports: t.endpointSupports.events },
+  ];
+}
 
-function GatewayDashboard({ baseUrl, token, agentToken, ownsServer }: TuiLaunchOptions) {
+function GatewayDashboard({
+  baseUrl,
+  token,
+  agentToken,
+  ownsServer,
+  mouseBus,
+}: TuiLaunchOptions & { mouseBus: MouseEventBus }) {
   const { exit } = useApp();
   const { columns, rows } = useWindowSize();
+  const [lang, setLang] = useState<UiLang>(() => detectInitialLang());
   const [tab, setTab] = useState<TabId>('monitor');
   const [connected, setConnected] = useState(false);
   const [connError, setConnError] = useState<string | null>(null);
@@ -217,19 +247,22 @@ function GatewayDashboard({ baseUrl, token, agentToken, ownsServer }: TuiLaunchO
   const [toast, setToast] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
 
+  const t = TUI_STRINGS[lang];
+  const endpointTable = useMemo(() => buildEndpointTable(t), [t]);
+
   const showToast = (msg: string) => {
     setToast(msg);
   };
 
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => setToast(null), 3_000);
-    return () => clearTimeout(t);
+    const timer = setTimeout(() => setToast(null), 3_000);
+    return () => clearTimeout(timer);
   }, [toast]);
 
   useEffect(() => {
-    const t = setInterval(() => setTick((n) => n + 1), 1_000);
-    return () => clearInterval(t);
+    const timer = setInterval(() => setTick((n) => n + 1), 1_000);
+    return () => clearInterval(timer);
   }, []);
 
   useEffect(() => {
@@ -265,9 +298,20 @@ function GatewayDashboard({ baseUrl, token, agentToken, ownsServer }: TuiLaunchO
           setSnapshot((prev) => (prev ? { ...prev, summary } : prev));
           setLogs((prev) => prev.filter((item) => item.state === 'running'));
         },
-        onQuotaOrStatus: (backends, quotas, summary, routing) => {
+        onQuotaOrStatus: (update) => {
           setSnapshot((prev) =>
-            prev ? { ...prev, backends, quotas, summary, ...(routing ? { routing } : {}) } : prev,
+            prev
+              ? {
+                  ...prev,
+                  backends: update.backends,
+                  quotas: update.quotas,
+                  summary: update.summary,
+                  ...(update.allowed_workspaces !== undefined
+                    ? { allowed_workspaces: update.allowed_workspaces }
+                    : {}),
+                  ...(update.allow_yolo !== undefined ? { allow_yolo: update.allow_yolo } : {}),
+                }
+              : prev,
           );
         },
       },
@@ -301,9 +345,21 @@ function GatewayDashboard({ baseUrl, token, agentToken, ownsServer }: TuiLaunchO
       : maskSecret(effectiveAgentToken)
     : '~/.llmpipe/agent-token';
 
+  const toggleLanguage = () => {
+    setLang((prev) => {
+      const next: UiLang = prev === 'en' ? 'zh' : 'en';
+      showToast(TUI_STRINGS[next].toastLangSwitched);
+      return next;
+    });
+  };
+
   useInput((input, key) => {
     if (input === 'q' || (key.ctrl && input === 'c')) {
       exit();
+      return;
+    }
+    if (input === 'l') {
+      toggleLanguage();
       return;
     }
     if (input === '1') {
@@ -311,7 +367,7 @@ function GatewayDashboard({ baseUrl, token, agentToken, ownsServer }: TuiLaunchO
       return;
     }
     if (input === '2') {
-      setTab('routing');
+      setTab('models');
       void fetchGatewayModels(baseUrl, token)
         .then(setModels)
         .catch(() => {});
@@ -322,11 +378,11 @@ function GatewayDashboard({ baseUrl, token, agentToken, ownsServer }: TuiLaunchO
       return;
     }
     if (input === 'r') {
-      showToast('Refreshing backend quotas & models...');
+      showToast(t.toastRefreshing);
       void triggerQuotaRefresh(baseUrl, token)
         .then(() => fetchGatewayModels(baseUrl, token).then(setModels))
-        .then(() => showToast('Quotas & models refreshed'))
-        .catch((err) => showToast(`Refresh failed: ${err instanceof Error ? err.message : String(err)}`));
+        .then(() => showToast(t.toastRefreshed))
+        .catch((err) => showToast(t.toastRefreshFailed(err instanceof Error ? err.message : String(err))));
       return;
     }
 
@@ -347,30 +403,138 @@ function GatewayDashboard({ baseUrl, token, agentToken, ownsServer }: TuiLaunchO
           .then(() => {
             setLogs((prev) => prev.filter((item) => item.state === 'running'));
             setSelectedId(null);
-            showToast('Logs cleared');
+            showToast(t.toastLogsCleared);
           })
-          .catch(() => showToast('Failed to clear logs'));
+          .catch(() => showToast(t.toastClearFailed));
       }
     } else if (tab === 'connect') {
       if (input === 's') {
         setRevealSecret((v) => !v);
       } else if (input === 'y') {
         const ok = copyTextToClipboard(`${baseUrl}/v1`);
-        showToast(ok ? `Copied ${baseUrl}/v1` : 'Clipboard copy unavailable');
+        showToast(ok ? t.toastCopiedUrl(`${baseUrl}/v1`) : t.toastCopyUnavailable);
       } else if (input === 't' && effectiveAgentToken) {
         const ok = copyTextToClipboard(effectiveAgentToken);
-        showToast(ok ? 'Copied Mode B Bearer token' : 'Clipboard copy unavailable');
+        showToast(ok ? t.toastCopiedToken : t.toastCopyUnavailable);
       }
     }
   });
+
+  const listHeight = Math.max(3, rows - (showDetail && selectedEntry ? 22 : 16));
+  const startRow = Math.max(
+    0,
+    Math.min(resolvedIdx - Math.floor(listHeight / 2), Math.max(0, visibleLogs.length - listHeight)),
+  );
+  const windowLogs = visibleLogs.slice(startRow, startRow + listHeight);
+
+  const tab1Label = ` ${t.tabs.monitor} `;
+  const tab2Label = ` ${t.tabs.models} `;
+  const tab3Label = ` ${t.tabs.connect} `;
+  const langBadge = lang === 'en' ? '[EN/中文]' : '[中文/EN]';
+
+  const mouseHandlerRef = useRef<(ev: TuiMouseEvent) => void>(() => {});
+  mouseHandlerRef.current = (ev: TuiMouseEvent) => {
+    if (columns < 55 || rows < 14) return;
+
+    if (ev.kind === 'wheel-up') {
+      if (tab === 'monitor' && visibleLogs.length > 0) {
+        const nextIdx = Math.max(0, resolvedIdx - 1);
+        setSelectedId(visibleLogs[nextIdx]?.id ?? null);
+      }
+      return;
+    }
+    if (ev.kind === 'wheel-down') {
+      if (tab === 'monitor' && visibleLogs.length > 0) {
+        const nextIdx = Math.min(visibleLogs.length - 1, resolvedIdx + 1);
+        setSelectedId(visibleLogs[nextIdx]?.id ?? null);
+      }
+      return;
+    }
+
+    if (ev.kind !== 'press' || ev.button !== 0) return;
+
+    // Top Header Tabs + Language Badge (rows 1..3, right-aligned inside border + paddingX)
+    if (ev.row >= 1 && ev.row <= 3) {
+      const rightEdge = columns - 2;
+      const langW = displayWidth(langBadge);
+      const t3W = displayWidth(tab3Label);
+      const t2W = displayWidth(tab2Label);
+      const t1W = displayWidth(tab1Label);
+
+      const langStart = rightEdge - langW + 1;
+      const t3End = langStart - 2;
+      const t3Start = t3End - t3W + 1;
+      const t2End = t3Start - 2;
+      const t2Start = t2End - t2W + 1;
+      const t1End = t2Start - 2;
+      const t1Start = t1End - t1W + 1;
+
+      if (ev.col >= langStart && ev.col <= rightEdge) {
+        toggleLanguage();
+        return;
+      }
+      if (ev.col >= t3Start && ev.col <= t3End) {
+        setTab('connect');
+        return;
+      }
+      if (ev.col >= t2Start && ev.col <= t2End) {
+        setTab('models');
+        void fetchGatewayModels(baseUrl, token)
+          .then(setModels)
+          .catch(() => {});
+        return;
+      }
+      if (ev.col >= t1Start && ev.col <= t1End) {
+        setTab('monitor');
+        return;
+      }
+      return;
+    }
+
+    if (!snapshot) return;
+
+    if (tab === 'monitor') {
+      if (ev.row === 12 && ev.col >= columns - 22) {
+        setFilterIdx((i) => (i + 1) % FILTERS.length);
+        setSelectedId(null);
+        return;
+      }
+      const rowOffset = ev.row - 13;
+      if (rowOffset >= 0 && rowOffset < windowLogs.length) {
+        const clicked = windowLogs[rowOffset];
+        if (clicked) {
+          if (selectedEntry?.id === clicked.id) {
+            setShowDetail((v) => !v);
+          } else {
+            setSelectedId(clicked.id);
+            setShowDetail(true);
+          }
+        }
+      }
+    } else if (tab === 'connect') {
+      if (ev.row === 5 && ev.col >= columns - 32) {
+        setRevealSecret((v) => !v);
+      } else if (ev.row === 6 && ev.col <= Math.floor(columns / 2)) {
+        const ok = copyTextToClipboard(`${baseUrl}/v1`);
+        showToast(ok ? t.toastCopiedUrl(`${baseUrl}/v1`) : t.toastCopyUnavailable);
+      } else if (ev.row === 7 && ev.col > Math.floor(columns / 2) && effectiveAgentToken) {
+        const ok = copyTextToClipboard(effectiveAgentToken);
+        showToast(ok ? t.toastCopiedToken : t.toastCopyUnavailable);
+      }
+    }
+  };
+
+  useEffect(() => {
+    return mouseBus.subscribe((ev) => mouseHandlerRef.current(ev));
+  }, [mouseBus]);
 
   if (columns < 55 || rows < 14) {
     return (
       <Box flexDirection="column" padding={1}>
         <Text color="yellow" bold>
-          Terminal too small ({columns}x{rows})
+          {t.tooSmallTitle(columns, rows)}
         </Text>
-        <Text dimColor>Resize to at least 55x14 to view llmpipe TUI, or press q to quit.</Text>
+        <Text dimColor>{t.tooSmallHint}</Text>
       </Box>
     );
   }
@@ -379,10 +543,6 @@ function GatewayDashboard({ baseUrl, token, agentToken, ownsServer }: TuiLaunchO
     ? formatUptime(Math.max(0, Math.floor((Date.now() - Date.parse(snapshot.summary.startedAt)) / 1000)))
     : '--:--:--';
   void tick;
-
-  const listHeight = Math.max(3, rows - (showDetail && selectedEntry ? 22 : 16));
-  const startRow = Math.max(0, Math.min(resolvedIdx - Math.floor(listHeight / 2), Math.max(0, visibleLogs.length - listHeight)));
-  const windowLogs = visibleLogs.slice(startRow, startRow + listHeight);
 
   const summary = snapshot?.summary;
   const hitRate =
@@ -394,14 +554,14 @@ function GatewayDashboard({ baseUrl, token, agentToken, ownsServer }: TuiLaunchO
       <Box borderStyle="round" borderColor={connected ? 'cyan' : 'yellow'} paddingX={1} justifyContent="space-between">
         <Box>
           <Text bold color="cyan">
-            llmpipe v2
+            llmpipe
           </Text>
           <Text>  </Text>
           <Text color={connected ? 'green' : 'yellow'}>
             {connected ? '●' : '○'} {baseUrl.replace(/^https?:\/\//, '')}
           </Text>
           <Text dimColor>  up {liveUptime}</Text>
-          {ownsServer ? <Text color="magenta">  [embedded]</Text> : <Text dimColor>  [attached]</Text>}
+          {ownsServer ? <Text color="magenta">  {t.embedded}</Text> : <Text dimColor>  {t.attached}</Text>}
           {snapshot?.allow_yolo ? (
             <Text color="red" bold>
               {' '}
@@ -411,61 +571,63 @@ function GatewayDashboard({ baseUrl, token, agentToken, ownsServer }: TuiLaunchO
         </Box>
         <Box>
           <Text inverse={tab === 'monitor'} color={tab === 'monitor' ? 'cyan' : undefined}>
-            {' '}
-            [1] Monitor{' '}
+            {tab1Label}
           </Text>
           <Text> </Text>
-          <Text inverse={tab === 'routing'} color={tab === 'routing' ? 'cyan' : undefined}>
-            {' '}
-            [2] Models & Routing{' '}
+          <Text inverse={tab === 'models'} color={tab === 'models' ? 'cyan' : undefined}>
+            {tab2Label}
           </Text>
           <Text> </Text>
           <Text inverse={tab === 'connect'} color={tab === 'connect' ? 'cyan' : undefined}>
-            {' '}
-            [3] Connect{' '}
+            {tab3Label}
           </Text>
+          <Text> </Text>
+          <Text dimColor>{langBadge}</Text>
         </Box>
       </Box>
 
       {!snapshot ? (
         <Box flexGrow={1} alignItems="center" justifyContent="center" flexDirection="column">
           <Text color="yellow">
-            {connError ? `Waiting for gateway at ${baseUrl} (${connError})...` : `Connecting to ${baseUrl}...`}
+            {connError ? t.waitingGateway(baseUrl, connError) : t.connectingGateway(baseUrl)}
           </Text>
-          <Text dimColor>Start gateway with `llmpipe serve` or `llmpipe serve --tui`</Text>
+          <Text dimColor>{t.startHint}</Text>
         </Box>
       ) : tab === 'monitor' ? (
         <Box flexDirection="column" flexGrow={1}>
           {/* Backends & Quotas */}
           <Box flexDirection="column" borderStyle="single" borderColor="gray" paddingX={1}>
             <Text bold color="white">
-              BACKENDS & QUOTAS
+              {t.backendsQuotas}
             </Text>
-            <BackendRow backend="codex" snapshot={snapshot} quota={snapshot.quotas.codex} />
-            <BackendRow backend="claude" snapshot={snapshot} quota={snapshot.quotas.claude} />
-            <BackendRow backend="agy" snapshot={snapshot} quota={snapshot.quotas.agy} />
-            <BackendRow backend="opencode" snapshot={snapshot} quota={snapshot.quotas.opencode} />
+            {BACKENDS.map((b) => (
+              <BackendRow key={b} backend={b} snapshot={snapshot} quota={snapshot.quotas[b]} t={t} />
+            ))}
           </Box>
 
-          {/* Live Traffic */}
+          {/* Live Traffic + Token & Estimated Spend Summary */}
           <Box flexDirection="column" borderStyle="single" borderColor="gray" paddingX={1} flexGrow={1}>
             <Box justifyContent="space-between">
               <Text bold>
-                LIVE TRAFFIC{' '}
+                {t.liveTraffic}{' '}
                 <Text dimColor>
                   ({summary?.totalRequests ?? 0} req · {summary?.inFlightRequests ?? 0} active · {hitRate}% live ·{' '}
                   {summary?.errorRequests ?? 0} err · in:{formatTokens(summary?.totalPromptTokens)} out:
-                  {formatTokens(summary?.totalCompletionTokens)})
+                  {formatTokens(summary?.totalCompletionTokens)} ·{' '}
                 </Text>
+                <Text color="green">
+                  {formatCostUsd(summary?.totalEstimatedCostUsd ?? 0)} {t.estApiValue}
+                </Text>
+                <Text dimColor>)</Text>
               </Text>
-              <Text color="cyan">[Filter: {activeFilter}]</Text>
+              <Text color="cyan">
+                [{t.filterLabel}: {activeFilter}]
+              </Text>
             </Box>
 
             {windowLogs.length === 0 ? (
               <Box paddingY={1}>
-                <Text dimColor>
-                  No traffic yet. Send requests to {baseUrl}/v1/chat/completions, /v1/responses, or /mcp
-                </Text>
+                <Text dimColor>{t.noTraffic(baseUrl)}</Text>
               </Box>
             ) : (
               windowLogs.map((item, idx) => {
@@ -495,6 +657,7 @@ function GatewayDashboard({ baseUrl, token, agentToken, ownsServer }: TuiLaunchO
                 const targetTag = `${item.backend}/${item.model}`.slice(0, 24).padEnd(24);
                 const modeTag = String(item.sessionMode).slice(0, 15).padEnd(15);
                 const stTag = item.state === 'running' ? 'RUN' : String(item.status);
+                const costTag = item.estimatedCostUsd ? ` ${formatCostUsd(item.estimatedCostUsd)}` : '';
 
                 return (
                   <Box key={item.id} flexDirection="row">
@@ -515,7 +678,7 @@ function GatewayDashboard({ baseUrl, token, agentToken, ownsServer }: TuiLaunchO
                       in:{formatTokens(item.promptTokens)}
                       {cachePct} out:{formatTokens(item.completionTokens)}
                     </Text>
-                    {item.fallbackFrom ? <Text color="yellow"> [fb:{item.fallbackFrom}]</Text> : null}
+                    {costTag ? <Text color="green">{costTag}</Text> : null}
                     {item.error ? (
                       <Text color="red" wrap="truncate-end">
                         {' '}
@@ -532,62 +695,67 @@ function GatewayDashboard({ baseUrl, token, agentToken, ownsServer }: TuiLaunchO
           {showDetail && selectedEntry ? (
             <Box flexDirection="column" borderStyle="single" borderColor="cyan" paddingX={1}>
               <Text bold color="cyan">
-                REQUEST DETAIL — {selectedEntry.id}
+                {t.requestDetail} — {selectedEntry.id}
               </Text>
               <Text>
-                API: {selectedEntry.api} | Stream: {String(selectedEntry.stream)} | Backend: {selectedEntry.backend}/
-                {selectedEntry.model} | Mode: {selectedEntry.sessionMode} | Status: {selectedEntry.status} | Duration:{' '}
+                API: {selectedEntry.api} | Stream: {String(selectedEntry.stream)} | Target: {selectedEntry.backend}/
+                {selectedEntry.model} | Session: {selectedEntry.sessionMode} | Status: {selectedEntry.status} | Time:{' '}
                 {formatDuration(selectedEntry.durationMs)}
               </Text>
               <Text dimColor>
-                Tokens: prompt={selectedEntry.promptTokens ?? 0} (cached={selectedEntry.cachedTokens ?? 0}), completion=
-                {selectedEntry.completionTokens ?? 0} (reasoning={selectedEntry.reasoningTokens ?? 0}) | finish=
-                {selectedEntry.finishReason ?? '-'}
-                {selectedEntry.fallbackFrom ? ` | fallbackFrom=${selectedEntry.fallbackFrom}` : ''}
+                Tokens: in={selectedEntry.promptTokens ?? 0} (cached={selectedEntry.cachedTokens ?? 0}), out=
+                {selectedEntry.completionTokens ?? 0} (reasoning={selectedEntry.reasoningTokens ?? 0}) |{' '}
+                <Text color="green">
+                  API {t.estApiValue}: {formatCostUsd(selectedEntry.estimatedCostUsd, true)}
+                </Text>{' '}
+                | finish={selectedEntry.finishReason ?? '-'}
               </Text>
               {selectedEntry.error ? <Text color="red">Error: {selectedEntry.error}</Text> : null}
             </Box>
           ) : null}
         </Box>
-      ) : tab === 'routing' ? (
+      ) : tab === 'models' ? (
         <Box flexDirection="column" flexGrow={1} borderStyle="single" borderColor="gray" paddingX={1}>
           <Text bold color="cyan">
-            GATEWAY CONFIG & ROUTING
+            {t.modelsAccessTitle}
           </Text>
           <Text>
-            Default Model: <Text bold>{snapshot.default_model}</Text> | MCP Tool Prefix:{' '}
-            <Text color="cyan">{snapshot.mcp_tool_prefix}</Text> | Allowed Workspaces:{' '}
-            <Text color={snapshot.allowed_workspaces.length > 0 ? 'green' : 'yellow'}>
-              {snapshot.allowed_workspaces.length > 0 ? snapshot.allowed_workspaces.join(', ') : '(none)'}
+            {t.defaultModel}: <Text bold>{snapshot.default_model}</Text> | {t.toolPrefix}:{' '}
+            <Text color="cyan">{snapshot.mcp_tool_prefix}</Text> | {t.yoloLabel}:{' '}
+            <Text color={snapshot.allow_yolo ? 'red' : 'green'}>
+              {snapshot.allow_yolo ? t.enabled : t.disabled}
             </Text>
           </Text>
           <Box marginTop={1} flexDirection="row">
-            <Box flexDirection="column" width="50%" paddingRight={2}>
-              <Text bold>Aliases ({Object.keys(snapshot.routing.aliases).length})</Text>
-              {Object.entries(snapshot.routing.aliases).length === 0 ? (
-                <Text dimColor>No aliases configured (PUT /routing)</Text>
-              ) : (
-                Object.entries(snapshot.routing.aliases).map(([k, v]) => (
-                  <Text key={k}>
-                    {k} → <Text color="cyan">{v}</Text>
+            <Box flexDirection="column" width="52%" paddingRight={2}>
+              <Text bold>{t.backendAccessHeader}</Text>
+              {BACKENDS.map((b) => {
+                const st = snapshot.backends[b];
+                const dotColor = !st.installed ? 'red' : st.loggedIn ? 'green' : 'yellow';
+                return (
+                  <Text key={b} wrap="truncate-end">
+                    <Text color={dotColor}>{!st.installed ? '✕' : st.loggedIn ? '●' : '○'}</Text>{' '}
+                    <Text bold>{b.padEnd(8)}</Text> <Text dimColor>{t.accessCapabilities[b]}</Text>
                   </Text>
-                ))
-              )}
+                );
+              })}
+
               <Box marginTop={1} flexDirection="column">
-                <Text bold>Fallbacks ({Object.keys(snapshot.routing.fallbacks).length})</Text>
-                {Object.entries(snapshot.routing.fallbacks).length === 0 ? (
-                  <Text dimColor>No fallbacks configured (PUT /routing)</Text>
+                <Text bold>{t.workspacesHeader}</Text>
+                {snapshot.allowed_workspaces.length === 0 ? (
+                  <Text color="yellow">{t.noneConfigured}</Text>
                 ) : (
-                  Object.entries(snapshot.routing.fallbacks).map(([k, v]) => (
-                    <Text key={k}>
-                      {k} → <Text color="yellow">{v.join(' → ')}</Text>
+                  snapshot.allowed_workspaces.map((ws) => (
+                    <Text key={ws} color="green">
+                      • {ws}
                     </Text>
                   ))
                 )}
+                <Text dimColor>{t.workspaceTip}</Text>
               </Box>
             </Box>
-            <Box flexDirection="column" width="50%">
-              <Text bold>Advertised Mode A Models ({models.length})</Text>
+            <Box flexDirection="column" width="48%">
+              <Text bold>{t.advertisedModelsHeader(models.length)}</Text>
               {models.slice(0, Math.max(6, rows - 12)).map((m) => (
                 <Text key={m.id} wrap="truncate-end">
                   • {m.id}{' '}
@@ -605,65 +773,75 @@ function GatewayDashboard({ baseUrl, token, agentToken, ownsServer }: TuiLaunchO
           <Box flexDirection="column" borderStyle="single" borderColor="cyan" paddingX={1}>
             <Box justifyContent="space-between">
               <Text bold color="cyan">
-                CONNECTION
+                {t.connectionTitle}
               </Text>
-              <Text dimColor>Tokens: {revealSecret ? 'visible' : 'masked'} ([s] toggle)</Text>
+              <Text dimColor>
+                Token: {revealSecret ? t.tokensVisible : t.tokensMasked} ({t.toggleHint})
+              </Text>
             </Box>
             <Box flexDirection="row" flexWrap="wrap">
               <Box width="50%">
-                <Text dimColor>OpenAI Base URL: </Text>
+                <Text dimColor>{t.openaiBaseUrl}</Text>
                 <Text bold color="green">
                   {baseUrl}/v1
                 </Text>
               </Box>
               <Box width="50%">
-                <Text dimColor>Mode A Token: </Text>
+                <Text dimColor>{t.apiToken}</Text>
                 <Text>{maskedToken}</Text>
               </Box>
               <Box width="50%">
-                <Text dimColor>MCP Endpoint:    </Text>
+                <Text dimColor>{t.mcpEndpoint}</Text>
                 <Text bold color="blue">
                   {baseUrl}/mcp
                 </Text>
               </Box>
               <Box width="50%">
-                <Text dimColor>Mode B Token: </Text>
+                <Text dimColor>{t.agentToken}</Text>
                 <Text color="yellow">{maskedAgentToken}</Text>
               </Box>
             </Box>
           </Box>
 
-          {/* Compact Endpoints & Capabilities Table */}
+          {/* Compact Endpoints & Access Table */}
           <Box flexDirection="column" borderStyle="single" borderColor="gray" paddingX={1} flexGrow={1}>
             <Text bold color="white">
-              ENDPOINTS & CAPABILITIES
+              {t.endpointsTitle}
             </Text>
             <Box flexDirection="row">
               <Box width={27}>
                 <Text dimColor bold>
-                  ENDPOINT
+                  {t.colEndpoint}
                 </Text>
               </Box>
-              <Box width={9}>
+              <Box width={11}>
                 <Text dimColor bold>
-                  MODE
+                  {t.colAccess}
                 </Text>
               </Box>
               <Box flexGrow={1}>
                 <Text dimColor bold>
-                  SUPPORTS
+                  {t.colSupports}
                 </Text>
               </Box>
             </Box>
-            {ENDPOINT_TABLE.map((row) => (
+            {endpointTable.map((row) => (
               <Box key={row.path} flexDirection="row">
                 <Box width={27}>
                   <Text color={row.method.startsWith('POST') ? 'green' : 'cyan'}>{row.method} </Text>
                   <Text bold>{row.path}</Text>
                 </Box>
-                <Box width={9}>
-                  <Text color={row.mode === 'Mode A' ? 'cyan' : row.mode === 'Mode B' ? 'blue' : 'gray'}>
-                    {row.mode}
+                <Box width={11}>
+                  <Text
+                    color={
+                      row.access === t.accessModelApi
+                        ? 'cyan'
+                        : row.access === t.accessCodingAgent
+                          ? 'blue'
+                          : 'gray'
+                    }
+                  >
+                    {row.access}
                   </Text>
                 </Box>
                 <Box flexGrow={1}>
@@ -673,8 +851,9 @@ function GatewayDashboard({ baseUrl, token, agentToken, ownsServer }: TuiLaunchO
             ))}
             <Box marginTop={1}>
               <Text dimColor>
-                Backends: <Text color="green">codex</Text> (A+B) · <Text color="green">claude</Text> (A+B) ·{' '}
-                <Text color="blue">agy</Text> (B/ACP) · <Text color="blue">opencode</Text> (B/ACP) | Default:{' '}
+                Access: <Text color="green">codex</Text> ({t.accessApiAgent}) · <Text color="green">claude</Text> (
+                {t.accessApiAgent}) · <Text color="blue">agy</Text> ({t.accessAgentOnly}/ACP) ·{' '}
+                <Text color="blue">opencode</Text> ({t.accessAgentOnly}/ACP) | {t.defaultModel}:{' '}
                 <Text color="white">{snapshot.default_model}</Text>
               </Text>
             </Box>
@@ -685,11 +864,7 @@ function GatewayDashboard({ baseUrl, token, agentToken, ownsServer }: TuiLaunchO
       {/* Footer Hotkeys & Toast */}
       <Box justifyContent="space-between" paddingX={1}>
         <Text dimColor>
-          {tab === 'monitor'
-            ? '[↑↓] select  [Enter] details  [f] filter  [r] refresh  [c] clear  [1-3] tabs  [q] quit'
-            : tab === 'connect'
-              ? '[y] copy base URL  [t] copy Mode B token  [s] reveal tokens  [1-3] tabs  [q] quit'
-              : '[r] refresh  [1-3] tabs  [q] quit'}
+          {tab === 'monitor' ? t.footerMonitor : tab === 'connect' ? t.footerConnect : t.footerModels}
         </Text>
         {toast ? <Text color="green">{toast}</Text> : null}
       </Box>
@@ -698,12 +873,21 @@ function GatewayDashboard({ baseUrl, token, agentToken, ownsServer }: TuiLaunchO
 }
 
 export async function runTuiApp(options: TuiLaunchOptions): Promise<void> {
-  const instance = render(<GatewayDashboard {...options} />, {
+  const mouseBus = createMouseEventBus();
+  const mouseStdin = createMouseAwareStdin(process.stdin, process.stdout, (ev) => {
+    mouseBus.emit(ev);
+  });
+
+  const instance = render(<GatewayDashboard {...options} mouseBus={mouseBus} />, {
+    stdin: mouseStdin.stdin,
     exitOnCtrlC: false,
     alternateScreen: true,
     incrementalRendering: true,
   });
+  mouseStdin.enable();
+
   const onSignal = () => {
+    mouseStdin.disable();
     instance.unmount();
   };
   process.once('SIGTERM', onSignal);
@@ -715,6 +899,7 @@ export async function runTuiApp(options: TuiLaunchOptions): Promise<void> {
     process.off('SIGTERM', onSignal);
     process.off('SIGINT', onSignal);
     process.off('SIGHUP', onSignal);
+    mouseStdin.dispose();
     instance.cleanup();
   }
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# llmpipe v2 zero-sudo installer & clean uninstaller
+# llmpipe zero-sudo installer & clean uninstaller
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/listen-hai/llmpipe/main/scripts/install.sh | bash
 #   curl -fsSL https://raw.githubusercontent.com/listen-hai/llmpipe/main/scripts/install.sh | bash -s -- --uninstall
@@ -91,7 +91,7 @@ for arg in "$@"; do
 done
 
 echo ""
-echo "Installing llmpipe v2 (zero-sudo, isolated under $LLMPIPE_HOME)..."
+echo "Installing llmpipe (zero-sudo, isolated under $LLMPIPE_HOME)..."
 
 # 1. Verify Node.js >= 22
 if ! command -v node >/dev/null 2>&1; then

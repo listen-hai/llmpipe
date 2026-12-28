@@ -79,7 +79,6 @@ export interface ModelTurnResult {
   finishReason: 'stop' | 'tool_calls' | 'length';
   usage?: NormalizedUsage;
   overage?: boolean;
-  fallbackFrom?: string | null;
 }
 
 export interface ModelInfo {

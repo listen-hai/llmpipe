@@ -8,6 +8,33 @@ import { AcpAdapter } from './acp.js';
 
 const execFileAsync = promisify(execFile);
 
+/**
+ * Ask-by-default permission policy injected into `opencode acp` so llmpipe's
+ * `session/request_permission` handler always enforces `read-only` / `workspace-write` / `yolo`
+ * instead of OpenCode's upstream default `* -> allow` or untrusted project `opencode.json`.
+ */
+const READ_ONLY_ASK_REST_POLICY = {
+  '*': 'ask',
+  external_directory: 'ask',
+  read: {
+    '*': 'allow',
+    '*.env': 'ask',
+    '*.env.*': 'ask',
+    '*.env.example': 'allow',
+  },
+  glob: 'allow',
+  grep: 'allow',
+  list: 'allow',
+};
+
+const OPENCODE_STRICT_PERMISSION_CONFIG = JSON.stringify({
+  permission: READ_ONLY_ASK_REST_POLICY,
+  agent: {
+    build: { permission: READ_ONLY_ASK_REST_POLICY },
+    plan: { permission: READ_ONLY_ASK_REST_POLICY },
+  },
+});
+
 export function parseOpenCodeModelsOutput(raw: string): ModelInfo[] {
   const out: ModelInfo[] = [];
   const seen = new Set<string>();
@@ -22,7 +49,7 @@ export function parseOpenCodeModelsOutput(raw: string): ModelInfo[] {
 }
 
 /**
- * OpenCode ACP adapter (Mode B — Native Agent Only).
+ * OpenCode ACP adapter (Coding Agent Only).
  * Thin driver profile over generic `AcpAdapter` driving `opencode acp`.
  */
 export class OpenCodeAdapter extends AcpAdapter {
@@ -37,8 +64,13 @@ export class OpenCodeAdapter extends AcpAdapter {
         defaultModel: 'opencode/big-pickle',
         modeConfigId: 'mode',
         modelConfigId: 'model',
+        stripBackendPrefix: false,
         mapPermissionMode: (mode) => (mode === 'workspace-write' || mode === 'yolo' ? 'build' : 'plan'),
-        note: 'Mode B (Native ACP Agent) via `opencode acp` (uses configured OpenCode providers).',
+        envOverrides: () => ({
+          OPENCODE_DISABLE_PROJECT_CONFIG: '1',
+          OPENCODE_CONFIG_CONTENT: OPENCODE_STRICT_PERMISSION_CONFIG,
+        }),
+        note: 'Coding Agent (ACP) via `opencode acp` using configured OpenCode providers.',
         refreshMetadata: async (bin) => {
           const out = await execFileAsync(bin, ['models'], {
             timeout: 15_000,

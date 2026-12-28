@@ -123,8 +123,8 @@ describe('HTTP gateway security, CSRF, fallback, and admin routes', () => {
     }
   });
 
-  it('isolates streaming fallback attempts and preserves fallback model on tool-loop Step 2 (P0-5 & P0-6)', async () => {
-    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'llmpipe-fb-test-'));
+  it('returns clean non-200 on pre-content streaming errors and preserves sticky tool owner on Step 2', async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'llmpipe-stream-test-'));
     try {
       const cfg = loadConfig({
         HOME: os.homedir(),
@@ -135,12 +135,8 @@ describe('HTTP gateway security, CSRF, fallback, and admin routes', () => {
         LLMPIPE_SKIP_OPENCODE: '1',
       });
       const rt = createGatewayRuntime(cfg);
-      rt.routing.update({
-        aliases: {},
-        fallbacks: { 'claude/*': ['codex/gpt-6.2-sol'] },
-      });
 
-      // Mock Claude failing with 429 after emitting error event + async rejection (exact P0-5 trigger!)
+      // Mock Claude failing with 429 before emitting content -> MUST return HTTP 429 JSON (not 200 SSE)
       rt.claude.runModelTurn = async (_model, _req, onEvent) => {
         onEvent({
           type: 'error',
@@ -153,7 +149,18 @@ describe('HTTP gateway security, CSRF, fallback, and admin routes', () => {
         throw new GatewayError(429, 'rate_limit_exceeded', 'Claude rate limited', true);
       };
 
-      // Mock Codex succeeding with tool call on Step 1, then verifying model='gpt-6.2-sol' on Step 2 (P0-6!)
+      const errRes = await rt.app.request('/v1/chat/completions', {
+        method: 'POST',
+        headers: { host: '127.0.0.1:42069', 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'claude/sonnet',
+          stream: true,
+          messages: [{ role: 'user', content: 'hi' }],
+        }),
+      });
+      expect(errRes.status).toBe(429);
+
+      // Mock Codex returning a tool call on Step 1, then verifying sticky ownership on Step 2
       const codexSeenModels: string[] = [];
       rt.codex.runModelTurn = async (model, _req, onEvent: (ev: ModelTurnEvent) => void) => {
         codexSeenModels.push(model);
@@ -163,26 +170,25 @@ describe('HTTP gateway security, CSRF, fallback, and admin routes', () => {
             backend: 'codex',
             model,
             sessionKey: 'th_fake',
-            callIds: ['call_fb_1'],
+            callIds: ['call_sticky_1'],
           });
           onEvent({
             type: 'tool_calls',
-            calls: [{ id: 'call_fb_1', type: 'function', function: { name: 'ping', arguments: '{}' } }],
+            calls: [{ id: 'call_sticky_1', type: 'function', function: { name: 'ping', arguments: '{}' } }],
           });
           onEvent({ type: 'done', finishReason: 'tool_calls' });
           return { sessionMode: 'live' };
         }
-        onEvent({ type: 'text_delta', text: 'Recovered via fallback!' });
+        onEvent({ type: 'text_delta', text: 'Sticky tool continuation ok!' });
         onEvent({ type: 'done', finishReason: 'stop' });
         return { sessionMode: 'live' };
       };
 
-      // Step 1: Streaming request asks for claude/sonnet -> falls back to codex/gpt-6.2-sol cleanly
       const r1 = await rt.app.request('/v1/chat/completions', {
         method: 'POST',
         headers: { host: '127.0.0.1:42069', 'content-type': 'application/json' },
         body: JSON.stringify({
-          model: 'claude/sonnet',
+          model: 'codex/gpt-6.2-sol',
           stream: true,
           messages: [{ role: 'user', content: 'run ping' }],
           tools: [{ type: 'function', function: { name: 'ping', parameters: { type: 'object', properties: {} } } }],
@@ -190,15 +196,11 @@ describe('HTTP gateway security, CSRF, fallback, and admin routes', () => {
       });
       expect(r1.status).toBe(200);
       expect(r1.headers.get('x-llmpipe-backend')).toBe('codex');
-      expect(r1.headers.get('x-llmpipe-model')).toBe('gpt-6.2-sol');
-      expect(r1.headers.get('x-llmpipe-fallback-from')).toBe('claude/sonnet');
       const sse1 = await r1.text();
-      expect(sse1).toContain('call_fb_1');
+      expect(sse1).toContain('call_sticky_1');
       expect(sse1).toContain('[DONE]');
-      expect(sse1).not.toContain('Claude rate limited');
 
-      // Step 2: Caller sends tool result still naming original model `claude/sonnet`
-      // P0-6: Gateway MUST route to backend=codex AND model=gpt-6.2-sol (NOT model=sonnet!)
+      // Step 2: tool owner stays sticky to codex/gpt-6.2-sol even if caller passes another model string
       const r2 = await rt.app.request('/v1/chat/completions', {
         method: 'POST',
         headers: { host: '127.0.0.1:42069', 'content-type': 'application/json' },
@@ -208,9 +210,9 @@ describe('HTTP gateway security, CSRF, fallback, and admin routes', () => {
             { role: 'user', content: 'run ping' },
             {
               role: 'assistant',
-              tool_calls: [{ id: 'call_fb_1', type: 'function', function: { name: 'ping', arguments: '{}' } }],
+              tool_calls: [{ id: 'call_sticky_1', type: 'function', function: { name: 'ping', arguments: '{}' } }],
             },
-            { role: 'tool', tool_call_id: 'call_fb_1', content: '{"ok":true}' },
+            { role: 'tool', tool_call_id: 'call_sticky_1', content: '{"ok":true}' },
           ],
           tools: [{ type: 'function', function: { name: 'ping', parameters: { type: 'object', properties: {} } } }],
         }),

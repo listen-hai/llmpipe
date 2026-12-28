@@ -1,5 +1,4 @@
 import { spawnSync } from 'node:child_process';
-import type { RoutingConfig } from '../routing.js';
 import type { NormalizedBackendQuota, RequestLogEntry, TelemetrySummary } from '../runtime/telemetry.js';
 import type { BackendId, BackendStatus } from '../types.js';
 
@@ -16,7 +15,6 @@ export interface GatewayStatusSnapshot {
   summary: TelemetrySummary;
   quotas: Record<BackendId, NormalizedBackendQuota>;
   backends: Record<BackendId, BackendStatus>;
-  routing: RoutingConfig;
 }
 
 export interface AdvertisedModel {
@@ -55,18 +53,21 @@ export async function clearGatewayLogs(baseUrl: string, token?: string | null): 
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
 }
 
+export interface StatusUpdatePayload {
+  backends: Record<BackendId, BackendStatus>;
+  quotas: Record<BackendId, NormalizedBackendQuota>;
+  summary: TelemetrySummary;
+  allowed_workspaces?: string[];
+  allow_yolo?: boolean;
+}
+
 export interface EventStreamHandlers {
   onConnect: () => void;
   onDisconnect: (errMsg?: string) => void;
   onSnapshot: (status: GatewayStatusSnapshot, logs: RequestLogEntry[]) => void;
   onRequest: (entry: RequestLogEntry, summary: TelemetrySummary) => void;
   onLogsCleared?: (summary: TelemetrySummary) => void;
-  onQuotaOrStatus: (
-    backends: Record<BackendId, BackendStatus>,
-    quotas: Record<BackendId, NormalizedBackendQuota>,
-    summary: TelemetrySummary,
-    routing?: RoutingConfig,
-  ) => void;
+  onQuotaOrStatus: (update: StatusUpdatePayload) => void;
 }
 
 /**
@@ -114,12 +115,15 @@ export function startEventStream(
             } else if (ev === 'logs_cleared') {
               handlers.onLogsCleared?.(payload.summary as TelemetrySummary);
             } else if (ev === 'quota' || ev === 'status') {
-              handlers.onQuotaOrStatus(
-                payload.backends as Record<BackendId, BackendStatus>,
-                payload.quotas as Record<BackendId, NormalizedBackendQuota>,
-                payload.summary as TelemetrySummary,
-                payload.routing as RoutingConfig | undefined,
-              );
+              handlers.onQuotaOrStatus({
+                backends: payload.backends as Record<BackendId, BackendStatus>,
+                quotas: payload.quotas as Record<BackendId, NormalizedBackendQuota>,
+                summary: payload.summary as TelemetrySummary,
+                ...(Array.isArray(payload.allowed_workspaces)
+                  ? { allowed_workspaces: payload.allowed_workspaces as string[] }
+                  : {}),
+                ...(typeof payload.allow_yolo === 'boolean' ? { allow_yolo: payload.allow_yolo } : {}),
+              });
             }
           } catch {
             // ignore malformed event

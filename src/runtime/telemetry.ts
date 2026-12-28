@@ -1,4 +1,5 @@
 import type { BackendId, BackendQuota, BackendStatus, NormalizedUsage, SessionMode } from '../types.js';
+import { estimateUsageCostUsd } from './pricing.js';
 
 export interface NormalizedQuotaWindow {
   name: string;
@@ -33,8 +34,8 @@ export interface RequestLogEntry {
   cachedTokens?: number;
   completionTokens?: number;
   reasoningTokens?: number;
+  estimatedCostUsd?: number;
   finishReason?: string;
-  fallbackFrom?: string | null;
   error?: string;
 }
 
@@ -54,6 +55,7 @@ export interface TelemetrySummary {
   totalPromptTokens: number;
   totalCachedTokens: number;
   totalCompletionTokens: number;
+  totalEstimatedCostUsd: number;
 }
 
 function clampPct(n: number): number {
@@ -288,6 +290,7 @@ export class TelemetryHub {
   private totalPromptTokens = 0;
   private totalCachedTokens = 0;
   private totalCompletionTokens = 0;
+  private totalEstimatedCostUsd = 0;
 
   constructor(maxLogs = 500) {
     this.maxLogs = maxLogs;
@@ -344,7 +347,6 @@ export class TelemetryHub {
     durationMs: number;
     usage?: NormalizedUsage;
     finishReason?: string;
-    fallbackFrom?: string | null;
     error?: string;
   }): void {
     this.inFlight.delete(params.id);
@@ -353,6 +355,7 @@ export class TelemetryHub {
     const cachedTokens = params.usage?.prompt_tokens_details?.cached_tokens;
     const completionTokens = params.usage?.completion_tokens;
     const reasoningTokens = params.usage?.completion_tokens_details?.reasoning_tokens;
+    const estimatedCostUsd = estimateUsageCostUsd(params.backend, params.model, params.usage);
 
     const entry: RequestLogEntry = {
       id: params.id,
@@ -369,8 +372,8 @@ export class TelemetryHub {
       ...(cachedTokens !== undefined ? { cachedTokens } : {}),
       ...(completionTokens !== undefined ? { completionTokens } : {}),
       ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+      ...(estimatedCostUsd !== undefined ? { estimatedCostUsd } : {}),
       ...(params.finishReason ? { finishReason: params.finishReason } : {}),
-      ...(params.fallbackFrom ? { fallbackFrom: params.fallbackFrom } : {}),
       ...(params.error ? { error: params.error } : {}),
     };
 
@@ -382,6 +385,9 @@ export class TelemetryHub {
     if (promptTokens) this.totalPromptTokens += promptTokens;
     if (cachedTokens) this.totalCachedTokens += cachedTokens;
     if (completionTokens) this.totalCompletionTokens += completionTokens;
+    if (estimatedCostUsd) {
+      this.totalEstimatedCostUsd = Math.round((this.totalEstimatedCostUsd + estimatedCostUsd) * 1_000_000) / 1_000_000;
+    }
 
     this.logs.push(entry);
     if (this.logs.length > this.maxLogs) {
@@ -427,6 +433,7 @@ export class TelemetryHub {
       totalPromptTokens: this.totalPromptTokens,
       totalCachedTokens: this.totalCachedTokens,
       totalCompletionTokens: this.totalCompletionTokens,
+      totalEstimatedCostUsd: this.totalEstimatedCostUsd,
     };
   }
 

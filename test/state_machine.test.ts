@@ -579,20 +579,28 @@ describe('deterministic fake-subprocess state machine regressions (P0-A, P0-B, P
       });
       expect(afterReplay.status).toBe(200);
 
-      // P1-6: Fallback chain claude/* -> codex/* with output_schema skips Claude and succeeds on Codex!
-      rt.routing.update({ aliases: {}, fallbacks: { 'claude/*': ['codex/gpt-6.2-sol'] } });
-      const schemaFb = await rt.app.request('/v1/responses', {
+      // Structured json_schema output_schema on claude/* returns explicit 400 (supported on codex/* only)
+      const schemaOnClaude = await rt.app.request('/v1/responses', {
         method: 'POST',
         headers,
         body: JSON.stringify({
           model: 'claude/sonnet',
-          input: 'schema-fallback',
+          input: 'schema-on-claude',
           text: { format: { type: 'json_schema', name: 's', schema: { type: 'object', properties: { k: { type: 'string' } } } } },
         }),
       });
-      expect(schemaFb.status).toBe(200);
-      expect(schemaFb.headers.get('x-llmpipe-backend')).toBe('codex');
-      expect(((await schemaFb.json()) as { output_text: string }).output_text).toContain('SCHEMA[k]');
+      expect(schemaOnClaude.status).toBe(400);
+
+      // OpenCode on Model API returns explicit 400 mode_not_supported (never falls through to Claude)
+      const opencodeModelApi = await rt.app.request('/v1/responses', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model: 'opencode/big-pickle',
+          input: 'hello',
+        }),
+      });
+      expect(opencodeModelApi.status).toBe(400);
 
       // Responses API explicit 400 on hosted tool and item_reference
       const hostedTool = await rt.app.request('/v1/responses', {

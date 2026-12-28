@@ -1,7 +1,7 @@
 {
   "name": "llmpipe",
-  "version": "2.0.0",
-  "description": "Local SDK & ACP gateway for personal Codex, Claude Code, and Antigravity subscriptions",
+  "version": "1.0.0",
+  "description": "Local SDK & ACP gateway for personal Codex, Claude Code, Antigravity, and OpenCode logins",
   "license": "MIT",
   "type": "module",
   "repository": {
@@ -16,6 +16,7 @@
     "claude-agent-sdk",
     "codex",
     "antigravity",
+    "opencode",
     "gateway",
     "tui"
   ],

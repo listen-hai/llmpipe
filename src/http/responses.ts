@@ -621,14 +621,12 @@ export async function handleResponses(c: Context, deps: ResponsesHandlerDeps): P
     backend: string,
     model: string,
     sessionMode: string,
-    fallbackFrom?: string | null,
     overage?: boolean,
   ) => {
     c.header('x-llmpipe-request-id', responseId);
     c.header('x-llmpipe-backend', backend);
     c.header('x-llmpipe-model', model);
     c.header('x-llmpipe-session-mode', sessionMode);
-    if (fallbackFrom) c.header('x-llmpipe-fallback-from', fallbackFrom);
     if (unsupportedParams.length > 0) c.header('x-llmpipe-unsupported-params', unsupportedParams.join(','));
     if (overage) c.header('x-llmpipe-overage', 'true');
   };
@@ -674,7 +672,7 @@ export async function handleResponses(c: Context, deps: ResponsesHandlerDeps): P
       usage: replayed.usage,
       finishReason: replayed.finishReason,
     });
-    applyHeaders(replayed.backend, replayed.model, 'replayed', null, replayed.overage);
+    applyHeaders(replayed.backend, replayed.model, 'replayed', replayed.overage);
     if (!isStreaming) {
       return c.json(buildResponsesObject(responseId, createdAt, requestedModel, replayed, raw.previous_response_id));
     }
@@ -690,21 +688,20 @@ export async function handleResponses(c: Context, deps: ResponsesHandlerDeps): P
     });
   }
 
-  let targets;
+  let target;
   try {
-    targets = deps.runner.resolveTargets(requestedModel, canonicalReq, stickyTarget);
+    target = deps.runner.resolveTarget(requestedModel, canonicalReq, stickyTarget);
   } catch (err) {
     const gwErr = err instanceof GatewayError ? err : new GatewayError(400, 'invalid_model', String(err));
     idemClaim?.reject(gwErr);
     return c.json({ error: { message: gwErr.message, type: 'invalid_request_error', code: gwErr.code } }, 400);
   }
 
-  const primaryTarget = targets[0]!;
   deps.telemetry.recordRequestStart({
     id: responseId,
     api: 'responses',
-    backend: primaryTarget.backend,
-    model: primaryTarget.model,
+    backend: target.backend,
+    model: target.model,
     stream: isStreaming,
   });
 
@@ -713,7 +710,7 @@ export async function handleResponses(c: Context, deps: ResponsesHandlerDeps): P
     try {
       const result = await deps.runner.runCollect({
         req: canonicalReq,
-        targets,
+        target,
         idemClaim,
         clientSignal: c.req.raw.signal,
       });
@@ -729,7 +726,7 @@ export async function handleResponses(c: Context, deps: ResponsesHandlerDeps): P
           createdAt: Date.now(),
         });
       }
-      applyHeaders(result.backend, result.model, result.sessionMode, result.fallbackFrom, result.overage);
+      applyHeaders(result.backend, result.model, result.sessionMode, result.overage);
       deps.telemetry.recordRequestFinish({
         id: responseId,
         api: 'responses',
@@ -741,7 +738,6 @@ export async function handleResponses(c: Context, deps: ResponsesHandlerDeps): P
         durationMs: Date.now() - t0,
         usage: result.usage,
         finishReason: result.finishReason,
-        fallbackFrom: result.fallbackFrom,
       });
       if (!process.env.LLMPIPE_TUI_MODE) {
         console.log(
@@ -754,8 +750,8 @@ export async function handleResponses(c: Context, deps: ResponsesHandlerDeps): P
       deps.telemetry.recordRequestFinish({
         id: responseId,
         api: 'responses',
-        backend: primaryTarget.backend,
-        model: primaryTarget.model,
+        backend: target.backend,
+        model: target.model,
         sessionMode: 'one-shot',
         stream: false,
         status: finalErr.status,
@@ -774,7 +770,7 @@ export async function handleResponses(c: Context, deps: ResponsesHandlerDeps): P
   try {
     handle = await deps.runner.startStream({
       req: canonicalReq,
-      targets,
+      target,
       idemClaim,
       clientSignal: c.req.raw.signal,
     });
@@ -783,8 +779,8 @@ export async function handleResponses(c: Context, deps: ResponsesHandlerDeps): P
     deps.telemetry.recordRequestFinish({
       id: responseId,
       api: 'responses',
-      backend: primaryTarget.backend,
-      model: primaryTarget.model,
+      backend: target.backend,
+      model: target.model,
       sessionMode: 'one-shot',
       stream: true,
       status: finalErr.status,
@@ -797,7 +793,7 @@ export async function handleResponses(c: Context, deps: ResponsesHandlerDeps): P
     );
   }
 
-  applyHeaders(handle.target.backend, handle.target.model, handle.sessionMode, handle.fallbackFrom, handle.overage);
+  applyHeaders(handle.target.backend, handle.target.model, handle.sessionMode, handle.overage);
 
   return streamSSE(c, async (stream) => {
     let seq = 0;
@@ -951,7 +947,6 @@ export async function handleResponses(c: Context, deps: ResponsesHandlerDeps): P
           stream: true,
           status: final.error.status,
           durationMs: Date.now() - t0,
-          fallbackFrom: handle.fallbackFrom,
           error: `${final.error.code}: ${final.error.message}`,
         });
         await writeEvent('response.failed', {
@@ -1060,7 +1055,6 @@ export async function handleResponses(c: Context, deps: ResponsesHandlerDeps): P
         durationMs: Date.now() - t0,
         usage: finalUsage,
         finishReason: result.finishReason,
-        fallbackFrom: handle.fallbackFrom,
       });
       if (!process.env.LLMPIPE_TUI_MODE) {
         console.log(
@@ -1081,7 +1075,6 @@ export async function handleResponses(c: Context, deps: ResponsesHandlerDeps): P
           stream: true,
           status: c.req.raw.signal.aborted ? 499 : 502,
           durationMs: Date.now() - t0,
-          fallbackFrom: handle.fallbackFrom,
           error: e.message,
         });
       }

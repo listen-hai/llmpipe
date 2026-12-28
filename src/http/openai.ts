@@ -135,7 +135,6 @@ function applyDiagnosticHeaders(
   backend: BackendId,
   model: string,
   sessionMode: SessionMode,
-  fallbackFrom: string | null,
   unsupported: string[],
   overage?: boolean,
 ): void {
@@ -143,7 +142,6 @@ function applyDiagnosticHeaders(
   c.header('x-llmpipe-backend', backend);
   c.header('x-llmpipe-model', model);
   c.header('x-llmpipe-session-mode', sessionMode);
-  if (fallbackFrom) c.header('x-llmpipe-fallback-from', fallbackFrom);
   if (unsupported.length > 0) c.header('x-llmpipe-unsupported-params', unsupported.join(','));
   if (overage) c.header('x-llmpipe-overage', 'true');
 }
@@ -267,7 +265,7 @@ export async function handleChatCompletions(c: Context, deps: OpenAIHandlerDeps)
       usage: replayed.usage,
       finishReason: replayed.finishReason,
     });
-    applyDiagnosticHeaders(c, reqId, replayed.backend, replayed.model, 'replayed', null, unsupported, replayed.overage);
+    applyDiagnosticHeaders(c, reqId, replayed.backend, replayed.model, 'replayed', unsupported, replayed.overage);
     if (!isStreaming) return c.json(buildCompletionObject(reqId, created, requestedModel, replayed));
     return streamSSE(c, async (stream) => {
       await stream.writeSSE({ data: buildChunk(reqId, created, requestedModel, { role: 'assistant' }) });
@@ -301,21 +299,20 @@ export async function handleChatCompletions(c: Context, deps: OpenAIHandlerDeps)
     });
   }
 
-  let targets;
+  let target;
   try {
-    targets = deps.runner.resolveTargets(requestedModel, body);
+    target = deps.runner.resolveTarget(requestedModel, body);
   } catch (err) {
     const gwErr = err instanceof GatewayError ? err : new GatewayError(400, 'invalid_model', String(err));
     idemClaim?.reject(gwErr);
     return c.json({ error: { message: gwErr.message, type: 'invalid_request_error', code: gwErr.code } }, 400);
   }
 
-  const primaryTarget = targets[0]!;
   deps.telemetry.recordRequestStart({
     id: reqId,
     api: 'chat',
-    backend: primaryTarget.backend,
-    model: primaryTarget.model,
+    backend: target.backend,
+    model: target.model,
     stream: isStreaming,
   });
 
@@ -323,7 +320,7 @@ export async function handleChatCompletions(c: Context, deps: OpenAIHandlerDeps)
     try {
       const result = await deps.runner.runCollect({
         req: body,
-        targets,
+        target,
         idemClaim,
         clientSignal: c.req.raw.signal,
       });
@@ -333,7 +330,6 @@ export async function handleChatCompletions(c: Context, deps: OpenAIHandlerDeps)
         result.backend,
         result.model,
         result.sessionMode,
-        result.fallbackFrom ?? null,
         unsupported,
         result.overage,
       );
@@ -348,7 +344,6 @@ export async function handleChatCompletions(c: Context, deps: OpenAIHandlerDeps)
         durationMs: Date.now() - t0,
         usage: result.usage,
         finishReason: result.finishReason,
-        fallbackFrom: result.fallbackFrom,
       });
       if (!process.env.LLMPIPE_TUI_MODE) {
         console.log(
@@ -361,8 +356,8 @@ export async function handleChatCompletions(c: Context, deps: OpenAIHandlerDeps)
       deps.telemetry.recordRequestFinish({
         id: reqId,
         api: 'chat',
-        backend: primaryTarget.backend,
-        model: primaryTarget.model,
+        backend: target.backend,
+        model: target.model,
         sessionMode: 'one-shot',
         stream: false,
         status: finalErr.status,
@@ -380,7 +375,7 @@ export async function handleChatCompletions(c: Context, deps: OpenAIHandlerDeps)
   try {
     handle = await deps.runner.startStream({
       req: body,
-      targets,
+      target,
       idemClaim,
       clientSignal: c.req.raw.signal,
     });
@@ -389,8 +384,8 @@ export async function handleChatCompletions(c: Context, deps: OpenAIHandlerDeps)
     deps.telemetry.recordRequestFinish({
       id: reqId,
       api: 'chat',
-      backend: primaryTarget.backend,
-      model: primaryTarget.model,
+      backend: target.backend,
+      model: target.model,
       sessionMode: 'one-shot',
       stream: true,
       status: finalErr.status,
@@ -409,7 +404,6 @@ export async function handleChatCompletions(c: Context, deps: OpenAIHandlerDeps)
     handle.target.backend,
     handle.target.model,
     handle.sessionMode,
-    handle.fallbackFrom,
     unsupported,
     handle.overage,
   );
@@ -471,7 +465,6 @@ export async function handleChatCompletions(c: Context, deps: OpenAIHandlerDeps)
           stream: true,
           status: final.error.status,
           durationMs: Date.now() - t0,
-          fallbackFrom: handle.fallbackFrom,
           error: `${final.error.code}: ${final.error.message}`,
         });
         await stream.writeSSE({
@@ -519,7 +512,6 @@ export async function handleChatCompletions(c: Context, deps: OpenAIHandlerDeps)
           durationMs: Date.now() - t0,
           usage: finalUsage,
           finishReason,
-          fallbackFrom: handle.fallbackFrom,
         });
         if (!process.env.LLMPIPE_TUI_MODE) {
           console.log(
@@ -541,7 +533,6 @@ export async function handleChatCompletions(c: Context, deps: OpenAIHandlerDeps)
           stream: true,
           status: c.req.raw.signal.aborted ? 499 : 502,
           durationMs: Date.now() - t0,
-          fallbackFrom: handle.fallbackFrom,
           error: e.message,
         });
       }

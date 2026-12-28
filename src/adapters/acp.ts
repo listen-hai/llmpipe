@@ -45,6 +45,8 @@ export interface AcpBackendProfile {
   modelConfigId?: string;
   /** Config option id for reasoning effort (`session/set_config_option`); omit if unsupported. */
   effortConfigId?: string;
+  /** Strip leading `<backend>/` prefix from requested model IDs before passing to ACP (default: true). */
+  stripBackendPrefix?: boolean;
   mapPermissionMode: (mode: AgentPermissionMode) => string;
   /** Optional extra env overrides passed to spawned ACP child (merged after sanitizeChildEnv). */
   envOverrides?: () => Record<string, string | undefined>;
@@ -77,7 +79,10 @@ function isPathInsideDir(rootDir: string, candidatePath: string): boolean {
       const finalPath = suffix ? path.join(realExisting, suffix) : realExisting;
       const rel = path.relative(realRoot, finalPath);
       return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
-    } catch {
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') return false;
+      // Reject dangling symlinks (e.g., workspace/foo -> /outside/new-file) so writes can never escape
+      if (fs.lstatSync(check, { throwIfNoEntry: false })) return false;
       const parent = path.dirname(check);
       if (parent === check) return false;
       suffix = suffix ? path.join(path.basename(check), suffix) : path.basename(check);
@@ -97,14 +102,23 @@ export function isSafeWorkspaceEditRequest(
 }
 
 /**
- * Only select `allow_once` (NEVER `allow_always`) unless YOLO explicitly falls back.
+ * Allow: prefer `allow_once` (NEVER `allow_always` unless YOLO explicitly falls back).
+ * Deny: prefer `reject_once` so the agent receives a clean per-tool denial without
+ * falsely aborting the entire turn; fall back to `cancelled` only if absent.
  */
 export function pickPermissionOption(
   options: Array<{ optionId?: string; kind?: string }> | undefined,
   allow: boolean,
   allowAlwaysFallback = false,
 ): Record<string, unknown> {
-  if (!allow || !options || options.length === 0) {
+  if (!options || options.length === 0) {
+    return { outcome: { outcome: 'cancelled' } };
+  }
+  if (!allow) {
+    const reject = options.find((o) => o.kind === 'reject_once' && o.optionId);
+    if (reject?.optionId) {
+      return { outcome: { outcome: 'selected', optionId: reject.optionId } };
+    }
     return { outcome: { outcome: 'cancelled' } };
   }
   const hit =
@@ -114,6 +128,22 @@ export function pickPermissionOption(
     return { outcome: { outcome: 'selected', optionId: hit.optionId } };
   }
   return { outcome: { outcome: 'cancelled' } };
+}
+
+function mapAcpRpcError(err: unknown, backend: BackendId, label: string): GatewayError {
+  if (err instanceof GatewayError) return err;
+  const msg = err instanceof Error ? err.message : String(err);
+  const lc = msg.toLowerCase();
+  if (
+    label === 'session/load' ||
+    /session.*not\s*found|unknown\s+session|invalid\s+session|no\s+such\s+session/.test(lc)
+  ) {
+    return new GatewayError(404, 'session_not_found', `${backend} session not found: ${msg}`, false);
+  }
+  if (/auth_required|unauthenticated|unauthorized|not\s+logged\s+in|login\s+required/.test(lc)) {
+    return new GatewayError(401, 'auth_required', `${backend} authentication required: ${msg}`, false);
+  }
+  return new GatewayError(502, 'upstream_error', `${backend} ACP ${label} failed: ${msg}`, true);
 }
 
 /**
@@ -405,6 +435,7 @@ export class AcpAdapter {
     let targetChild: ChildProcess | null = null;
     let conn: acp.ClientConnection | null = null;
     let aborted = false;
+    let promptPromise: Promise<unknown> | null = null;
 
     const onAbort = () => {
       aborted = true;
@@ -417,32 +448,59 @@ export class AcpAdapter {
       if (signal.aborted) throw new GatewayError(499, 'cancelled', 'Agent run cancelled');
       signal.addEventListener('abort', onAbort, { once: true });
 
+      // Re-verify session cwd after acquiring semaphore (in case state changed while queued)
+      if (sessionId) {
+        const queuedExisting = this.knownSessions.get(sessionId);
+        if (queuedExisting && !isSameDir(queuedExisting.cwd, input.cwd)) {
+          throw new GatewayError(
+            409,
+            'session_cwd_mismatch',
+            `Cannot continue ${backend} session in a different workspace cwd`,
+          );
+        }
+      }
+
       const established = await this.ensureConnection(signal, setupTimeoutMs);
       conn = established.conn;
       targetChild = established.child;
 
+      const stripPrefix = this.profile.stripBackendPrefix !== false;
+      const requestedModel =
+        input.model && stripPrefix && input.model.startsWith(`${backend}/`)
+          ? input.model.slice(backend.length + 1)
+          : input.model;
+
       const knownExisting = sessionId ? this.knownSessions.get(sessionId) : undefined;
-      let resolvedModel = input.model || knownExisting?.model || this.profile.defaultModel;
+      let resolvedModel = requestedModel || knownExisting?.model || this.profile.defaultModel;
       if (sessionId && !knownExisting) {
-        await raceWithAbortAndTimeout(
-          conn.agent.request('session/load', { sessionId, cwd: input.cwd, mcpServers: [] } as never),
-          signal,
-          setupTimeoutMs,
-          backend,
-          'session/load',
-        );
+        try {
+          await raceWithAbortAndTimeout(
+            conn.agent.request('session/load', { sessionId, cwd: input.cwd, mcpServers: [] } as never),
+            signal,
+            setupTimeoutMs,
+            backend,
+            'session/load',
+          );
+        } catch (err) {
+          throw mapAcpRpcError(err, backend, 'session/load');
+        }
       } else if (!sessionId) {
-        const created = (await raceWithAbortAndTimeout(
-          conn.agent.request('session/new', { cwd: input.cwd, mcpServers: [] }),
-          signal,
-          setupTimeoutMs,
-          backend,
-          'session/new',
-        )) as unknown as {
+        let created: {
           sessionId: string;
           models?: { currentModelId?: string };
           configOptions?: Array<{ id?: string; currentValue?: string }>;
         };
+        try {
+          created = (await raceWithAbortAndTimeout(
+            conn.agent.request('session/new', { cwd: input.cwd, mcpServers: [] }),
+            signal,
+            setupTimeoutMs,
+            backend,
+            'session/new',
+          )) as unknown as typeof created;
+        } catch (err) {
+          throw mapAcpRpcError(err, backend, 'session/new');
+        }
         sessionId = created.sessionId;
         const optModel = this.profile.modelConfigId
           ? created.configOptions?.find((c) => c.id === this.profile.modelConfigId)?.currentValue
@@ -474,26 +532,26 @@ export class AcpAdapter {
         }
       }
 
-      if (input.model && this.profile.modelConfigId) {
+      if (requestedModel && this.profile.modelConfigId) {
         try {
           await raceWithAbortAndTimeout(
             conn.agent.request('session/set_config_option', {
               sessionId,
               configId: this.profile.modelConfigId,
-              value: input.model,
+              value: requestedModel,
             } as never),
             signal,
             setupTimeoutMs,
             backend,
             `session/set_config_option(${this.profile.modelConfigId})`,
           );
-          resolvedModel = input.model;
+          resolvedModel = requestedModel;
         } catch (err) {
           if (err instanceof GatewayError) throw err;
           throw new GatewayError(
             400,
             'invalid_model',
-            `Failed to select ${backend} model "${input.model}": ${err instanceof Error ? err.message : String(err)}`,
+            `Failed to select ${backend} model "${requestedModel}": ${err instanceof Error ? err.message : String(err)}`,
           );
         }
       }
@@ -519,19 +577,25 @@ export class AcpAdapter {
       this.activePrompts.set(sessionId, active);
 
       const remainingMs = Math.max(1_000, totalTimeoutMs - (Date.now() - t0));
-      const res = (await raceWithAbortAndTimeout(
-        conn.agent.request('session/prompt', {
-          sessionId,
-          prompt: [{ type: 'text', text: input.prompt }],
-        }),
-        signal,
-        remainingMs,
-        backend,
-        'session/prompt',
-      )) as unknown as {
+      promptPromise = conn.agent.request('session/prompt', {
+        sessionId,
+        prompt: [{ type: 'text', text: input.prompt }],
+      });
+      let res: {
         stopReason?: string;
         usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number; thoughtTokens?: number };
       };
+      try {
+        res = (await raceWithAbortAndTimeout(
+          promptPromise,
+          signal,
+          remainingMs,
+          backend,
+          'session/prompt',
+        )) as unknown as typeof res;
+      } catch (err) {
+        throw mapAcpRpcError(err, backend, 'session/prompt');
+      }
 
       let usage: NormalizedUsage | undefined;
       if (res.usage) {
@@ -559,8 +623,27 @@ export class AcpAdapter {
         durationMs: Date.now() - t0,
       };
     } catch (err) {
-      if ((aborted || (err instanceof GatewayError && err.status === 504)) && targetChild) {
-        this.killAndResetChild(targetChild);
+      const isTimeout = err instanceof GatewayError && err.status === 504;
+      if ((aborted || isTimeout) && targetChild) {
+        // Send session/cancel (including on timeout) and give the agent up to 2s to cleanly tear down child tools before SIGKILL
+        if (conn && sessionId) {
+          await conn.agent.notify('session/cancel', { sessionId } as never).catch(() => {});
+        }
+        let settledCleanly = false;
+        if (promptPromise) {
+          const grace = new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 2_000));
+          const outcome = await Promise.race([
+            promptPromise.then(
+              () => 'settled' as const,
+              () => 'settled' as const,
+            ),
+            grace,
+          ]);
+          settledCleanly = outcome === 'settled';
+        }
+        if (!settledCleanly) {
+          this.killAndResetChild(targetChild);
+        }
       }
       throw err;
     } finally {

@@ -6,7 +6,7 @@ import type { AgyAdapter } from '../adapters/agy.js';
 import type { ClaudeAdapter } from '../adapters/claude.js';
 import type { CodexAdapter } from '../adapters/codex.js';
 import type { OpenCodeAdapter } from '../adapters/opencode.js';
-import { reloadRuntimePolicy, type AppConfig } from '../config.js';
+import { reloadRuntimePolicy, VERSION, type AppConfig } from '../config.js';
 import type { TelemetryHub } from '../runtime/telemetry.js';
 import { assertWorkspaceAllowed } from '../security.js';
 import { GatewayError, type AgentRunInput, type AgentRunResult, type BackendId } from '../types.js';
@@ -387,7 +387,7 @@ export class AgentDelegationService {
 export function createAgentMcpServer(service: AgentDelegationService, httpSignal?: AbortSignal): McpServer {
   const server = new McpServer({
     name: 'llmpipe-agents',
-    version: '2.0.0',
+    version: VERSION,
   });
 
   const agentInputShape = {
@@ -408,7 +408,7 @@ export function createAgentMcpServer(service: AgentDelegationService, httpSignal
     'agent_run',
     {
       description:
-        'Delegate a task synchronously to a native coding agent (codex, claude, or agy) inside an allowlisted workspace. For long tasks (>60s), prefer agent_start + agent_result.',
+        'Delegate a task synchronously to a native coding agent (codex, claude, agy, or opencode) inside an allowlisted workspace. For long tasks (>60s), prefer agent_start + agent_result.',
       inputSchema: agentInputShape,
     },
     async (args, extra) => {
@@ -490,7 +490,7 @@ export function createAgentMcpServer(service: AgentDelegationService, httpSignal
   server.registerTool(
     'agent_list',
     {
-      description: 'List active and recent Mode B native agent runs/sessions managed by llmpipe.',
+      description: 'List active and recent native coding agent runs/sessions managed by llmpipe.',
       inputSchema: {},
     },
     async () => {
@@ -502,9 +502,9 @@ export function createAgentMcpServer(service: AgentDelegationService, httpSignal
     'gateway_quotas',
     {
       description:
-        'Read normalized remaining quota windows (5h / weekly), backend availability, and request telemetry summary across codex, claude, and agy.',
+        'Read normalized remaining quota windows (5h / weekly), backend availability, and request telemetry summary across codex, claude, agy, and opencode.',
       inputSchema: {
-        refresh: z.boolean().optional().describe('Set true to actively refresh codex and agy quota metadata before returning'),
+        refresh: z.boolean().optional().describe('Set true to actively refresh backend quota & model metadata before returning'),
       },
     },
     async (args) => {

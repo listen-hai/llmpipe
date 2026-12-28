@@ -5,7 +5,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { z } from 'zod';
 
-export const VERSION = '2.0.0';
+export const VERSION = '1.0.0';
 
 export const UserConfigSchema = z.object({
   port: z.number().int().min(1).max(65535).optional(),
@@ -236,7 +236,6 @@ export function reloadRuntimePolicy(cfg: AppConfig): boolean {
   }
   const prevMtime = configMtimeCache.get(cfg);
   if (prevMtime !== undefined && prevMtime === mtimeMs) return false;
-  configMtimeCache.set(cfg, mtimeMs);
 
   let loaded: { config: UserConfig; exists: boolean };
   try {
@@ -247,6 +246,8 @@ export function reloadRuntimePolicy(cfg: AppConfig): boolean {
     );
     return false;
   }
+
+  configMtimeCache.set(cfg, mtimeMs);
 
   let changed = false;
   cfg.hasConfigFile = loaded.exists;

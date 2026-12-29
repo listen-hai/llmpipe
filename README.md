@@ -12,11 +12,11 @@
 
 | Backend | OpenAI Model API<br>`/v1/chat/completions` & `/v1/responses` | Coding Agent Delegation<br>`/mcp` & `/v1/agents/run` | Official Protocol / SDK |
 | --- | --- | --- | --- |
-| **Codex** (`codex/*`) | **Full** (`isolatedDynamicTools`, `dynamicTools`, `thread/inject_items`, native `outputSchema`, images) | **Full** (`thread/start`, `thread/resume`, per-turn `sandboxPolicy`) | `codex app-server` (JSON-RPC) |
-| **Claude** (`claude/*`) | **Full** (in-process raw JSON Schema MCP server, parallel `toolu_*` calls, base64 images & PDFs) | **Full** (full `claude_code` preset, native tools, session resume) | `@anthropic-ai/claude-agent-sdk` |
 | **Antigravity** (`agy/*`) | Not exposed by design (see [COMPLIANCE.md](COMPLIANCE.md)) | **Full** (persistent `agy acp`, model/effort switching, workspace-scoped permissions) | `agy acp` + `@agentclientprotocol/sdk` |
-| **OpenCode** (`opencode/*`) | Not exposed by design (ACP coding agent only) | **Full** (persistent `opencode acp`, ask-by-default permissions, all configured OpenCode providers) | `opencode acp` + `@agentclientprotocol/sdk` |
+| **Claude** (`claude/*`) | **Full** (in-process raw JSON Schema MCP server, parallel `toolu_*` calls, base64 images & PDFs) | **Full** (full `claude_code` preset, native tools, session resume) | `@anthropic-ai/claude-agent-sdk` |
+| **Codex** (`codex/*`) | **Full** (`isolatedDynamicTools`, `dynamicTools`, `thread/inject_items`, native `outputSchema`, images) | **Full** (`thread/start`, `thread/resume`, per-turn `sandboxPolicy`) | `codex app-server` (JSON-RPC) |
 | **Grok** (`grok/*`) | Not exposed by design (ACP coding agent only) | **Full** (persistent `grok agent --no-leader stdio`, `read-only` plan mode or explicit `yolo`, JSON quota telemetry) | `grok agent stdio` + `@agentclientprotocol/sdk` |
+| **OpenCode** (`opencode/*`) | Not exposed by design (ACP coding agent only) | **Full** (persistent `opencode acp`, ask-by-default permissions, all configured OpenCode providers) | `opencode acp` + `@agentclientprotocol/sdk` |
 
 ---
 

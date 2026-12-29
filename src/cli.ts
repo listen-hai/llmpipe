@@ -16,6 +16,7 @@ import {
   performSelfUpdate,
   restartAutostartService,
 } from './runtime/service.js';
+import { BACKEND_IDS } from './types.js';
 
 function printHelp(): void {
   console.log(`llmpipe v${VERSION} — Local SDK & ACP Gateway
@@ -96,11 +97,11 @@ async function runInitWizard(): Promise<void> {
         ? `✓ ${st.backend.padEnd(9)} ${(st.version || 'installed').slice(0, 22).padEnd(23)} ready (${st.modelsCount} models)`
         : `○ ${st.backend.padEnd(9)} ${(st.version || 'installed').slice(0, 22).padEnd(23)} not logged in — ${st.note || ''}`;
 
-  console.log(`  ${fmt(codexSt)}`);
-  console.log(`  ${fmt(claudeSt)}`);
   console.log(`  ${fmt(agySt)}`);
-  console.log(`  ${fmt(opencodeSt)}`);
-  console.log(`  ${fmt(grokSt)}\n`);
+  console.log(`  ${fmt(claudeSt)}`);
+  console.log(`  ${fmt(codexSt)}`);
+  console.log(`  ${fmt(grokSt)}`);
+  console.log(`  ${fmt(opencodeSt)}\n`);
 
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   try {
@@ -456,7 +457,7 @@ async function runStatusCommand(subArgs: string[]): Promise<void> {
     >;
 
     console.log('\nBackends:');
-    for (const name of ['codex', 'claude', 'agy', 'opencode', 'grok']) {
+    for (const name of BACKEND_IDS) {
       const b = backends[name];
       if (!b) continue;
       const dot = !b.installed ? '✕' : b.loggedIn ? '●' : '○';
@@ -642,11 +643,11 @@ async function main(): Promise<void> {
       console.log(`[llmpipe] Agent Bearer token stored at: ${cfg.home}/agent-token (mode 0600)`);
     }
     for (const st of [
-      active.runtime.codex.getStatus(),
-      active.runtime.claude.getStatus(),
       active.runtime.agy.getStatus(),
-      active.runtime.opencode.getStatus(),
+      active.runtime.claude.getStatus(),
+      active.runtime.codex.getStatus(),
       active.runtime.grok.getStatus(),
+      active.runtime.opencode.getStatus(),
     ]) {
       const access =
         st.modeAEnabled && st.modeBEnabled
@@ -722,11 +723,11 @@ async function main(): Promise<void> {
             configFile: cfg.hasConfigFile ? cfg.configPath : null,
             autostart: getAutostartStatus(),
             backends: {
-              codex: runtime.codex.getStatus(),
-              claude: runtime.claude.getStatus(),
               agy: runtime.agy.getStatus(),
-              opencode: runtime.opencode.getStatus(),
+              claude: runtime.claude.getStatus(),
+              codex: runtime.codex.getStatus(),
               grok: runtime.grok.getStatus(),
+              opencode: runtime.opencode.getStatus(),
             },
           },
           null,

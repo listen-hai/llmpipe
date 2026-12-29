@@ -44,9 +44,9 @@ export function registerAdminRoutes(app: Hono, deps: AdminDeps): void {
 
   // `/v1/models` advertises OpenAI Model API models (codex + claude)
   app.get('/v1/models', (c) => {
-    const models = [...deps.codex.getModels(), ...deps.claude.getModels()].filter((m) =>
-      m.modes.includes('model'),
-    );
+    const models = [...deps.claude.getModels(), ...deps.codex.getModels()]
+      .filter((m) => m.modes.includes('model'))
+      .sort((a, b) => a.id.localeCompare(b.id));
     const now = Math.floor(Date.now() / 1000);
     const data: Array<Record<string, unknown>> = models.map((m) => ({
       id: m.id,
@@ -66,11 +66,11 @@ export function registerAdminRoutes(app: Hono, deps: AdminDeps): void {
       deps.telemetry.notifyStatusChanged();
     }
     const backends = {
-      codex: deps.codex.getStatus(),
-      claude: deps.claude.getStatus(),
       agy: deps.agy.getStatus(),
-      opencode: deps.opencode.getStatus(),
+      claude: deps.claude.getStatus(),
+      codex: deps.codex.getStatus(),
       grok: deps.grok.getStatus(),
+      opencode: deps.opencode.getStatus(),
     };
     return {
       version: VERSION,
@@ -106,11 +106,11 @@ export function registerAdminRoutes(app: Hono, deps: AdminDeps): void {
       }
     }
     const backends = {
-      codex: deps.codex.getStatus(),
-      claude: deps.claude.getStatus(),
       agy: deps.agy.getStatus(),
-      opencode: deps.opencode.getStatus(),
+      claude: deps.claude.getStatus(),
+      codex: deps.codex.getStatus(),
       grok: deps.grok.getStatus(),
+      opencode: deps.opencode.getStatus(),
     };
     return c.json({
       updated_at: new Date().toISOString(),

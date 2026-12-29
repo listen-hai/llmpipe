@@ -16,7 +16,7 @@ import {
   type AutostartStatus,
 } from '../runtime/service.js';
 import type { NormalizedBackendQuota, NormalizedQuotaWindow, RequestLogEntry } from '../runtime/telemetry.js';
-import type { BackendId } from '../types.js';
+import { BACKEND_IDS, type BackendId } from '../types.js';
 import {
   clearGatewayLogs,
   copyTextToClipboard,
@@ -87,8 +87,8 @@ type ActiveDialog =
     }
   | { kind: 'typed-confirm'; action: 'uninstall'; prompt: string; expected: string; value: string };
 
-const FILTERS: FilterId[] = ['all', 'codex', 'claude', 'agy', 'opencode', 'grok', 'error'];
-const BACKENDS: BackendId[] = ['codex', 'claude', 'agy', 'opencode', 'grok'];
+const FILTERS: FilterId[] = ['all', ...BACKEND_IDS, 'error'];
+const BACKENDS: BackendId[] = [...BACKEND_IDS];
 const MANAGE_ACTIONS: ManageActionId[] = [
   'autostart',
   'port',
@@ -1517,9 +1517,9 @@ function GatewayDashboard({
             ))}
             <Box marginTop={1}>
               <Text dimColor>
-                Access: <Text color="green">codex</Text> ({t.accessApiAgent}) · <Text color="green">claude</Text> (
-                {t.accessApiAgent}) · <Text color="blue">agy</Text> ({t.accessAgentOnly}) ·{' '}
-                <Text color="blue">opencode</Text> ({t.accessAgentOnly}) · <Text color="blue">grok</Text> (
+                Access: <Text color="blue">agy</Text> ({t.accessAgentOnly}) · <Text color="green">claude</Text> (
+                {t.accessApiAgent}) · <Text color="green">codex</Text> ({t.accessApiAgent}) ·{' '}
+                <Text color="blue">grok</Text> ({t.accessAgentOnly}) · <Text color="blue">opencode</Text> (
                 {t.accessAgentOnly}) | {t.defaultModel}: <Text color="white">{snapshot.default_model}</Text>
               </Text>
             </Box>

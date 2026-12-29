@@ -492,11 +492,11 @@ export class TelemetryHub {
     };
 
     return {
-      codex: normalizeOne('codex', statuses.codex),
-      claude: normalizeOne('claude', statuses.claude),
       agy: normalizeOne('agy', statuses.agy),
-      opencode: normalizeOne('opencode', statuses.opencode),
+      claude: normalizeOne('claude', statuses.claude),
+      codex: normalizeOne('codex', statuses.codex),
       grok: normalizeOne('grok', statuses.grok),
+      opencode: normalizeOne('opencode', statuses.opencode),
     };
   }
 }

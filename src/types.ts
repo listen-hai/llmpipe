@@ -1,4 +1,6 @@
-export type BackendId = 'codex' | 'claude' | 'agy' | 'opencode' | 'grok';
+export const BACKEND_IDS = ['agy', 'claude', 'codex', 'grok', 'opencode'] as const;
+
+export type BackendId = (typeof BACKEND_IDS)[number];
 
 export type SessionMode = 'live' | 'one-shot' | 'injected-native' | 'ledger-resume' | 'cold-bootstrap' | 'replayed';
 

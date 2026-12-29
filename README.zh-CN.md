@@ -12,11 +12,11 @@
 
 | 后端 | OpenAI 模型接口<br>`/v1/chat/completions` & `/v1/responses` | Coding Agent 代理委托<br>`/mcp` & `/v1/agents/run` | 底层官方协议 / SDK |
 | --- | --- | --- | --- |
-| **Codex** (`codex/*`) | **完整支持**（`isolatedDynamicTools`、`dynamicTools`、`thread/inject_items`、原生 `outputSchema`、图片） | **完整支持**（`thread/start`、`thread/resume`、按轮强制 `sandboxPolicy`） | `codex app-server`（JSON-RPC） |
-| **Claude** (`claude/*`) | **完整支持**（进程内原始 JSON Schema MCP 服务、并行 `toolu_*` 调用、原生 base64 图片与 PDF） | **完整支持**（完整 `claude_code` preset、原生工具、会话恢复） | `@anthropic-ai/claude-agent-sdk` |
 | **Antigravity** (`agy/*`) | 刻意不开放（详见 [COMPLIANCE.md](COMPLIANCE.md)） | **完整支持**（常驻 `agy acp`、模型/思考深度切换、工作区范围权限校验） | `agy acp` + `@agentclientprotocol/sdk` |
-| **OpenCode** (`opencode/*`) | 刻意不开放（仅开放 ACP 原生代理） | **完整支持**（常驻 `opencode acp`、默认逐项询问权限、复用已配好的 OpenCode providers） | `opencode acp` + `@agentclientprotocol/sdk` |
+| **Claude** (`claude/*`) | **完整支持**（进程内原始 JSON Schema MCP 服务、并行 `toolu_*` 调用、原生 base64 图片与 PDF） | **完整支持**（完整 `claude_code` preset、原生工具、会话恢复） | `@anthropic-ai/claude-agent-sdk` |
+| **Codex** (`codex/*`) | **完整支持**（`isolatedDynamicTools`、`dynamicTools`、`thread/inject_items`、原生 `outputSchema`、图片） | **完整支持**（`thread/start`、`thread/resume`、按轮强制 `sandboxPolicy`） | `codex app-server`（JSON-RPC） |
 | **Grok** (`grok/*`) | 刻意不开放（仅开放 ACP 原生代理） | **完整支持**（常驻 `grok agent --no-leader stdio`、`read-only` plan 模式或显式 `yolo`、结构化配额） | `grok agent stdio` + `@agentclientprotocol/sdk` |
+| **OpenCode** (`opencode/*`) | 刻意不开放（仅开放 ACP 原生代理） | **完整支持**（常驻 `opencode acp`、默认逐项询问权限、复用已配好的 OpenCode providers） | `opencode acp` + `@agentclientprotocol/sdk` |
 
 ---
 

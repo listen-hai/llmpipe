@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import type { NormalizedBackendQuota, RequestLogEntry, TelemetrySummary } from '../runtime/telemetry.js';
-import type { BackendId, BackendStatus } from '../types.js';
+import { BACKEND_IDS, type BackendId, type BackendStatus } from '../types.js';
 
 export interface GatewayStatusSnapshot {
   version: string;
@@ -61,7 +61,7 @@ export interface StatusUpdatePayload {
   allow_yolo?: boolean;
 }
 
-const ALL_BACKENDS: BackendId[] = ['codex', 'claude', 'agy', 'opencode', 'grok'];
+const ALL_BACKENDS: BackendId[] = [...BACKEND_IDS];
 
 function fillMissingBackends(
   raw: Partial<Record<BackendId, BackendStatus>> | undefined,

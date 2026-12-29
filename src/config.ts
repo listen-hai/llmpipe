@@ -42,11 +42,13 @@ export interface AppConfig {
   codexBin: string | null;
   agyBin: string | null;
   opencodeBin: string | null;
+  grokBin: string | null;
   claudeModeAEnabled: boolean;
   skipClaude: boolean;
   skipCodex: boolean;
   skipAgy: boolean;
   skipOpencode: boolean;
+  skipGrok: boolean;
   allowedWorkspaces: string[];
   allowYolo: boolean;
   allowedWorkspacesFromEnv: boolean;
@@ -74,17 +76,19 @@ function parseBoolOptional(raw: string | undefined): boolean | undefined {
   return undefined;
 }
 
-function whichBinary(name: string, override?: string): string | null {
+function whichBinary(name: string, override?: string, userHome = os.homedir()): string | null {
   if (override && override.trim()) {
     const p = override.trim();
     return fs.existsSync(p) ? p : null;
   }
   try {
     const out = execFileSync('which', [name], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-    return out || null;
+    if (out) return out;
   } catch {
-    return null;
+    // fallback below
   }
+  const localCandidate = path.join(userHome, '.local', 'bin', name);
+  return fs.existsSync(localCandidate) ? localCandidate : null;
 }
 
 export function isSameDir(a: string, b: string): boolean {
@@ -201,15 +205,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     claudeConfigDir,
     codexHome,
     emptyCwd,
-    claudeBin: whichBinary('claude', env.LLMPIPE_CLAUDE_BIN),
-    codexBin: whichBinary('codex', env.LLMPIPE_CODEX_BIN),
-    agyBin: whichBinary('agy', env.LLMPIPE_AGY_BIN),
-    opencodeBin: whichBinary('opencode', env.LLMPIPE_OPENCODE_BIN),
+    claudeBin: whichBinary('claude', env.LLMPIPE_CLAUDE_BIN, userHome),
+    codexBin: whichBinary('codex', env.LLMPIPE_CODEX_BIN, userHome),
+    agyBin: whichBinary('agy', env.LLMPIPE_AGY_BIN, userHome),
+    opencodeBin: whichBinary('opencode', env.LLMPIPE_OPENCODE_BIN, userHome),
+    grokBin: whichBinary('grok', env.LLMPIPE_GROK_BIN, userHome),
     claudeModeAEnabled,
     skipClaude: parseBoolOptional(env.LLMPIPE_SKIP_CLAUDE) ?? false,
     skipCodex: parseBoolOptional(env.LLMPIPE_SKIP_CODEX) ?? false,
     skipAgy: parseBoolOptional(env.LLMPIPE_SKIP_AGY) ?? false,
     skipOpencode: parseBoolOptional(env.LLMPIPE_SKIP_OPENCODE) ?? false,
+    skipGrok: parseBoolOptional(env.LLMPIPE_SKIP_GROK) ?? false,
     allowedWorkspaces,
     allowYolo,
     allowedWorkspacesFromEnv,

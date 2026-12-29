@@ -30,7 +30,7 @@ Usage:
   llmpipe status [--json]           Show gateway status, run mode, autostart, quotas & traffic summary
   llmpipe quotas                    Query normalized quotas & estimated spend across backends
   llmpipe models                    List advertised OpenAI Model API models
-  llmpipe doctor                    Probe local codex, claude, agy, and opencode binaries & logins directly
+  llmpipe doctor                    Probe local codex, claude, agy, opencode, and grok binaries & logins directly
   llmpipe uninstall [--yes]         Remove all llmpipe files & autostart cleanly (never touches ~/.codex or ~/.claude)
   llmpipe --version                 Print version
 
@@ -87,6 +87,7 @@ async function runInitWizard(): Promise<void> {
   const claudeSt = runtime.claude.getStatus();
   const agySt = runtime.agy.getStatus();
   const opencodeSt = runtime.opencode.getStatus();
+  const grokSt = runtime.grok.getStatus();
 
   const fmt = (st: typeof codexSt) =>
     !st.installed
@@ -98,7 +99,8 @@ async function runInitWizard(): Promise<void> {
   console.log(`  ${fmt(codexSt)}`);
   console.log(`  ${fmt(claudeSt)}`);
   console.log(`  ${fmt(agySt)}`);
-  console.log(`  ${fmt(opencodeSt)}\n`);
+  console.log(`  ${fmt(opencodeSt)}`);
+  console.log(`  ${fmt(grokSt)}\n`);
 
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   try {
@@ -454,7 +456,7 @@ async function runStatusCommand(subArgs: string[]): Promise<void> {
     >;
 
     console.log('\nBackends:');
-    for (const name of ['codex', 'claude', 'agy', 'opencode']) {
+    for (const name of ['codex', 'claude', 'agy', 'opencode', 'grok']) {
       const b = backends[name];
       if (!b) continue;
       const dot = !b.installed ? '✕' : b.loggedIn ? '●' : '○';
@@ -473,11 +475,13 @@ async function runStatusCommand(subArgs: string[]): Promise<void> {
               .slice(0, 3)
               .map((w) => `${w.name} ${w.remainingPercent === null ? 'n/a' : `${Math.round(w.remainingPercent)}%`}`)
               .join('  ')
-          : b.loggedIn
-            ? name === 'opencode'
-              ? `${b.modelsCount} models via opencode acp`
-              : 'no quota telemetry yet'
-            : b.note || 'not logged in';
+          : !b.installed
+            ? 'not installed'
+            : b.loggedIn
+              ? name === 'opencode'
+                ? `${b.modelsCount} models via opencode acp`
+                : 'no quota telemetry yet'
+              : 'not logged in';
       console.log(`  ${dot} ${name.padEnd(8)}  ${access}  ${qStr}`);
     }
     console.log('\nTip: run `llmpipe tui` to attach monitor, or `llmpipe status --json` for raw JSON.\n');
@@ -642,6 +646,7 @@ async function main(): Promise<void> {
       active.runtime.claude.getStatus(),
       active.runtime.agy.getStatus(),
       active.runtime.opencode.getStatus(),
+      active.runtime.grok.getStatus(),
     ]) {
       const access =
         st.modeAEnabled && st.modeBEnabled
@@ -721,6 +726,7 @@ async function main(): Promise<void> {
               claude: runtime.claude.getStatus(),
               agy: runtime.agy.getStatus(),
               opencode: runtime.opencode.getStatus(),
+              grok: runtime.grok.getStatus(),
             },
           },
           null,

@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-**Local TypeScript SDK & ACP gateway for your personal Codex, Claude Code, Antigravity, and OpenCode logins** — exposing native OpenAI Chat Completions, OpenAI Responses API, Streamable HTTP MCP coding agent delegation, normalized quota & token cost monitoring, and a lazy-loaded Ink TUI (English / 中文).
+**Local TypeScript SDK & ACP gateway for your personal Codex, Claude Code, Antigravity, OpenCode, and Grok logins** — exposing native OpenAI Chat Completions, OpenAI Responses API, Streamable HTTP MCP coding agent delegation, normalized quota & token cost monitoring, and a lazy-loaded Ink TUI (English / 中文).
 
 ---
 
@@ -16,6 +16,7 @@
 | **Claude** (`claude/*`) | **Full** (in-process raw JSON Schema MCP server, parallel `toolu_*` calls, base64 images & PDFs) | **Full** (full `claude_code` preset, native tools, session resume) | `@anthropic-ai/claude-agent-sdk` |
 | **Antigravity** (`agy/*`) | Not exposed by design (see [COMPLIANCE.md](COMPLIANCE.md)) | **Full** (persistent `agy acp`, model/effort switching, workspace-scoped permissions) | `agy acp` + `@agentclientprotocol/sdk` |
 | **OpenCode** (`opencode/*`) | Not exposed by design (ACP coding agent only) | **Full** (persistent `opencode acp`, ask-by-default permissions, all configured OpenCode providers) | `opencode acp` + `@agentclientprotocol/sdk` |
+| **Grok** (`grok/*`) | Not exposed by design (ACP coding agent only) | **Full** (persistent `grok agent --no-leader stdio`, `read-only` plan mode or explicit `yolo`, JSON quota telemetry) | `grok agent stdio` + `@agentclientprotocol/sdk` |
 
 ---
 
@@ -27,6 +28,7 @@
   - `claude`
   - `agy login`
   - `opencode` (optional; reuses your configured providers)
+  - `grok` (optional; free tier & X/Grok subscriptions supported via `grok login`)
 
 ---
 
@@ -114,7 +116,7 @@ curl http://127.0.0.1:42069/v1/responses \
 Always protected by Bearer auth (`~/.llmpipe/agent-token`, mode `0600`, or `LLMPIPE_TOKEN`) and explicit directory allowlisting (`LLMPIPE_ALLOWED_WORKSPACES`).
 
 - **MCP Streamable HTTP (`POST /mcp`)** exposes:
-  - `agent_run` — synchronous native coding agent turn (`backend: "codex" | "claude" | "agy" | "opencode"`, `permission_mode: "read-only" | "workspace-write" | "yolo"`)
+  - `agent_run` — synchronous native coding agent turn (`backend: "codex" | "claude" | "agy" | "opencode" | "grok"`, `permission_mode: "read-only" | "workspace-write" | "yolo"`)
   - `agent_start` / `agent_result` / `agent_cancel` / `agent_list` — non-blocking background runs for long tasks
   - `gateway_quotas` — read-only normalized remaining quotas & estimated spend summary
 - **REST mirror**: `POST /v1/agents/run`, `POST /v1/agents/cancel`, `GET /v1/agents`

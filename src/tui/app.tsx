@@ -64,7 +64,7 @@ function createMouseEventBus(): MouseEventBus {
 }
 
 type TabId = 'monitor' | 'models' | 'connect' | 'manage';
-type FilterId = 'all' | 'codex' | 'claude' | 'agy' | 'opencode' | 'error';
+type FilterId = 'all' | 'codex' | 'claude' | 'agy' | 'opencode' | 'grok' | 'error';
 type ManageActionId =
   | 'autostart'
   | 'port'
@@ -87,8 +87,8 @@ type ActiveDialog =
     }
   | { kind: 'typed-confirm'; action: 'uninstall'; prompt: string; expected: string; value: string };
 
-const FILTERS: FilterId[] = ['all', 'codex', 'claude', 'agy', 'opencode', 'error'];
-const BACKENDS: BackendId[] = ['codex', 'claude', 'agy', 'opencode'];
+const FILTERS: FilterId[] = ['all', 'codex', 'claude', 'agy', 'opencode', 'grok', 'error'];
+const BACKENDS: BackendId[] = ['codex', 'claude', 'agy', 'opencode', 'grok'];
 const MANAGE_ACTIONS: ManageActionId[] = [
   'autostart',
   'port',
@@ -253,7 +253,7 @@ function BackendRow({
           ? t.accessApiOnly
           : t.accessOff;
   const versionShort = (st.version || '')
-    .replace(/^codex-cli\s+/i, 'v')
+    .replace(/^(?:codex-cli|grok)\s+/i, 'v')
     .replace(/\s*\(.*\)$/, '')
     .slice(0, 12);
 
@@ -316,11 +316,13 @@ function BackendRow({
           ))
         ) : (
           <Text dimColor wrap="truncate-end">
-            {st.loggedIn
-              ? backend === 'opencode'
-                ? t.modelsViaAcp(st.modelsCount)
-                : t.noQuotaYet
-              : st.note || t.notLoggedIn}
+            {!st.installed
+              ? 'not installed'
+              : st.loggedIn
+                ? backend === 'opencode'
+                  ? t.modelsViaAcp(st.modelsCount)
+                  : t.noQuotaYet
+                : t.notLoggedIn}
           </Text>
         )}
         {quota.overage ? (
@@ -927,7 +929,7 @@ function GatewayDashboard({
     }
   });
 
-  const listHeight = Math.max(3, rows - (showDetail && selectedEntry ? 22 : 16));
+  const listHeight = Math.max(3, rows - (showDetail && selectedEntry ? 23 : 17));
   const startRow = Math.max(
     0,
     Math.min(resolvedIdx - Math.floor(listHeight / 2), Math.max(0, visibleLogs.length - listHeight)),
@@ -1027,12 +1029,15 @@ function GatewayDashboard({
     if (!snapshot) return;
 
     if (tab === 'monitor') {
-      if (ev.row === 12 && ev.col >= columns - 22) {
+      if (rows < 18) return;
+      // Header (3) + Backends box (3 + BACKENDS.length) + Traffic border (1) -> header row is 8 + BACKENDS.length
+      const trafficHeaderRow = 8 + BACKENDS.length;
+      if (ev.row === trafficHeaderRow && ev.col >= columns - 22) {
         setFilterIdx((i) => (i + 1) % FILTERS.length);
         setSelectedId(null);
         return;
       }
-      const rowOffset = ev.row - 13;
+      const rowOffset = ev.row - (trafficHeaderRow + 1);
       if (rowOffset >= 0 && rowOffset < windowLogs.length) {
         const clicked = windowLogs[rowOffset];
         if (clicked) {
@@ -1061,7 +1066,7 @@ function GatewayDashboard({
     return mouseBus.subscribe((ev) => mouseHandlerRef.current(ev));
   }, [mouseBus]);
 
-  if (columns < 55 || rows < 14) {
+  if (columns < 55 || rows < 16) {
     return (
       <Box flexDirection="column" padding={1}>
         <Text color="yellow" bold>
@@ -1260,22 +1265,26 @@ function GatewayDashboard({
 
           {/* Live Traffic + Token & Estimated Spend Summary */}
           <Box flexDirection="column" borderStyle="single" borderColor="gray" paddingX={1} flexGrow={1}>
-            <Box justifyContent="space-between">
-              <Text bold>
-                {t.liveTraffic}{' '}
-                <Text dimColor>
-                  ({summary?.totalRequests ?? 0} req · {summary?.inFlightRequests ?? 0} active · {hitRate}% live ·{' '}
-                  {summary?.errorRequests ?? 0} err · in:{formatTokens(summary?.totalPromptTokens)} out:
-                  {formatTokens(summary?.totalCompletionTokens)} ·{' '}
+            <Box justifyContent="space-between" height={1} overflow="hidden" flexShrink={0}>
+              <Box flexShrink={1} overflow="hidden">
+                <Text bold wrap="truncate-end">
+                  {t.liveTraffic}{' '}
+                  <Text dimColor>
+                    ({summary?.totalRequests ?? 0} req · {summary?.inFlightRequests ?? 0} active · {hitRate}% live ·{' '}
+                    {summary?.errorRequests ?? 0} err · in:{formatTokens(summary?.totalPromptTokens)} out:
+                    {formatTokens(summary?.totalCompletionTokens)} ·{' '}
+                  </Text>
+                  <Text color="green">
+                    {formatCostUsd(summary?.totalEstimatedCostUsd ?? 0)} {t.estApiValue}
+                  </Text>
+                  <Text dimColor>)</Text>
                 </Text>
-                <Text color="green">
-                  {formatCostUsd(summary?.totalEstimatedCostUsd ?? 0)} {t.estApiValue}
+              </Box>
+              <Box flexShrink={0} marginLeft={1}>
+                <Text color="cyan">
+                  [{t.filterLabel}: {activeFilter}]
                 </Text>
-                <Text dimColor>)</Text>
-              </Text>
-              <Text color="cyan">
-                [{t.filterLabel}: {activeFilter}]
-              </Text>
+              </Box>
             </Box>
 
             {windowLogs.length === 0 ? (
@@ -1313,30 +1322,34 @@ function GatewayDashboard({
                 const costTag = item.estimatedCostUsd ? ` ${formatCostUsd(item.estimatedCostUsd)}` : '';
 
                 return (
-                  <Box key={item.id} flexDirection="row">
-                    <Text color={isSelected ? 'cyan' : undefined} bold={isSelected}>
-                      {isSelected ? '▸ ' : '  '}
-                    </Text>
-                    <Text dimColor>{formatTime(item.ts)} </Text>
-                    <Text color="white" bold={isSelected}>
-                      {apiTag}{' '}
-                    </Text>
-                    <Text color={isSelected ? 'cyan' : undefined}>{targetTag} </Text>
-                    <Text color={modeColor}>{modeTag} </Text>
-                    <Text color={statusColor} bold>
-                      {stTag.padEnd(4)}{' '}
-                    </Text>
-                    <Text dimColor>{formatDuration(item.durationMs).padStart(6)} </Text>
-                    <Text dimColor>
-                      in:{formatTokens(item.promptTokens)}
-                      {cachePct} out:{formatTokens(item.completionTokens)}
-                    </Text>
-                    {costTag ? <Text color="green">{costTag}</Text> : null}
-                    {item.error ? (
-                      <Text color="red" wrap="truncate-end">
-                        {' '}
-                        {item.error}
+                  <Box key={item.id} flexDirection="row" height={1} overflow="hidden" flexShrink={0}>
+                    <Box flexShrink={0}>
+                      <Text color={isSelected ? 'cyan' : undefined} bold={isSelected}>
+                        {isSelected ? '▸ ' : '  '}
                       </Text>
+                      <Text dimColor>{formatTime(item.ts)} </Text>
+                      <Text color="white" bold={isSelected}>
+                        {apiTag}{' '}
+                      </Text>
+                      <Text color={isSelected ? 'cyan' : undefined}>{targetTag} </Text>
+                      <Text color={modeColor}>{modeTag} </Text>
+                      <Text color={statusColor} bold>
+                        {stTag.padEnd(4)}{' '}
+                      </Text>
+                      <Text dimColor>{formatDuration(item.durationMs).padStart(6)} </Text>
+                      <Text dimColor>
+                        in:{formatTokens(item.promptTokens)}
+                        {cachePct} out:{formatTokens(item.completionTokens)}
+                      </Text>
+                      {costTag ? <Text color="green">{costTag}</Text> : null}
+                    </Box>
+                    {item.error ? (
+                      <Box flexShrink={1} overflow="hidden">
+                        <Text color="red" wrap="truncate-end">
+                          {' '}
+                          {item.error.replace(/\s+/g, ' ')}
+                        </Text>
+                      </Box>
                     ) : null}
                   </Box>
                 );
@@ -1505,9 +1518,9 @@ function GatewayDashboard({
             <Box marginTop={1}>
               <Text dimColor>
                 Access: <Text color="green">codex</Text> ({t.accessApiAgent}) · <Text color="green">claude</Text> (
-                {t.accessApiAgent}) · <Text color="blue">agy</Text> ({t.accessAgentOnly}/ACP) ·{' '}
-                <Text color="blue">opencode</Text> ({t.accessAgentOnly}/ACP) | {t.defaultModel}:{' '}
-                <Text color="white">{snapshot.default_model}</Text>
+                {t.accessApiAgent}) · <Text color="blue">agy</Text> ({t.accessAgentOnly}) ·{' '}
+                <Text color="blue">opencode</Text> ({t.accessAgentOnly}) · <Text color="blue">grok</Text> (
+                {t.accessAgentOnly}) | {t.defaultModel}: <Text color="white">{snapshot.default_model}</Text>
               </Text>
             </Box>
           </Box>

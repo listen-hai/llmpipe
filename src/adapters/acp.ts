@@ -39,8 +39,14 @@ export interface AcpBackendProfile {
   versionArgs?: string[];
   skip: boolean;
   defaultModel: string;
-  /** Config option id for permission mode (`session/set_config_option`); omit if unsupported. */
+  /** Config option id for permission mode (`session/set_config_option`); omit if using `useSetModeRpc`. */
   modeConfigId?: string;
+  /** Use standard ACP `session/set_mode` RPC (`{ sessionId, modeId }`) instead of `session/set_config_option`. */
+  useSetModeRpc?: boolean;
+  /** Optional pre-flight permission policy check (e.g. fail-closed when backend lacks per-tool permission prompts). */
+  validatePermissionMode?: (mode: AgentPermissionMode, allowYolo: boolean) => void;
+  /** Require session/load to return a verifiable matching cwd (or reject unknown sessions after restart). */
+  verifyLoadedSessionCwd?: boolean;
   /** Config option id for model override (`session/set_config_option`); omit if unsupported. */
   modelConfigId?: string;
   /** Config option id for reasoning effort (`session/set_config_option`); omit if unsupported. */
@@ -60,6 +66,8 @@ interface ActiveAcpPrompt {
   reasoning: string;
   cwd: string;
   permissionMode: AgentPermissionMode;
+  expectedMode?: string;
+  modeViolation?: string;
 }
 
 function isPathInsideDir(rootDir: string, candidatePath: string): boolean {
@@ -208,7 +216,10 @@ export class AcpAdapter {
   private quota: BackendQuota | null = null;
 
   private readonly activePrompts = new Map<string, ActiveAcpPrompt>();
-  private readonly knownSessions = new Map<string, { cwd: string; model: string }>();
+  /** Sessions currently loaded in the live child process (cleared when child exits). */
+  private readonly loadedSessions = new Map<string, { cwd: string; model: string }>();
+  /** Authoritative session -> cwd binding preserved across child restarts (Round-10 P0 #6). */
+  private readonly sessionCwds = new Map<string, string>();
 
   constructor(cfg: AppConfig, profile: AcpBackendProfile, telemetry?: TelemetryHub) {
     this.cfg = cfg;
@@ -294,7 +305,7 @@ export class AcpAdapter {
     if (this.proc === target) {
       this.proc = null;
       this.conn = null;
-      this.knownSessions.clear();
+      this.loadedSessions.clear();
       this.activePrompts.clear();
     }
   }
@@ -348,7 +359,7 @@ export class AcpAdapter {
       if (this.proc === child) {
         this.proc = null;
         this.conn = null;
-        this.knownSessions.clear();
+        this.loadedSessions.clear();
         this.activePrompts.clear();
       }
     });
@@ -373,11 +384,26 @@ export class AcpAdapter {
       .onNotification('session/update', async (ctx) => {
         const p = ctx.params as unknown as {
           sessionId?: string;
-          update?: { sessionUpdate?: string; content?: { type?: string; text?: string } };
+          update?: { sessionUpdate?: string; currentModeId?: string; content?: { type?: string; text?: string } };
         };
         const active = p.sessionId ? this.activePrompts.get(p.sessionId) : undefined;
         if (!active || !p.update) return;
         const kind = p.update.sessionUpdate;
+        // Round-10 #5 defense-in-depth: abort immediately if a non-yolo session drifts out of expected mode mid-turn
+        if (
+          kind === 'current_mode_update' &&
+          active.permissionMode !== 'yolo' &&
+          active.expectedMode &&
+          typeof p.update.currentModeId === 'string' &&
+          p.update.currentModeId !== active.expectedMode
+        ) {
+          active.modeViolation = `Unexpected ACP mode change from "${active.expectedMode}" to "${p.update.currentModeId}"`;
+          if (p.sessionId && this.conn) {
+            this.conn.agent.notify('session/cancel', { sessionId: p.sessionId } as never).catch(() => {});
+          }
+          this.killAndResetChild(child);
+          return;
+        }
         const txt = p.update.content?.text;
         if (!txt) return;
         if (kind === 'agent_message_chunk') {
@@ -414,9 +440,12 @@ export class AcpAdapter {
     }
     if (signal.aborted) throw new GatewayError(499, 'cancelled', 'Agent run cancelled');
 
+    const requestedPermMode = input.permissionMode ?? 'read-only';
+    this.profile.validatePermissionMode?.(requestedPermMode, this.cfg.allowYolo);
+
     if (input.sessionId) {
-      const existing = this.knownSessions.get(input.sessionId);
-      if (existing && !isSameDir(existing.cwd, input.cwd)) {
+      const boundCwd = this.sessionCwds.get(input.sessionId) ?? this.loadedSessions.get(input.sessionId)?.cwd;
+      if (boundCwd && !isSameDir(boundCwd, input.cwd)) {
         throw new GatewayError(
           409,
           'session_cwd_mismatch',
@@ -448,10 +477,10 @@ export class AcpAdapter {
       if (signal.aborted) throw new GatewayError(499, 'cancelled', 'Agent run cancelled');
       signal.addEventListener('abort', onAbort, { once: true });
 
-      // Re-verify session cwd after acquiring semaphore (in case state changed while queued)
+      // Re-verify session cwd after acquiring semaphore (preserved across child restarts)
       if (sessionId) {
-        const queuedExisting = this.knownSessions.get(sessionId);
-        if (queuedExisting && !isSameDir(queuedExisting.cwd, input.cwd)) {
+        const queuedBoundCwd = this.sessionCwds.get(sessionId) ?? this.loadedSessions.get(sessionId)?.cwd;
+        if (queuedBoundCwd && !isSameDir(queuedBoundCwd, input.cwd)) {
           throw new GatewayError(
             409,
             'session_cwd_mismatch',
@@ -470,19 +499,42 @@ export class AcpAdapter {
           ? input.model.slice(backend.length + 1)
           : input.model;
 
-      const knownExisting = sessionId ? this.knownSessions.get(sessionId) : undefined;
-      let resolvedModel = requestedModel || knownExisting?.model || this.profile.defaultModel;
-      if (sessionId && !knownExisting) {
+      const loadedExisting = sessionId ? this.loadedSessions.get(sessionId) : undefined;
+      let resolvedModel = requestedModel || loadedExisting?.model || this.profile.defaultModel;
+      if (sessionId && !loadedExisting) {
+        type LoadedSessionRes = {
+          cwd?: string;
+          _meta?: { 'x.ai/sessionDetail'?: { cwd?: string } };
+        };
+        let loadedRes: LoadedSessionRes | null = null;
         try {
-          await raceWithAbortAndTimeout(
+          loadedRes = (await raceWithAbortAndTimeout(
             conn.agent.request('session/load', { sessionId, cwd: input.cwd, mcpServers: [] } as never),
             signal,
             setupTimeoutMs,
             backend,
             'session/load',
-          );
+          )) as unknown as LoadedSessionRes;
         } catch (err) {
           throw mapAcpRpcError(err, backend, 'session/load');
+        }
+        // Round-10 P0 #6: Verify the restored session's actual cwd matches the allowlisted input.cwd
+        const reportedCwd = loadedRes?._meta?.['x.ai/sessionDetail']?.cwd ?? loadedRes?.cwd;
+        if (reportedCwd) {
+          this.sessionCwds.set(sessionId, reportedCwd);
+          if (!isSameDir(reportedCwd, input.cwd)) {
+            throw new GatewayError(
+              409,
+              'session_cwd_mismatch',
+              `Cannot continue ${backend} session in a different workspace cwd`,
+            );
+          }
+        } else if (this.profile.verifyLoadedSessionCwd && !this.sessionCwds.has(sessionId)) {
+          throw new GatewayError(
+            409,
+            'session_cwd_unverified',
+            `Cannot verify workspace cwd for ${backend} session "${sessionId}" after restart`,
+          );
         }
       } else if (!sessionId) {
         let created: {
@@ -506,30 +558,6 @@ export class AcpAdapter {
           ? created.configOptions?.find((c) => c.id === this.profile.modelConfigId)?.currentValue
           : undefined;
         resolvedModel = created.models?.currentModelId || optModel || resolvedModel;
-      }
-
-      if (this.profile.modeConfigId) {
-        const acpMode = this.profile.mapPermissionMode(permissionMode);
-        try {
-          await raceWithAbortAndTimeout(
-            conn.agent.request('session/set_config_option', {
-              sessionId,
-              configId: this.profile.modeConfigId,
-              value: acpMode,
-            } as never),
-            signal,
-            setupTimeoutMs,
-            backend,
-            `session/set_config_option(${this.profile.modeConfigId})`,
-          );
-        } catch (err) {
-          if (err instanceof GatewayError) throw err;
-          throw new GatewayError(
-            502,
-            'mode_enforcement_failed',
-            `Failed to enforce ${backend} ACP mode "${acpMode}": ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
       }
 
       if (requestedModel && this.profile.modelConfigId) {
@@ -556,8 +584,6 @@ export class AcpAdapter {
         }
       }
 
-      this.knownSessions.set(sessionId, { cwd: input.cwd, model: resolvedModel });
-
       if (input.effort && this.profile.effortConfigId) {
         await raceWithAbortAndTimeout(
           conn.agent.request('session/set_config_option', {
@@ -573,7 +599,67 @@ export class AcpAdapter {
         if (signal.aborted) throw new GatewayError(499, 'cancelled', 'Agent run cancelled');
       }
 
-      const active: ActiveAcpPrompt = { text: '', reasoning: '', cwd: input.cwd, permissionMode };
+      // Round-10 #5: Enforce permission mode as the FINAL step right before session/prompt
+      let expectedMode: string | undefined;
+      if (this.profile.useSetModeRpc) {
+        const acpMode = this.profile.mapPermissionMode(permissionMode);
+        expectedMode = acpMode;
+        try {
+          await raceWithAbortAndTimeout(
+            conn.agent.request('session/set_mode', {
+              sessionId,
+              modeId: acpMode,
+            } as never),
+            signal,
+            setupTimeoutMs,
+            backend,
+            `session/set_mode(${acpMode})`,
+          );
+        } catch (err) {
+          if (err instanceof GatewayError) throw err;
+          throw new GatewayError(
+            502,
+            'mode_enforcement_failed',
+            `Failed to enforce ${backend} ACP mode "${acpMode}": ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      } else if (this.profile.modeConfigId) {
+        const acpMode = this.profile.mapPermissionMode(permissionMode);
+        expectedMode = acpMode;
+        try {
+          await raceWithAbortAndTimeout(
+            conn.agent.request('session/set_config_option', {
+              sessionId,
+              configId: this.profile.modeConfigId,
+              value: acpMode,
+            } as never),
+            signal,
+            setupTimeoutMs,
+            backend,
+            `session/set_config_option(${this.profile.modeConfigId})`,
+          );
+        } catch (err) {
+          if (err instanceof GatewayError) throw err;
+          throw new GatewayError(
+            502,
+            'mode_enforcement_failed',
+            `Failed to enforce ${backend} ACP mode "${acpMode}": ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+
+      this.loadedSessions.set(sessionId, { cwd: input.cwd, model: resolvedModel });
+      if (!this.sessionCwds.has(sessionId)) {
+        this.sessionCwds.set(sessionId, input.cwd);
+      }
+
+      const active: ActiveAcpPrompt = {
+        text: '',
+        reasoning: '',
+        cwd: input.cwd,
+        permissionMode,
+        ...(expectedMode ? { expectedMode } : {}),
+      };
       this.activePrompts.set(sessionId, active);
 
       const remainingMs = Math.max(1_000, totalTimeoutMs - (Date.now() - t0));
@@ -581,15 +667,18 @@ export class AcpAdapter {
         sessionId,
         prompt: [{ type: 'text', text: input.prompt }],
       });
+      type RawAcpUsage = {
+        inputTokens?: number;
+        outputTokens?: number;
+        totalTokens?: number;
+        thoughtTokens?: number;
+        reasoningTokens?: number;
+        cachedReadTokens?: number;
+      };
       let res: {
         stopReason?: string;
-        usage?: {
-          inputTokens?: number;
-          outputTokens?: number;
-          totalTokens?: number;
-          thoughtTokens?: number;
-          cachedReadTokens?: number;
-        };
+        usage?: RawAcpUsage;
+        _meta?: RawAcpUsage & { usage?: RawAcpUsage };
       };
       try {
         res = (await raceWithAbortAndTimeout(
@@ -600,23 +689,29 @@ export class AcpAdapter {
           'session/prompt',
         )) as unknown as typeof res;
       } catch (err) {
+        if (active.modeViolation) {
+          throw new GatewayError(403, 'mode_violation', active.modeViolation, false);
+        }
         throw mapAcpRpcError(err, backend, 'session/prompt');
+      }
+      if (active.modeViolation) {
+        throw new GatewayError(403, 'mode_violation', active.modeViolation, false);
       }
 
       let usage: NormalizedUsage | undefined;
-      if (res.usage) {
-        const p = Number(res.usage.inputTokens || 0);
-        const c = Number(res.usage.outputTokens || 0);
-        const t = Number(res.usage.totalTokens || p + c);
-        const cached = Number(res.usage.cachedReadTokens || 0);
+      const rawUsage = res.usage ?? res._meta?.usage ?? (res._meta?.inputTokens !== undefined ? res._meta : undefined);
+      if (rawUsage) {
+        const p = Number(rawUsage.inputTokens || 0);
+        const c = Number(rawUsage.outputTokens || 0);
+        const t = Number(rawUsage.totalTokens || p + c);
+        const cached = Number(rawUsage.cachedReadTokens || 0);
+        const reasoningToks = Number(rawUsage.thoughtTokens ?? rawUsage.reasoningTokens ?? 0);
         usage = {
           prompt_tokens: p,
           completion_tokens: c,
           total_tokens: t,
           ...(cached > 0 ? { prompt_tokens_details: { cached_tokens: cached } } : {}),
-          ...(res.usage.thoughtTokens
-            ? { completion_tokens_details: { reasoning_tokens: Number(res.usage.thoughtTokens) } }
-            : {}),
+          ...(reasoningToks > 0 ? { completion_tokens_details: { reasoning_tokens: reasoningToks } } : {}),
         };
       }
 

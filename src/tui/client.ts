@@ -61,6 +61,45 @@ export interface StatusUpdatePayload {
   allow_yolo?: boolean;
 }
 
+const ALL_BACKENDS: BackendId[] = ['codex', 'claude', 'agy', 'opencode', 'grok'];
+
+function fillMissingBackends(
+  raw: Partial<Record<BackendId, BackendStatus>> | undefined,
+): Record<BackendId, BackendStatus> {
+  const out = {} as Record<BackendId, BackendStatus>;
+  for (const b of ALL_BACKENDS) {
+    out[b] = raw?.[b] ?? {
+      backend: b,
+      installed: false,
+      version: null,
+      loggedIn: false,
+      modeAEnabled: false,
+      modeBEnabled: false,
+      running: 0,
+      suspended: 0,
+      modelsCount: 0,
+      quota: null,
+    };
+  }
+  return out;
+}
+
+function fillMissingQuotas(
+  raw: Partial<Record<BackendId, NormalizedBackendQuota>> | undefined,
+): Record<BackendId, NormalizedBackendQuota> {
+  const out = {} as Record<BackendId, NormalizedBackendQuota>;
+  for (const b of ALL_BACKENDS) {
+    out[b] = raw?.[b] ?? {
+      backend: b,
+      installed: false,
+      loggedIn: false,
+      updatedAt: null,
+      windows: [],
+    };
+  }
+  return out;
+}
+
 export interface EventStreamHandlers {
   onConnect: () => void;
   onDisconnect: (errMsg?: string) => void;
@@ -106,8 +145,13 @@ export function startEventStream(
           try {
             const payload = JSON.parse(raw) as Record<string, unknown>;
             if (ev === 'snapshot') {
+              const st = payload.status as GatewayStatusSnapshot;
               handlers.onSnapshot(
-                payload.status as GatewayStatusSnapshot,
+                {
+                  ...st,
+                  backends: fillMissingBackends(st?.backends),
+                  quotas: fillMissingQuotas(st?.quotas),
+                },
                 (payload.logs as RequestLogEntry[]) ?? [],
               );
             } else if (ev === 'request') {
@@ -116,8 +160,8 @@ export function startEventStream(
               handlers.onLogsCleared?.(payload.summary as TelemetrySummary);
             } else if (ev === 'quota' || ev === 'status') {
               handlers.onQuotaOrStatus({
-                backends: payload.backends as Record<BackendId, BackendStatus>,
-                quotas: payload.quotas as Record<BackendId, NormalizedBackendQuota>,
+                backends: fillMissingBackends(payload.backends as Partial<Record<BackendId, BackendStatus>>),
+                quotas: fillMissingQuotas(payload.quotas as Partial<Record<BackendId, NormalizedBackendQuota>>),
                 summary: payload.summary as TelemetrySummary,
                 ...(Array.isArray(payload.allowed_workspaces)
                   ? { allowed_workspaces: payload.allowed_workspaces as string[] }

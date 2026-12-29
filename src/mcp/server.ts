@@ -5,6 +5,7 @@ import { z } from 'zod';
 import type { AgyAdapter } from '../adapters/agy.js';
 import type { ClaudeAdapter } from '../adapters/claude.js';
 import type { CodexAdapter } from '../adapters/codex.js';
+import type { GrokAdapter } from '../adapters/grok.js';
 import type { OpenCodeAdapter } from '../adapters/opencode.js';
 import { reloadRuntimePolicy, VERSION, type AppConfig } from '../config.js';
 import type { TelemetryHub } from '../runtime/telemetry.js';
@@ -17,6 +18,7 @@ export interface AgentOrchestratorDeps {
   claude: ClaudeAdapter;
   agy: AgyAdapter;
   opencode: OpenCodeAdapter;
+  grok: GrokAdapter;
   telemetry: TelemetryHub;
   refreshQuotas: () => Promise<void>;
 }
@@ -343,6 +345,7 @@ export class AgentDelegationService {
     if (backend === 'claude') return this.deps.claude.cancelAgent(id);
     if (backend === 'agy') return this.deps.agy.cancelAgent(id);
     if (backend === 'opencode') return this.deps.opencode.cancelAgent(id);
+    if (backend === 'grok') return this.deps.grok.cancelAgent(id);
     return false;
   }
 
@@ -359,6 +362,7 @@ export class AgentDelegationService {
       claude: this.deps.claude.getStatus(),
       agy: this.deps.agy.getStatus(),
       opencode: this.deps.opencode.getStatus(),
+      grok: this.deps.grok.getStatus(),
     };
     const normalized = this.deps.telemetry.buildNormalizedQuotas(statuses);
     // Strip verbose `raw` payloads for MCP agent context hygiene
@@ -380,6 +384,7 @@ export class AgentDelegationService {
     if (input.backend === 'claude') return this.deps.claude.runAgent(input, signal);
     if (input.backend === 'agy') return this.deps.agy.runAgent(input, signal);
     if (input.backend === 'opencode') return this.deps.opencode.runAgent(input, signal);
+    if (input.backend === 'grok') return this.deps.grok.runAgent(input, signal);
     throw new GatewayError(400, 'invalid_backend', `Unknown backend: ${String(input.backend)}`);
   }
 }
@@ -391,7 +396,7 @@ export function createAgentMcpServer(service: AgentDelegationService, httpSignal
   });
 
   const agentInputShape = {
-    backend: z.enum(['codex', 'claude', 'agy', 'opencode']).describe('Target native agent backend'),
+    backend: z.enum(['codex', 'claude', 'agy', 'opencode', 'grok']).describe('Target native agent backend'),
     cwd: z.string().describe('Absolute path to workspace (must be inside LLMPIPE_ALLOWED_WORKSPACES)'),
     prompt: z.string().describe('Task prompt for the agent'),
     model: z.string().optional().describe('Optional model override'),
@@ -408,7 +413,7 @@ export function createAgentMcpServer(service: AgentDelegationService, httpSignal
     'agent_run',
     {
       description:
-        'Delegate a task synchronously to a native coding agent (codex, claude, agy, or opencode) inside an allowlisted workspace. For long tasks (>60s), prefer agent_start + agent_result.',
+        'Delegate a task synchronously to a native coding agent (codex, claude, agy, opencode, or grok) inside an allowlisted workspace. For long tasks (>60s), prefer agent_start + agent_result.',
       inputSchema: agentInputShape,
     },
     async (args, extra) => {
@@ -477,7 +482,7 @@ export function createAgentMcpServer(service: AgentDelegationService, httpSignal
     {
       description: 'Cancel an active native agent turn by backend and run_id or session_id.',
       inputSchema: {
-        backend: z.enum(['codex', 'claude', 'agy', 'opencode']),
+        backend: z.enum(['codex', 'claude', 'agy', 'opencode', 'grok']),
         session_id: z.string().describe('run_id or session_id to cancel'),
       },
     },
@@ -502,7 +507,7 @@ export function createAgentMcpServer(service: AgentDelegationService, httpSignal
     'gateway_quotas',
     {
       description:
-        'Read normalized remaining quota windows (5h / weekly), backend availability, and request telemetry summary across codex, claude, agy, and opencode.',
+        'Read normalized remaining quota windows (5h / weekly), backend availability, and request telemetry summary across codex, claude, agy, opencode, and grok.',
       inputSchema: {
         refresh: z.boolean().optional().describe('Set true to actively refresh backend quota & model metadata before returning'),
       },

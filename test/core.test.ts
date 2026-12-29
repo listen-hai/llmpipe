@@ -6,6 +6,7 @@ import { isSafeWorkspaceEditRequest, pickPermissionOption } from '../src/adapter
 import { parseAgyModelsOutput, parseAgyUsageOutput } from '../src/adapters/agy.js';
 import { buildClaudeUserContentBlocks, buildToolNameMapper } from '../src/adapters/claude.js';
 import { buildCodexInjectItems } from '../src/adapters/codex.js';
+import { parseGrokModelsOutput, parseGrokUsageJson } from '../src/adapters/grok.js';
 import { parseOpenCodeModelsOutput } from '../src/adapters/opencode.js';
 import { loadConfig, reloadRuntimePolicy, saveUserConfig } from '../src/config.js';
 import { convertResponsesInputToMessages } from '../src/http/responses.js';
@@ -35,6 +36,7 @@ import {
   normalizeAgyQuota,
   normalizeClaudeQuota,
   normalizeCodexQuota,
+  normalizeGrokQuota,
   TelemetryHub,
 } from '../src/runtime/telemetry.js';
 import { detectInitialLang } from '../src/tui/i18n.js';
@@ -121,6 +123,7 @@ describe('routing', () => {
     expect(parseBackendModel('claude/sonnet')).toEqual({ backend: 'claude', model: 'sonnet' });
     expect(parseBackendModel('agy/gemini-4-neon-high')).toEqual({ backend: 'agy', model: 'gemini-4-neon-high' });
     expect(parseBackendModel('opencode/big-pickle')).toEqual({ backend: 'opencode', model: 'big-pickle' });
+    expect(parseBackendModel('grok/grok-4.7')).toEqual({ backend: 'grok', model: 'grok-4.7' });
     expect(parseBackendModel('gpt-6.2-sol')).toEqual({ backend: 'codex', model: 'gpt-6.2-sol' });
     expect(parseBackendModel('sonnet')).toEqual({ backend: 'claude', model: 'sonnet' });
   });
@@ -180,6 +183,34 @@ describe('routing', () => {
         total_tokens: 110_000,
       }),
     ).toBe(0);
+
+    // Grok 4.7 pricing ($2/M uncached input, $0.20/M cached input, $10/M output)
+    expect(
+      estimateUsageCostUsd('grok', 'grok-4.7', {
+        prompt_tokens: 1_000_000,
+        completion_tokens: 100_000,
+        total_tokens: 1_100_000,
+        prompt_tokens_details: { cached_tokens: 500_000 },
+      }),
+    ).toBeCloseTo(2.1, 4);
+
+    // Grok models & JSON usage normalization
+    const grokModels = parseGrokModelsOutput('Default model: grok-4.7\nAvailable models:\n  * grok-4.7 (default)\n  * grok-4.5\n');
+    expect(grokModels.map((m) => m.id)).toEqual(['grok/grok-4.7', 'grok/grok-4.5']);
+    const rawGrokUsage = parseGrokUsageJson(
+      JSON.stringify({
+        status: 'ok',
+        plan: 'Free',
+        period: null,
+        usedPercent: 12.5,
+        resetsAt: new Date(Date.now() + 72 * 3_600_000).toISOString(),
+        payAsYouGo: { mode: 'disabled' },
+      }),
+    );
+    expect(rawGrokUsage).not.toBeNull();
+    const normGrok = normalizeGrokQuota(rawGrokUsage);
+    expect(normGrok.plan).toBe('Free');
+    expect(normGrok.windows[0]).toMatchObject({ name: 'plan', usedPercent: 12.5, remainingPercent: 87.5 });
 
     expect(detectInitialLang({ LLMPIPE_LANG: 'zh' })).toBe('zh');
     expect(detectInitialLang({ LLMPIPE_LANG: 'en', LANG: 'zh_CN.UTF-8' })).toBe('en');

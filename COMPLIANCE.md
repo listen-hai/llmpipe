@@ -1,6 +1,6 @@
 # Compliance & Usage Boundaries
 
-This document explains how `llmpipe` interacts with OpenAI Codex, Anthropic Claude Code, Google Antigravity, and OpenCode, and the boundaries operators should hold. Not legal advice — provider terms evolve and enforcement criteria are not published.
+This document explains how `llmpipe` interacts with OpenAI Codex, Anthropic Claude Code, Google Antigravity, OpenCode, and xAI Grok, and the boundaries operators should hold. Not legal advice — provider terms evolve and enforcement criteria are not published.
 
 ## Architectural Principles
 
@@ -9,9 +9,10 @@ This document explains how `llmpipe` interacts with OpenAI Codex, Anthropic Clau
    - **Claude:** Uses the official `@anthropic-ai/claude-agent-sdk` driving the unmodified `claude` binary.
    - **Antigravity (`agy`):** Uses the official `@agentclientprotocol/sdk` driving the unmodified `agy acp` binary.
    - **OpenCode (`opencode`):** Uses the official `@agentclientprotocol/sdk` driving the unmodified `opencode acp` binary with ask-by-default permissions enforced via `OPENCODE_DISABLE_PROJECT_CONFIG=1` and `OPENCODE_CONFIG_CONTENT`.
+   - **Grok (`grok`):** Uses the official `@agentclientprotocol/sdk` driving the unmodified `grok agent --no-leader stdio` binary; enforces read-only `plan` mode by default and requires explicit `allowYolo` opt-in for unsandboxed `Agent` mode.
    - `llmpipe` **never** reads, extracts, forwards, or stores OAuth tokens, cookies, or refresh tokens from any provider. Each official CLI uses its own existing local login.
 
-2. **Antigravity (`agy`) and OpenCode (`opencode`) are Coding Agent only — never exposed as OpenAI Model API.**
+2. **Antigravity (`agy`), OpenCode (`opencode`), and Grok (`grok`) are Coding Agent only — never exposed as OpenAI Model API.**
    - Google Antigravity terms prohibit repurposing personal Google AI Pro/Ultra subscriptions as a generic raw-model OpenAI proxy.
    - `llmpipe` intentionally disables `agy` and `opencode` on `/v1/chat/completions` & `/v1/responses`, exposing them exclusively through their official Agent Client Protocol (`acp`) via `/mcp` and `/v1/agents/run`.
    - If you need raw Gemini model completions, use the official Gemini API (`GEMINI_API_KEY`) or Vertex AI directly.

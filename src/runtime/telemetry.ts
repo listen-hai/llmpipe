@@ -269,6 +269,34 @@ export function normalizeAgyQuota(raw: Record<string, unknown> | null | undefine
   return { windows };
 }
 
+export function normalizeGrokQuota(raw: Record<string, unknown> | null | undefined): {
+  plan?: string;
+  overage?: boolean;
+  windows: NormalizedQuotaWindow[];
+} {
+  if (!raw || typeof raw !== 'object') return { windows: [] };
+  const plan = typeof raw.plan === 'string' && raw.plan.trim() ? raw.plan.trim() : undefined;
+  const used = explicitPct(raw.usedPercent);
+  const resetsAt = normalizeResetTime(raw.resetsAt);
+  const windows: NormalizedQuotaWindow[] = [];
+  if (used !== null) {
+    // Round-10 P1-3: Never guess weekly vs 5h from remaining reset time; use explicit period or 'plan'
+    const winName =
+      typeof raw.period === 'string' && raw.period.trim() ? raw.period.trim().toLowerCase() : 'plan';
+    windows.push(
+      expireWindowIfElapsed({
+        name: winName,
+        usedPercent: used,
+        remainingPercent: clampPct(100 - used),
+        resetsAt,
+      }),
+    );
+  }
+  const payAsYouGo = raw.payAsYouGo as { mode?: string } | undefined;
+  const overage = payAsYouGo?.mode === 'enabled' && used !== null && used >= 100 ? true : undefined;
+  return { plan, overage, windows };
+}
+
 /**
  * Unified TelemetryHub:
  * - Normalizes heterogeneous provider quotas (Codex JSON-RPC, Claude SDK rate_limit_event, Agy CLI usage)
@@ -448,7 +476,9 @@ export class TelemetryHub {
             ? normalizeClaudeQuota(raw, this.claudeWindows)
             : backend === 'agy'
               ? normalizeAgyQuota(raw)
-              : { windows: [] };
+              : backend === 'grok'
+                ? normalizeGrokQuota(raw)
+                : { windows: [] };
       return {
         backend,
         installed: st.installed,
@@ -466,6 +496,7 @@ export class TelemetryHub {
       claude: normalizeOne('claude', statuses.claude),
       agy: normalizeOne('agy', statuses.agy),
       opencode: normalizeOne('opencode', statuses.opencode),
+      grok: normalizeOne('grok', statuses.grok),
     };
   }
 }

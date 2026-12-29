@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-**面向个人 Codex、Claude Code、Antigravity 与 OpenCode 登录态的本地 TypeScript SDK & ACP 网关** —— 提供原生 OpenAI Chat Completions、OpenAI Responses API、Streamable HTTP MCP 编码代理委托、归一化配额与估算花费监控，以及中英双语懒加载 Ink 终端监控台。
+**面向个人 Codex、Claude Code、Antigravity、OpenCode 与 Grok 登录态的本地 TypeScript SDK & ACP 网关** —— 提供原生 OpenAI Chat Completions、OpenAI Responses API、Streamable HTTP MCP 编码代理委托、归一化配额与估算花费监控，以及中英双语懒加载 Ink 终端监控台。
 
 ---
 
@@ -16,6 +16,7 @@
 | **Claude** (`claude/*`) | **完整支持**（进程内原始 JSON Schema MCP 服务、并行 `toolu_*` 调用、原生 base64 图片与 PDF） | **完整支持**（完整 `claude_code` preset、原生工具、会话恢复） | `@anthropic-ai/claude-agent-sdk` |
 | **Antigravity** (`agy/*`) | 刻意不开放（详见 [COMPLIANCE.md](COMPLIANCE.md)） | **完整支持**（常驻 `agy acp`、模型/思考深度切换、工作区范围权限校验） | `agy acp` + `@agentclientprotocol/sdk` |
 | **OpenCode** (`opencode/*`) | 刻意不开放（仅开放 ACP 原生代理） | **完整支持**（常驻 `opencode acp`、默认逐项询问权限、复用已配好的 OpenCode providers） | `opencode acp` + `@agentclientprotocol/sdk` |
+| **Grok** (`grok/*`) | 刻意不开放（仅开放 ACP 原生代理） | **完整支持**（常驻 `grok agent --no-leader stdio`、`read-only` plan 模式或显式 `yolo`、结构化配额） | `grok agent stdio` + `@agentclientprotocol/sdk` |
 
 ---
 
@@ -27,6 +28,7 @@
   - `claude`
   - `agy login`
   - `opencode`（可选，复用已配置的 provider）
+  - `grok`（可选，支持免费档与 X/Grok 订阅）
 
 ---
 
@@ -104,7 +106,7 @@ llmpipe tui
 始终受 Bearer Token（自动生成的 `~/.llmpipe/agent-token`，权限 `0600`，或 `LLMPIPE_TOKEN`）和目录白名单（`LLMPIPE_ALLOWED_WORKSPACES`）保护。
 
 - **MCP Streamable HTTP（`POST /mcp`）** 提供：
-  - `agent_run` — 同步调用原生编码 Agent（`backend: "codex" | "claude" | "agy" | "opencode"`，`permission_mode: "read-only" | "workspace-write" | "yolo"`）
+  - `agent_run` — 同步调用原生编码 Agent（`backend: "codex" | "claude" | "agy" | "opencode" | "grok"`，`permission_mode: "read-only" | "workspace-write" | "yolo"`）
   - `agent_start` / `agent_result` / `agent_cancel` / `agent_list` — 异步后台长任务控制
   - `gateway_quotas` — 只读工具，让接入 MCP 的 Agent 直接查询各后端剩余配额与估算花费
 - **REST 镜像**：`POST /v1/agents/run`、`POST /v1/agents/cancel`、`GET /v1/agents`

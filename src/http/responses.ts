@@ -547,7 +547,7 @@ export async function handleResponses(c: Context, deps: ResponsesHandlerDeps): P
     typeof raw.instructions === 'string' && raw.instructions.trim() ? raw.instructions : undefined;
   let effectiveTools: OpenAIToolDefinition[] | undefined =
     parsedTools && parsedTools.length > 0 ? parsedTools : undefined;
-  let stickyTarget: { backend: 'codex' | 'claude' | 'agy' | 'opencode'; model: string } | null = null;
+  let stickyTarget: { backend: 'codex' | 'claude' | 'agy' | 'opencode' | 'grok'; model: string } | null = null;
   const explicitModel = raw.model?.trim() || '';
 
   if (raw.previous_response_id) {

@@ -25,6 +25,9 @@ export function parseBackendModel(spec: string): { backend: BackendId; model: st
   if (trimmed.startsWith('opencode/')) {
     return { backend: 'opencode', model: trimmed.slice('opencode/'.length) };
   }
+  if (trimmed.startsWith('grok/')) {
+    return { backend: 'grok', model: trimmed.slice('grok/'.length) };
+  }
   // Bare gpt-*/o1/o3/o4 route to codex; bare Claude names (sonnet, opus, haiku, claude-*) route to claude
   const lc = trimmed.toLowerCase();
   if (lc.startsWith('gpt-') || lc.startsWith('o1') || lc.startsWith('o3') || lc.startsWith('o4')) {

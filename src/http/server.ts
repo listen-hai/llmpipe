@@ -3,6 +3,7 @@ import { Hono } from 'hono';
 import { AgyAdapter } from '../adapters/agy.js';
 import { ClaudeAdapter } from '../adapters/claude.js';
 import { CodexAdapter } from '../adapters/codex.js';
+import { GrokAdapter } from '../adapters/grok.js';
 import { OpenCodeAdapter } from '../adapters/opencode.js';
 import { ensureDirectories, type AppConfig } from '../config.js';
 import { NativeLedger } from '../ledger.js';
@@ -25,6 +26,7 @@ export interface GatewayRuntime {
   claude: ClaudeAdapter;
   agy: AgyAdapter;
   opencode: OpenCodeAdapter;
+  grok: GrokAdapter;
   agents: AgentDelegationService;
   probeAll: () => Promise<void>;
   shutdown: () => Promise<void>;
@@ -39,6 +41,7 @@ export function createGatewayRuntime(cfg: AppConfig): GatewayRuntime {
   const claude = new ClaudeAdapter(cfg, ledger, telemetry);
   const agy = new AgyAdapter(cfg, telemetry);
   const opencode = new OpenCodeAdapter(cfg, telemetry);
+  const grok = new GrokAdapter(cfg, telemetry);
 
   // P1-8: Single-flight quota refresh shared across HTTP & MCP with allSettled resilience
   let inFlightRefresh: Promise<void> | null = null;
@@ -46,7 +49,12 @@ export function createGatewayRuntime(cfg: AppConfig): GatewayRuntime {
   const refreshQuotas = (): Promise<void> => {
     if (inFlightRefresh) return inFlightRefresh;
     if (Date.now() - lastRefreshAt < 2_000) return Promise.resolve();
-    inFlightRefresh = Promise.allSettled([codex.refreshMetadata(), agy.refreshMetadata(), opencode.refreshMetadata()])
+    inFlightRefresh = Promise.allSettled([
+      codex.refreshMetadata(),
+      agy.refreshMetadata(),
+      opencode.refreshMetadata(),
+      grok.refreshMetadata(),
+    ])
       .then(() => {
         lastRefreshAt = Date.now();
         telemetry.notifyStatusChanged();
@@ -58,12 +66,12 @@ export function createGatewayRuntime(cfg: AppConfig): GatewayRuntime {
   };
 
   const runner = new TurnRunner({ cfg, ledger, codex, claude });
-  const agents = new AgentDelegationService({ cfg, codex, claude, agy, opencode, telemetry, refreshQuotas });
+  const agents = new AgentDelegationService({ cfg, codex, claude, agy, opencode, grok, telemetry, refreshQuotas });
 
   const app = new Hono();
   app.use('*', securityMiddleware(cfg));
 
-  registerAdminRoutes(app, { cfg, codex, claude, agy, opencode, agents, telemetry, refreshQuotas });
+  registerAdminRoutes(app, { cfg, codex, claude, agy, opencode, grok, agents, telemetry, refreshQuotas });
 
   app.post('/v1/chat/completions', (c) => handleChatCompletions(c, { cfg, runner, telemetry }));
   app.post('/v1/responses', (c) => handleResponses(c, { cfg, ledger, runner, telemetry }));
@@ -84,9 +92,10 @@ export function createGatewayRuntime(cfg: AppConfig): GatewayRuntime {
     claude,
     agy,
     opencode,
+    grok,
     agents,
     probeAll: async () => {
-      await Promise.all([codex.probe(), claude.probe(), agy.probe(), opencode.probe()]);
+      await Promise.all([codex.probe(), claude.probe(), agy.probe(), opencode.probe(), grok.probe()]);
     },
     shutdown: () => {
       if (!shutdownPromise) {
@@ -95,6 +104,7 @@ export function createGatewayRuntime(cfg: AppConfig): GatewayRuntime {
           claude.shutdown(),
           agy.shutdown(),
           opencode.shutdown(),
+          grok.shutdown(),
         ]).then(() => {
           killAllTrackedChildren();
         });

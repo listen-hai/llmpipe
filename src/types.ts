@@ -1,4 +1,4 @@
-export type BackendId = 'codex' | 'claude' | 'agy' | 'opencode';
+export type BackendId = 'codex' | 'claude' | 'agy' | 'opencode' | 'grok';
 
 export type SessionMode = 'live' | 'one-shot' | 'injected-native' | 'ledger-resume' | 'cold-bootstrap' | 'replayed';
 

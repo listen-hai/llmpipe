@@ -4,6 +4,7 @@ import { z } from 'zod';
 import type { AgyAdapter } from '../adapters/agy.js';
 import type { ClaudeAdapter } from '../adapters/claude.js';
 import type { CodexAdapter } from '../adapters/codex.js';
+import type { GrokAdapter } from '../adapters/grok.js';
 import type { OpenCodeAdapter } from '../adapters/opencode.js';
 import { reloadRuntimePolicy, VERSION, type AppConfig } from '../config.js';
 import type { AgentDelegationService } from '../mcp/server.js';
@@ -16,13 +17,14 @@ export interface AdminDeps {
   claude: ClaudeAdapter;
   agy: AgyAdapter;
   opencode: OpenCodeAdapter;
+  grok: GrokAdapter;
   agents: AgentDelegationService;
   telemetry: TelemetryHub;
   refreshQuotas: () => Promise<void>;
 }
 
 const AgentRunBodySchema = z.object({
-  backend: z.enum(['codex', 'claude', 'agy', 'opencode']),
+  backend: z.enum(['codex', 'claude', 'agy', 'opencode', 'grok']),
   cwd: z.string(),
   prompt: z.string(),
   model: z.string().optional(),
@@ -33,7 +35,7 @@ const AgentRunBodySchema = z.object({
 });
 
 const AgentCancelBodySchema = z.object({
-  backend: z.enum(['codex', 'claude', 'agy', 'opencode']),
+  backend: z.enum(['codex', 'claude', 'agy', 'opencode', 'grok']),
   session_id: z.string(),
 });
 
@@ -68,6 +70,7 @@ export function registerAdminRoutes(app: Hono, deps: AdminDeps): void {
       claude: deps.claude.getStatus(),
       agy: deps.agy.getStatus(),
       opencode: deps.opencode.getStatus(),
+      grok: deps.grok.getStatus(),
     };
     return {
       version: VERSION,
@@ -107,6 +110,7 @@ export function registerAdminRoutes(app: Hono, deps: AdminDeps): void {
       claude: deps.claude.getStatus(),
       agy: deps.agy.getStatus(),
       opencode: deps.opencode.getStatus(),
+      grok: deps.grok.getStatus(),
     };
     return c.json({
       updated_at: new Date().toISOString(),

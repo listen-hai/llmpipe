@@ -46,6 +46,14 @@ export function resolvePricingRate(backend: BackendId, model: string): TokenPric
     return { inputPerM: 2.0, cachedInputPerM: 0.2, outputPerM: 12.0 };
   }
 
+  // xAI Grok models
+  if (backend === 'grok' || m.includes('grok')) {
+    if (m.includes('mini') || m.includes('fast')) {
+      return { inputPerM: 0.3, cachedInputPerM: 0.05, outputPerM: 0.5 };
+    }
+    return { inputPerM: 2.0, cachedInputPerM: 0.2, outputPerM: 10.0 };
+  }
+
   // Common OpenCode / OpenRouter families
   if (m.includes('deepseek')) return { inputPerM: 0.28, cachedInputPerM: 0.028, outputPerM: 0.42 };
   if (m.includes('kimi') || m.includes('qwen')) return { inputPerM: 0.6, cachedInputPerM: 0.15, outputPerM: 2.5 };

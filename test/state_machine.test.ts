@@ -591,7 +591,7 @@ describe('deterministic fake-subprocess state machine regressions (P0-A, P0-B, P
       });
       expect(schemaOnClaude.status).toBe(400);
 
-      // OpenCode on Model API returns explicit 400 mode_not_supported (never falls through to Claude)
+      // OpenCode and Grok on Model API return explicit 400 mode_not_supported (never fall through to Claude)
       const opencodeModelApi = await rt.app.request('/v1/responses', {
         method: 'POST',
         headers,
@@ -601,6 +601,16 @@ describe('deterministic fake-subprocess state machine regressions (P0-A, P0-B, P
         }),
       });
       expect(opencodeModelApi.status).toBe(400);
+
+      const grokModelApi = await rt.app.request('/v1/responses', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model: 'grok/grok-4.7',
+          input: 'hello',
+        }),
+      });
+      expect(grokModelApi.status).toBe(400);
 
       // Responses API explicit 400 on hosted tool and item_reference
       const hostedTool = await rt.app.request('/v1/responses', {

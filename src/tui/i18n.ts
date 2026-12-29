@@ -140,6 +140,7 @@ export interface TuiStrings {
     claude: string;
     agy: string;
     opencode: string;
+    grok: string;
   };
 }
 
@@ -265,8 +266,8 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       chat: 'codex, claude · stream, tools, reasoning, json_schema(codex), img/pdf',
       responses: 'codex, claude · SSE, previous_response_id, tools, json_schema(codex)',
       models: 'available OpenAI Model API models',
-      mcp: 'codex, claude, agy, opencode · agent_run/start/result/cancel, gateway_quotas',
-      agentsRun: 'codex, claude, agy, opencode · REST mirror (read-only / ws-write / yolo)',
+      mcp: 'codex, claude, agy, opencode, grok · agent_run/start/result/cancel, gateway_quotas',
+      agentsRun: 'codex, claude, agy, opencode, grok · REST mirror (read-only / ws-write / yolo)',
       quotas: 'normalized 5h/weekly quotas & estimated spend (?refresh=1)',
       logs: 'metadata-only request logs & token usage (DELETE to clear)',
       events: 'real-time SSE (snapshot, request, quota, status)',
@@ -276,6 +277,7 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       claude: 'Model API (/v1/chat, /v1/responses) + Coding Agent (/mcp, /v1/agents)',
       agy: 'Coding Agent only (agy acp via /mcp, /v1/agents)',
       opencode: 'Coding Agent only (opencode acp via /mcp, /v1/agents)',
+      grok: 'Coding Agent only (grok agent stdio · read-only/yolo)',
     },
   },
   zh: {
@@ -398,8 +400,8 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       chat: 'codex, claude · 流式、原生工具调用、思考过程、json_schema(codex)、图片/PDF',
       responses: 'codex, claude · SSE、previous_response_id、工具调用、json_schema(codex)',
       models: '列出 OpenAI Model API 可用模型',
-      mcp: 'codex, claude, agy, opencode · agent_run/start/result/cancel、gateway_quotas',
-      agentsRun: 'codex, claude, agy, opencode · REST 镜像（read-only / ws-write / yolo）',
+      mcp: 'codex, claude, agy, opencode, grok · agent_run/start/result/cancel、gateway_quotas',
+      agentsRun: 'codex, claude, agy, opencode, grok · REST 镜像（read-only / ws-write / yolo）',
       quotas: '归一化 5h/周配额与估算 API 花费 (?refresh=1)',
       logs: '仅元数据的请求日志与 Token 统计 (DELETE 清空)',
       events: '实时 SSE 事件流 (snapshot, request, quota, status)',
@@ -409,6 +411,7 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       claude: '模型接口 (/v1/chat, /v1/responses) + Coding Agent (/mcp, /v1/agents)',
       agy: '仅 Coding Agent (agy acp · /mcp, /v1/agents)',
       opencode: '仅 Coding Agent (opencode acp · /mcp, /v1/agents)',
+      grok: '仅 Coding Agent (grok agent stdio · read-only/yolo)',
     },
   },
 };

@@ -104,7 +104,7 @@ export class TurnRunner {
   resolveTarget(
     requestedModel: string,
     req: ChatCompletionRequest,
-    stickyBackendModel?: { backend: 'codex' | 'claude' | 'agy' | 'opencode'; model: string } | null,
+    stickyBackendModel?: { backend: 'codex' | 'claude' | 'agy' | 'opencode' | 'grok'; model: string } | null,
   ): ResolvedTarget {
     const { nonSystem } = extractSystemPrompt(req.messages);
     const trailingTools = extractTrailingToolResults(nonSystem);

@@ -85,7 +85,9 @@ function resolveCliEntrypoint(): string {
 }
 
 function buildServicePathEnv(userHome: string): string {
+  // Preserve user's PATH precedence first (e.g. ~/.opencode/bin, ~/.local/bin, shims) before system fallbacks
   const parts = [
+    ...(process.env.PATH ? process.env.PATH.split(path.delimiter) : []),
     path.dirname(resolveStableNodeBin()),
     path.dirname(process.execPath),
     path.join(userHome, '.local', 'bin'),
@@ -95,7 +97,6 @@ function buildServicePathEnv(userHome: string): string {
     '/bin',
     '/usr/sbin',
     '/sbin',
-    ...(process.env.PATH ? process.env.PATH.split(path.delimiter) : []),
   ].filter(Boolean);
   return [...new Set(parts)].join(path.delimiter);
 }
@@ -196,6 +197,15 @@ export function isLocalPortListening(host: string, port: number, timeoutMs = 300
   });
 }
 
+async function waitForLocalPort(host: string, port: number, maxWaitMs = 10_000): Promise<boolean> {
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    if (await isLocalPortListening(host, port, 250)) return true;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  return false;
+}
+
 export function getAutostartStatus(
   platform: NodeJS.Platform = process.platform,
   userHome: string = process.env.HOME || os.homedir(),
@@ -292,11 +302,14 @@ export async function enableAutostart(
       if (!bootstrapped) {
         throw new Error(`launchctl bootstrap failed: ${lastErr}`);
       }
+      const ready = await waitForLocalPort(cfg.host, cfg.port, 10_000);
       return {
         ok: true,
         servicePath,
         startedNow: true,
-        message: `Autostart enabled & started (${servicePath})`,
+        message: ready
+          ? `Autostart enabled & running on http://${cfg.host}:${cfg.port} (${servicePath})`
+          : `Autostart enabled & starting in background (${servicePath}; check \`llmpipe status\` in a few seconds)`,
       };
     }
     return {
@@ -326,13 +339,16 @@ export async function enableAutostart(
   if (res.status !== 0) {
     throw new Error(`systemctl failed: ${(res.stderr || res.stdout || '').trim() || `exit ${res.status}`}`);
   }
+  const ready = shouldLoadNow ? await waitForLocalPort(cfg.host, cfg.port, 10_000) : false;
   return {
     ok: true,
     servicePath,
     startedNow: shouldLoadNow,
     portBusy,
     message: shouldLoadNow
-      ? `Autostart enabled & started (${servicePath})`
+      ? ready
+        ? `Autostart enabled & running on http://${cfg.host}:${cfg.port} (${servicePath})`
+        : `Autostart enabled & starting in background (${servicePath}; check \`llmpipe status\` in a few seconds)`
       : portBusy
         ? `Autostart registered (${servicePath}); port ${cfg.port} is in use so service will start once freed`
         : `Autostart registered (${servicePath}); will launch automatically on login`,

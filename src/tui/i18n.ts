@@ -84,8 +84,7 @@ export interface TuiStrings {
     port: string;
     defaultModel: string;
     yolo: string;
-    addWorkspace: string;
-    clearWorkspaces: string;
+    workspaces: string;
     rotateToken: string;
     update: string;
     upgradeCli: string;
@@ -100,6 +99,9 @@ export interface TuiStrings {
     upgradeCliHint: string;
     port: string;
     defaultModel: string;
+    workspaces: string;
+    workspacesHint: string;
+    workspacesEmpty: string;
     addWorkspace: string;
     confirmEnableYolo: string;
     confirmDisableAutostart: string;
@@ -122,6 +124,8 @@ export interface TuiStrings {
     modelSaved: (model: string) => string;
     yoloToggled: (on: boolean) => string;
     wsAdded: (dir: string) => string;
+    wsExists: (dir: string) => string;
+    wsRemoved: (dir: string) => string;
     wsInvalid: (msg: string) => string;
     wsCleared: string;
     tokenRotated: string;
@@ -238,8 +242,7 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       port: 'Listen Port',
       defaultModel: 'Default Model',
       yolo: 'Allow YOLO permission',
-      addWorkspace: 'Add Allowed Workspace',
-      clearWorkspaces: 'Clear Allowed Workspaces',
+      workspaces: 'Allowed Workspaces',
       rotateToken: 'Rotate Agent Bearer Token',
       update: 'Check & Update llmpipe',
       upgradeCli: 'Upgrade Backend CLI',
@@ -254,7 +257,10 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       upgradeCliHint: '[↑↓] move   [Enter / 1-5] upgrade selected   [Esc] close',
       port: 'Enter new loopback port (1-65535)',
       defaultModel: 'Enter default Model API model (e.g. codex/gpt-6.2-sol or claude/sonnet)',
-      addWorkspace: 'Enter workspace directory path (or * for any directory)',
+      workspaces: 'Allowed Coding Agent Workspaces (hot-applied):',
+      workspacesHint: '[↑↓] select  [a] add  [d/⌫] rm  [c] clear  [Esc] close',
+      workspacesEmpty: '(none configured — press [a] to add a directory or *)',
+      addWorkspace: 'Enter workspace directory path (e.g. ~/Workspace or *)',
       confirmEnableYolo: 'Enable unsandboxed YOLO permission mode for Coding Agent requests?',
       confirmDisableAutostart: 'Disable login auto-start and stop the background service?',
       confirmClearWs: 'Clear all saved Coding Agent workspaces?',
@@ -278,6 +284,8 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       modelSaved: (m) => `Saved default model "${m}" — restart gateway to apply`,
       yoloToggled: (on) => `YOLO ${on ? 'ENABLED' : 'disabled'} (hot-applied)`,
       wsAdded: (d) => `Added workspace ${d} (hot-applied)`,
+      wsExists: (d) => `Already in allowlist: ${d}`,
+      wsRemoved: (d) => `Removed workspace ${d} (hot-applied)`,
       wsInvalid: (m) => `Invalid workspace: ${m}`,
       wsCleared: 'Cleared all saved workspaces (hot-applied)',
       tokenRotated: 'Rotated Agent token — select "Restart Gateway" to apply',
@@ -398,8 +406,7 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       port: '修改监听端口',
       defaultModel: '修改默认模型',
       yolo: '允许 YOLO 权限模式',
-      addWorkspace: '添加工作区白名单',
-      clearWorkspaces: '清空工作区白名单',
+      workspaces: '工作区白名单（逐条管理）',
       rotateToken: '重置 Agent Token',
       update: '检查并更新 llmpipe',
       upgradeCli: '升级后端 CLI（单选）',
@@ -414,7 +421,10 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       upgradeCliHint: '[↑↓] 移动   [回车 / 1-5] 升级选中项   [Esc] 关闭',
       port: '输入新的本地监听端口 (1-65535)',
       defaultModel: '输入默认模型（例如 codex/gpt-6.2-sol 或 claude/sonnet）',
-      addWorkspace: '输入允许访问的目录路径（或输入 * 允许任意目录）',
+      workspaces: 'Coding Agent 允许工作区白名单（立即热生效）：',
+      workspacesHint: '[↑↓] 选择  [a] 新增  [d/⌫] 删除  [c] 清空  [Esc] 关闭',
+      workspacesEmpty: '（暂无目录 — 按 [a] 添加目录路径或 *）',
+      addWorkspace: '输入允许访问的目录路径（例如 ~/Workspace 或 *）',
       confirmEnableYolo: '确定开启无沙箱 YOLO 权限模式？（允许 Coding Agent 免审批执行命令与写入）',
       confirmDisableAutostart: '确定关闭开机自启并停止后台常驻服务？',
       confirmClearWs: '确定清空所有已保存的 Coding Agent 工作区白名单？',
@@ -437,6 +447,8 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       modelSaved: (m) => `默认模型已保存为 "${m}" — 重启网关后生效`,
       yoloToggled: (on) => `YOLO 权限已${on ? '开启' : '关闭'}（立即热生效）`,
       wsAdded: (d) => `已添加工作区 ${d}（立即热生效）`,
+      wsExists: (d) => `该目录已在白名单中: ${d}`,
+      wsRemoved: (d) => `已移除工作区 ${d}（立即热生效）`,
       wsInvalid: (m) => `目录无效: ${m}`,
       wsCleared: '已清空工作区白名单（立即热生效）',
       tokenRotated: 'Agent Token 已重新生成 — 请选择「重启网关」生效',

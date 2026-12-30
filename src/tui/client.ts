@@ -9,6 +9,7 @@ export interface GatewayStatusSnapshot {
   port?: number;
   default_model: string;
   allowed_workspaces: string[];
+  allowed_workspaces_from_env?: boolean;
   allow_yolo: boolean;
   disabled_backends?: BackendId[];
   disabled_backends_from_env?: boolean;
@@ -62,6 +63,7 @@ export interface StatusUpdatePayload {
   quotas: Record<BackendId, NormalizedBackendQuota>;
   summary: TelemetrySummary;
   allowed_workspaces?: string[];
+  allowed_workspaces_from_env?: boolean;
   allow_yolo?: boolean;
   disabled_backends?: BackendId[];
   disabled_backends_from_env?: boolean;
@@ -174,6 +176,9 @@ export function startEventStream(
                 summary: payload.summary as TelemetrySummary,
                 ...(Array.isArray(payload.allowed_workspaces)
                   ? { allowed_workspaces: payload.allowed_workspaces as string[] }
+                  : {}),
+                ...(typeof payload.allowed_workspaces_from_env === 'boolean'
+                  ? { allowed_workspaces_from_env: payload.allowed_workspaces_from_env }
                   : {}),
                 ...(typeof payload.allow_yolo === 'boolean' ? { allow_yolo: payload.allow_yolo } : {}),
                 ...(Array.isArray(payload.disabled_backends)

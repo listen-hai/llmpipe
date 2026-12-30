@@ -76,8 +76,7 @@ type ManageActionId =
   | 'port'
   | 'defaultModel'
   | 'yolo'
-  | 'addWorkspace'
-  | 'clearWorkspaces'
+  | 'workspaces'
   | 'rotateToken'
   | 'update'
   | 'upgradeCli'
@@ -88,10 +87,11 @@ type ManageActionId =
 type ActiveDialog =
   | { kind: 'providers'; cursor: number }
   | { kind: 'upgrade-cli'; cursor: number }
-  | { kind: 'input'; action: 'port' | 'defaultModel' | 'addWorkspace'; prompt: string; value: string }
+  | { kind: 'workspaces'; cursor: number; mode: 'list' | 'add' | 'confirm-clear'; inputValue: string }
+  | { kind: 'input'; action: 'port' | 'defaultModel'; prompt: string; value: string }
   | {
       kind: 'confirm';
-      action: 'enableYolo' | 'disableAutostart' | 'clearWorkspaces' | 'rotateToken' | 'update' | 'reset';
+      action: 'enableYolo' | 'disableAutostart' | 'rotateToken' | 'update' | 'reset';
       prompt: string;
     }
   | { kind: 'typed-confirm'; action: 'uninstall'; prompt: string; expected: string; value: string };
@@ -105,7 +105,7 @@ interface ManageSectionSpec {
 
 const MANAGE_SECTIONS: ManageSectionSpec[] = [
   { key: 'providers', actions: ['providers', 'defaultModel', 'upgradeCli'] },
-  { key: 'access', actions: ['port', 'yolo', 'addWorkspace', 'clearWorkspaces', 'rotateToken'] },
+  { key: 'access', actions: ['port', 'yolo', 'workspaces', 'rotateToken'] },
   { key: 'service', actions: ['autostart', 'restart', 'update', 'reset', 'uninstall'] },
 ];
 
@@ -515,6 +515,9 @@ function GatewayDashboard({
                   ...(update.allowed_workspaces !== undefined
                     ? { allowed_workspaces: update.allowed_workspaces }
                     : {}),
+                  ...(update.allowed_workspaces_from_env !== undefined
+                    ? { allowed_workspaces_from_env: update.allowed_workspaces_from_env }
+                    : {}),
                   ...(update.allow_yolo !== undefined ? { allow_yolo: update.allow_yolo } : {}),
                   ...(update.disabled_backends !== undefined
                     ? { disabled_backends: update.disabled_backends }
@@ -697,12 +700,9 @@ function GatewayDashboard({
       }
       return;
     }
-    if (action === 'addWorkspace') {
-      setDialog({ kind: 'input', action: 'addWorkspace', prompt: t.managePrompts.addWorkspace, value: '~/Workspace' });
-      return;
-    }
-    if (action === 'clearWorkspaces') {
-      setDialog({ kind: 'confirm', action: 'clearWorkspaces', prompt: t.managePrompts.confirmClearWs });
+    if (action === 'workspaces') {
+      setSavedCfgVersion((v) => v + 1);
+      setDialog({ kind: 'workspaces', cursor: 0, mode: 'list', inputValue: '' });
       return;
     }
     if (action === 'rotateToken') {
@@ -805,33 +805,6 @@ function GatewayDashboard({
           );
           return;
         }
-        if (active.action === 'addWorkspace') {
-          if (!raw) return;
-          let normalized: string;
-          if (raw === '*') {
-            normalized = '*';
-          } else {
-            const abs = expandHome(raw);
-            if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) {
-              showToast(t.manageMessages.wsInvalid(`not found: ${abs}`));
-              return;
-            }
-            normalized = fs.realpathSync(abs);
-          }
-          const existing = [...(savedCfg.allowedWorkspaces ?? [])];
-          if (!existing.some((w) => canonicalWorkspacePath(w) === normalized)) {
-            existing.push(normalized);
-            updateGatewaySettings(homeDir, { allowedWorkspaces: existing });
-          }
-          setSavedCfgVersion((v) => v + 1);
-          refreshLiveStatus();
-          showToast(
-            process.env.LLMPIPE_ALLOWED_WORKSPACES !== undefined
-              ? t.manageMessages.envOverrideWarn('LLMPIPE_ALLOWED_WORKSPACES')
-              : t.manageMessages.wsAdded(normalized),
-          );
-          return;
-        }
       } else if (active.kind === 'confirm') {
         if (active.action === 'enableYolo') {
           updateGatewaySettings(homeDir, { allowYolo: true });
@@ -848,17 +821,6 @@ function GatewayDashboard({
           disableAutostart();
           setAutostart(getAutostartStatus());
           showToast(t.manageMessages.autostartDisabled);
-          return;
-        }
-        if (active.action === 'clearWorkspaces') {
-          updateGatewaySettings(homeDir, { allowedWorkspaces: [] });
-          setSavedCfgVersion((v) => v + 1);
-          refreshLiveStatus();
-          showToast(
-            process.env.LLMPIPE_ALLOWED_WORKSPACES !== undefined
-              ? t.manageMessages.envOverrideWarn('LLMPIPE_ALLOWED_WORKSPACES')
-              : t.manageMessages.wsCleared,
-          );
           return;
         }
         if (active.action === 'rotateToken') {
@@ -1002,6 +964,63 @@ function GatewayDashboard({
     })();
   };
 
+  const wsEnvOverrides =
+    snapshot?.allowed_workspaces_from_env ?? process.env.LLMPIPE_ALLOWED_WORKSPACES !== undefined;
+
+  const addSingleWorkspace = (rawInput: string): { ok: boolean; nextCursor: number } => {
+    const raw = rawInput.trim();
+    if (!raw) return { ok: false, nextCursor: 0 };
+    let normalized: string;
+    if (raw === '*') {
+      normalized = '*';
+    } else {
+      const abs = expandHome(raw);
+      if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) {
+        showToast(t.manageMessages.wsInvalid(`not found: ${abs}`));
+        return { ok: false, nextCursor: 0 };
+      }
+      normalized = fs.realpathSync(abs);
+    }
+    const diskWs = [...(loadUserConfig(homeDir).config.allowedWorkspaces ?? [])];
+    const existingIdx = diskWs.findIndex((w) => canonicalWorkspacePath(w) === normalized);
+    if (existingIdx !== -1) {
+      showToast(t.manageMessages.wsExists(normalized));
+      return { ok: true, nextCursor: existingIdx };
+    }
+    diskWs.push(normalized);
+    updateGatewaySettings(homeDir, { allowedWorkspaces: diskWs });
+    setSavedCfgVersion((v) => v + 1);
+    refreshLiveStatus();
+    showToast(
+      wsEnvOverrides ? t.manageMessages.envOverrideWarn('LLMPIPE_ALLOWED_WORKSPACES') : t.manageMessages.wsAdded(normalized),
+    );
+    return { ok: true, nextCursor: diskWs.length - 1 };
+  };
+
+  const removeSingleWorkspace = (targetPath: string, prevCursor: number): number => {
+    const diskWs = [...(loadUserConfig(homeDir).config.allowedWorkspaces ?? [])];
+    const targetCanonical = canonicalWorkspacePath(targetPath);
+    const next = diskWs.filter((w) => w !== targetPath && canonicalWorkspacePath(w) !== targetCanonical);
+    if (next.length !== diskWs.length) {
+      updateGatewaySettings(homeDir, { allowedWorkspaces: next });
+      refreshLiveStatus();
+    }
+    setSavedCfgVersion((v) => v + 1);
+    showToast(
+      wsEnvOverrides
+        ? t.manageMessages.envOverrideWarn('LLMPIPE_ALLOWED_WORKSPACES')
+        : t.manageMessages.wsRemoved(targetPath),
+    );
+    return next.length > 0 ? Math.min(prevCursor, next.length - 1) : 0;
+  };
+
+  const clearAllWorkspaces = (): void => {
+    updateGatewaySettings(homeDir, { allowedWorkspaces: [] });
+    setSavedCfgVersion((v) => v + 1);
+    refreshLiveStatus();
+    showToast(wsEnvOverrides ? t.manageMessages.envOverrideWarn('LLMPIPE_ALLOWED_WORKSPACES') : t.manageMessages.wsCleared);
+  };
+
   useInput((input, key) => {
     if (key.ctrl && input === 'c') {
       if (busyCliUpgrade) {
@@ -1013,6 +1032,100 @@ function GatewayDashboard({
 
     // Active dialog captures all keys exclusively
     if (dialog) {
+      if (dialog.kind === 'workspaces') {
+        const wsItems = savedCfg.allowedWorkspaces ?? [];
+        const maxCursor = Math.max(0, wsItems.length - 1);
+        const safeCursor = Math.min(dialog.cursor, maxCursor);
+        if (dialog.mode === 'add') {
+          if (key.escape) {
+            setDialog({ ...dialog, mode: 'list', inputValue: '' });
+            return;
+          }
+          if (key.return) {
+            try {
+              const res = addSingleWorkspace(dialog.inputValue);
+              if (res.ok) {
+                setDialog({ kind: 'workspaces', cursor: res.nextCursor, mode: 'list', inputValue: '' });
+              }
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : String(err));
+            }
+            return;
+          }
+          if (key.backspace || key.delete) {
+            setDialog((prev) =>
+              prev && prev.kind === 'workspaces' ? { ...prev, inputValue: prev.inputValue.slice(0, -1) } : prev,
+            );
+            return;
+          }
+          if (!key.ctrl && !key.meta && input) {
+            const clean = input.replace(/[\x00-\x1f\x7f]/g, '');
+            if (clean) {
+              setDialog((prev) =>
+                prev && prev.kind === 'workspaces' ? { ...prev, inputValue: prev.inputValue + clean } : prev,
+              );
+            }
+          }
+          return;
+        }
+        if (dialog.mode === 'confirm-clear') {
+          if (key.escape) {
+            setDialog({ ...dialog, mode: 'list' });
+            return;
+          }
+          if (key.ctrl || key.meta) return;
+          if (key.return || input === 'y' || input === 'Y') {
+            try {
+              clearAllWorkspaces();
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : String(err));
+            }
+            setDialog({ kind: 'workspaces', cursor: 0, mode: 'list', inputValue: '' });
+          } else if (input === 'n' || input === 'N') {
+            setDialog({ ...dialog, mode: 'list' });
+          }
+          return;
+        }
+        // mode === 'list'
+        if (key.escape) {
+          setDialog(null);
+          return;
+        }
+        if (key.ctrl || key.meta) return;
+        if (input === 'q') {
+          setDialog(null);
+          return;
+        }
+        if (input === 'a' || input === 'A') {
+          setDialog({ ...dialog, mode: 'add', inputValue: '' });
+          return;
+        }
+        if (wsItems.length === 0) return;
+        if (key.upArrow || input === 'k') {
+          setDialog({ ...dialog, cursor: Math.max(0, safeCursor - 1) });
+          return;
+        }
+        if (key.downArrow || input === 'j') {
+          setDialog({ ...dialog, cursor: Math.min(maxCursor, safeCursor + 1) });
+          return;
+        }
+        if (input === 'd' || input === 'D' || input === 'x' || input === 'X' || key.backspace || key.delete) {
+          const target = wsItems[safeCursor];
+          if (target) {
+            try {
+              const nextCursor = removeSingleWorkspace(target, safeCursor);
+              setDialog({ kind: 'workspaces', cursor: nextCursor, mode: 'list', inputValue: '' });
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : String(err));
+            }
+          }
+          return;
+        }
+        if (input === 'c' || input === 'C') {
+          setDialog({ ...dialog, mode: 'confirm-clear' });
+        }
+        return;
+      }
       if (dialog.kind === 'upgrade-cli') {
         if (key.escape || input === 'q') {
           if (busyCliUpgrade) {
@@ -1323,7 +1436,7 @@ function GatewayDashboard({
     }
 
     if (tab === 'manage') {
-      if (rows < 23) return;
+      if (rows < 22) return;
       const hitIdx = MANAGE_ROW_TO_INDEX.get(ev.row);
       if (hitIdx !== undefined) {
         setManageIdx(hitIdx);
@@ -1410,7 +1523,17 @@ function GatewayDashboard({
   const currentPort = savedCfg.port ?? snapshot?.port ?? 42069;
   const currentModel = savedCfg.defaultModel ?? snapshot?.default_model ?? 'codex/gpt-6.2-sol';
   const currentYolo = savedCfg.allowYolo ?? snapshot?.allow_yolo ?? false;
-  const currentWs = savedCfg.allowedWorkspaces ?? snapshot?.allowed_workspaces ?? [];
+  const wsFromEnv = wsEnvOverrides;
+  const envWsFallback =
+    process.env.LLMPIPE_ALLOWED_WORKSPACES?.split(',')
+      .map((s) => s.trim())
+      .filter(Boolean) ?? [];
+  const currentWs = wsFromEnv
+    ? (snapshot?.allowed_workspaces ?? envWsFallback)
+    : (savedCfg.allowedWorkspaces ?? snapshot?.allowed_workspaces ?? []);
+  const wsSummaryValue =
+    (currentWs.length > 0 ? `${currentWs.length} (${currentWs[0]}${currentWs.length > 1 ? ', ...' : ''})` : '(none)') +
+    (wsFromEnv ? ' [env]' : '');
   const disabledFromEnv = Boolean(snapshot?.disabled_backends_from_env);
   const currentDisabled = normalizeDisabledBackends(
     disabledFromEnv
@@ -1448,17 +1571,11 @@ function GatewayDashboard({
       value: currentYolo ? t.enabled : t.disabled,
       color: currentYolo ? 'red' : 'green',
     },
-    addWorkspace: {
-      id: 'addWorkspace',
-      label: t.manageItems.addWorkspace,
-      value: currentWs.length > 0 ? `${currentWs.length} (${currentWs[0]}${currentWs.length > 1 ? ', ...' : ''})` : '(none)',
+    workspaces: {
+      id: 'workspaces',
+      label: t.manageItems.workspaces,
+      value: wsSummaryValue,
       color: currentWs.length > 0 ? 'green' : 'gray',
-    },
-    clearWorkspaces: {
-      id: 'clearWorkspaces',
-      label: t.manageItems.clearWorkspaces,
-      value: `${currentWs.length} saved`,
-      color: 'yellow',
     },
     rotateToken: { id: 'rotateToken', label: t.manageItems.rotateToken, value: maskedAgentToken, color: 'yellow' },
     autostart: {
@@ -1550,7 +1667,109 @@ function GatewayDashboard({
             <Text dimColor>{t.manageLocalTag}</Text>
           </Box>
           {dialog ? (
-            dialog.kind === 'upgrade-cli' ? (
+            dialog.kind === 'workspaces' ? (
+              (() => {
+                const savedWsList = savedCfg.allowedWorkspaces ?? [];
+                const safeCursor = savedWsList.length > 0 ? Math.min(dialog.cursor, savedWsList.length - 1) : 0;
+                const roomy = rows >= 20;
+                const footerRows = dialog.mode === 'add' ? 3 : dialog.mode === 'confirm-clear' ? 2 : 1;
+                const dialogChrome = (roomy ? 2 : 0) + 2 + 1 + (wsFromEnv ? 1 : 0) + footerRows;
+                const maxWsRows = Math.max(1, rows - 7 - dialogChrome);
+                const wsWinStart = Math.max(
+                  0,
+                  Math.min(safeCursor - Math.floor(maxWsRows / 2), Math.max(0, savedWsList.length - maxWsRows)),
+                );
+                const visibleWs = savedWsList.slice(wsWinStart, wsWinStart + maxWsRows);
+                return (
+                  <Box
+                    marginTop={roomy ? 1 : 0}
+                    flexDirection="column"
+                    borderStyle="round"
+                    borderColor={dialog.mode === 'confirm-clear' ? 'yellow' : 'cyan'}
+                    paddingX={1}
+                    flexShrink={0}
+                  >
+                    <Box height={1} flexShrink={0} overflow="hidden">
+                      <Text bold color="cyan" wrap="truncate-end">
+                        {t.managePrompts.workspaces}
+                      </Text>
+                    </Box>
+                    {wsFromEnv ? (
+                      <Box height={1} flexShrink={0} overflow="hidden">
+                        <Text color="yellow" wrap="truncate-end">
+                          [env] {currentWs.length > 0 ? currentWs.join(', ') : '(none)'} —{' '}
+                          {t.manageMessages.envOverrideWarn('LLMPIPE_ALLOWED_WORKSPACES')}
+                        </Text>
+                      </Box>
+                    ) : null}
+                    {savedWsList.length === 0 ? (
+                      <Box height={1} flexShrink={0} overflow="hidden">
+                        <Text dimColor wrap="truncate-end">
+                          {t.managePrompts.workspacesEmpty}
+                        </Text>
+                      </Box>
+                    ) : (
+                      visibleWs.map((wsPath, offset) => {
+                        const absIdx = wsWinStart + offset;
+                        const sel = absIdx === safeCursor && dialog.mode === 'list';
+                        return (
+                          <Box key={`${absIdx}-${wsPath}`} height={1} flexShrink={0} overflow="hidden">
+                            <Text wrap="truncate-middle">
+                              <Text color={sel ? 'cyan' : undefined} bold={sel}>
+                                {sel ? '▸ ' : '  '}
+                                {absIdx + 1}.{' '}
+                              </Text>
+                              <Text color={sel ? 'green' : undefined} bold={sel}>
+                                {wsPath}
+                              </Text>
+                            </Text>
+                          </Box>
+                        );
+                      })
+                    )}
+                    {dialog.mode === 'add' ? (
+                      <Box marginTop={roomy ? 1 : 0} flexDirection="column" flexShrink={0}>
+                        <Box height={1} flexShrink={0} overflow="hidden">
+                          <Text bold color="yellow" wrap="truncate-end">
+                            {t.managePrompts.addWorkspace}
+                          </Text>
+                        </Box>
+                        <Box height={1} flexShrink={0} overflow="hidden">
+                          <Text wrap="truncate-start">
+                            &gt; <Text bold color="white">{dialog.inputValue}</Text>
+                            <Text color="cyan">█</Text>
+                          </Text>
+                        </Box>
+                        <Box height={1} flexShrink={0} overflow="hidden">
+                          <Text dimColor wrap="truncate-end">
+                            {t.managePrompts.inputHint}
+                          </Text>
+                        </Box>
+                      </Box>
+                    ) : dialog.mode === 'confirm-clear' ? (
+                      <Box marginTop={roomy ? 1 : 0} flexDirection="column" flexShrink={0}>
+                        <Box height={1} flexShrink={0} overflow="hidden">
+                          <Text bold color="yellow" wrap="truncate-end">
+                            {t.managePrompts.confirmClearWs} ({savedWsList.length})
+                          </Text>
+                        </Box>
+                        <Box height={1} flexShrink={0} overflow="hidden">
+                          <Text dimColor wrap="truncate-end">
+                            {t.managePrompts.confirmHint}
+                          </Text>
+                        </Box>
+                      </Box>
+                    ) : (
+                      <Box marginTop={roomy ? 1 : 0} height={1} flexShrink={0} overflow="hidden">
+                        <Text dimColor wrap="truncate-end">
+                          {t.managePrompts.workspacesHint}
+                        </Text>
+                      </Box>
+                    )}
+                  </Box>
+                );
+              })()
+            ) : dialog.kind === 'upgrade-cli' ? (
               <Box
                 marginTop={rows >= 20 ? 1 : 0}
                 flexDirection="column"
@@ -1698,8 +1917,8 @@ function GatewayDashboard({
             )
           ) : (
             (() => {
-              // R13 P1-3: On short terminals (<23 rows), render a scrollable window around manageIdx
-              if (rows < 23) {
+              // R13 P1-3: On short terminals (<22 rows), render a scrollable window around manageIdx
+              if (rows < 22) {
                 const maxVisible = Math.max(3, rows - 7);
                 const winStart = Math.max(
                   0,
@@ -1763,7 +1982,7 @@ function GatewayDashboard({
                       })}
                     </Box>
                   ))}
-                  {rows >= 25 && autostart.servicePath ? (
+                  {rows >= 24 && autostart.servicePath ? (
                     <Box marginTop={1} height={1} flexShrink={0} overflow="hidden">
                       <Text dimColor wrap="truncate-end">
                         Service: {autostart.servicePath}

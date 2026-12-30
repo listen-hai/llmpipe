@@ -4,7 +4,7 @@ import path from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { promisify } from 'node:util';
 import * as acp from '@agentclientprotocol/sdk';
-import { isSameDir, VERSION, type AppConfig } from '../config.js';
+import { backendDisabledError, isBackendDisabled, isSameDir, reloadRuntimePolicy, VERSION, type AppConfig } from '../config.js';
 import { killProcessGroup, sanitizeChildEnv, trackChildProcess } from '../runtime/process.js';
 import { RunningSemaphore } from '../runtime/semaphore.js';
 import type { TelemetryHub } from '../runtime/telemetry.js';
@@ -475,6 +475,8 @@ export class AcpAdapter {
 
     try {
       if (signal.aborted) throw new GatewayError(499, 'cancelled', 'Agent run cancelled');
+      reloadRuntimePolicy(this.cfg);
+      if (isBackendDisabled(this.cfg, backend)) throw backendDisabledError(backend);
       signal.addEventListener('abort', onAbort, { once: true });
 
       // Re-verify session cwd after acquiring semaphore (preserved across child restarts)

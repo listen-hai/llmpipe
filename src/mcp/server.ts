@@ -7,10 +7,10 @@ import type { ClaudeAdapter } from '../adapters/claude.js';
 import type { CodexAdapter } from '../adapters/codex.js';
 import type { GrokAdapter } from '../adapters/grok.js';
 import type { OpenCodeAdapter } from '../adapters/opencode.js';
-import { isBackendDisabled, reloadRuntimePolicy, VERSION, type AppConfig } from '../config.js';
+import { backendDisabledError, isBackendDisabled, reloadRuntimePolicy, VERSION, type AppConfig } from '../config.js';
 import type { TelemetryHub } from '../runtime/telemetry.js';
 import { assertWorkspaceAllowed } from '../security.js';
-import { GatewayError, type AgentRunInput, type AgentRunResult, type BackendId } from '../types.js';
+import { GatewayError, type AgentRunInput, type AgentRunResult, type BackendId, type BackendStatus } from '../types.js';
 
 export interface AgentOrchestratorDeps {
   cfg: AppConfig;
@@ -20,6 +20,7 @@ export interface AgentOrchestratorDeps {
   opencode: OpenCodeAdapter;
   grok: GrokAdapter;
   telemetry: TelemetryHub;
+  syncPolicy?: () => boolean;
   refreshQuotas: () => Promise<void>;
 }
 
@@ -66,7 +67,9 @@ export class AgentDelegationService {
   }
 
   private syncRuntimePolicy(): void {
-    if (reloadRuntimePolicy(this.deps.cfg)) {
+    if (this.deps.syncPolicy) {
+      this.deps.syncPolicy();
+    } else if (reloadRuntimePolicy(this.deps.cfg)) {
       this.deps.telemetry.notifyStatusChanged();
     }
   }
@@ -83,12 +86,7 @@ export class AgentDelegationService {
 
   private assertBackendEnabled(backend: BackendId): void {
     if (isBackendDisabled(this.deps.cfg, backend)) {
-      throw new GatewayError(
-        403,
-        'backend_disabled',
-        `Provider "${backend}" is disabled (re-enable via \`llmpipe provider enable ${backend}\` or TUI [4] Manage).`,
-        false,
-      );
+      throw backendDisabledError(backend);
     }
   }
 
@@ -367,26 +365,32 @@ export class AgentDelegationService {
   }
 
   async getQuotaSnapshot(refresh = false): Promise<Record<string, unknown>> {
+    this.syncRuntimePolicy();
     if (refresh) {
       await this.deps.refreshQuotas();
     }
-    const statuses = {
-      codex: this.deps.codex.getStatus(),
-      claude: this.deps.claude.getStatus(),
-      agy: this.deps.agy.getStatus(),
-      opencode: this.deps.opencode.getStatus(),
-      grok: this.deps.grok.getStatus(),
+    const mask = (id: BackendId, st: BackendStatus): BackendStatus =>
+      isBackendDisabled(this.deps.cfg, id)
+        ? { ...st, disabled: true, modeAEnabled: false, modeBEnabled: false, note: 'disabled by user config' }
+        : { ...st, disabled: false };
+    const statuses: Record<BackendId, BackendStatus> = {
+      agy: mask('agy', this.deps.agy.getStatus()),
+      claude: mask('claude', this.deps.claude.getStatus()),
+      codex: mask('codex', this.deps.codex.getStatus()),
+      grok: mask('grok', this.deps.grok.getStatus()),
+      opencode: mask('opencode', this.deps.opencode.getStatus()),
     };
     const normalized = this.deps.telemetry.buildNormalizedQuotas(statuses);
     // Strip verbose `raw` payloads for MCP agent context hygiene
     const compactQuotas = Object.fromEntries(
       Object.entries(normalized).map(([k, v]) => {
         const { raw: _omit, ...rest } = v;
-        return [k, rest];
+        return [k, { ...rest, disabled: Boolean(statuses[k as BackendId]?.disabled) }];
       }),
     );
     return {
       updated_at: new Date().toISOString(),
+      disabled_backends: this.deps.cfg.disabledBackends,
       summary: this.deps.telemetry.getSummary(),
       quotas: compactQuotas,
     };

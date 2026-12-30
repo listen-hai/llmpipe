@@ -1,6 +1,6 @@
 import type { ClaudeAdapter } from '../adapters/claude.js';
 import type { CodexAdapter } from '../adapters/codex.js';
-import { isBackendDisabled, reloadRuntimePolicy, type AppConfig } from '../config.js';
+import { backendDisabledError, isBackendDisabled, reloadRuntimePolicy, type AppConfig } from '../config.js';
 import {
   computeRequestHash,
   extractSystemPrompt,
@@ -23,6 +23,7 @@ export interface TurnRunnerDeps {
   ledger: NativeLedger;
   codex: CodexAdapter;
   claude: ClaudeAdapter;
+  syncPolicy?: () => boolean;
 }
 
 export interface IdempotencyOwnerClaim {
@@ -204,16 +205,13 @@ export class TurnRunner {
     onEvent: (ev: ModelTurnEvent) => void,
     signal: AbortSignal,
   ): Promise<{ sessionMode: SessionMode; usage?: NormalizedUsage; overage?: boolean }> {
-    reloadRuntimePolicy(this.deps.cfg);
+    if (this.deps.syncPolicy) {
+      this.deps.syncPolicy();
+    } else {
+      reloadRuntimePolicy(this.deps.cfg);
+    }
     if (isBackendDisabled(this.deps.cfg, target.backend)) {
-      return Promise.reject(
-        new GatewayError(
-          403,
-          'backend_disabled',
-          `Provider "${target.backend}" is disabled (re-enable via \`llmpipe provider enable ${target.backend}\` or TUI [4] Manage).`,
-          false,
-        ),
-      );
+      return Promise.reject(backendDisabledError(target.backend));
     }
     if (target.backend === 'codex') {
       return this.deps.codex.runModelTurn(target.model, req, onEvent, signal);

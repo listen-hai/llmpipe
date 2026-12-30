@@ -6,7 +6,7 @@ import type { ClaudeAdapter } from '../adapters/claude.js';
 import type { CodexAdapter } from '../adapters/codex.js';
 import type { GrokAdapter } from '../adapters/grok.js';
 import type { OpenCodeAdapter } from '../adapters/opencode.js';
-import { isBackendDisabled, reloadRuntimePolicy, VERSION, type AppConfig } from '../config.js';
+import { isBackendDisabled, VERSION, type AppConfig } from '../config.js';
 import type { AgentDelegationService } from '../mcp/server.js';
 import type { TelemetryHub } from '../runtime/telemetry.js';
 import { GatewayError, type BackendId, type BackendStatus } from '../types.js';
@@ -20,6 +20,7 @@ export interface AdminDeps {
   grok: GrokAdapter;
   agents: AgentDelegationService;
   telemetry: TelemetryHub;
+  syncPolicy: () => boolean;
   refreshQuotas: () => Promise<void>;
 }
 
@@ -63,7 +64,7 @@ export function registerAdminRoutes(app: Hono, deps: AdminDeps): void {
 
   // `/v1/models` advertises OpenAI Model API models (codex + claude, excluding disabled providers)
   app.get('/v1/models', (c) => {
-    reloadRuntimePolicy(deps.cfg);
+    deps.syncPolicy();
     const models = [
       ...(isBackendDisabled(deps.cfg, 'claude') ? [] : deps.claude.getModels()),
       ...(isBackendDisabled(deps.cfg, 'codex') ? [] : deps.codex.getModels()),
@@ -100,10 +101,9 @@ export function registerAdminRoutes(app: Hono, deps: AdminDeps): void {
     };
   };
 
-  const buildStatusPayload = (notifyOnReload = true) => {
-    const reloaded = reloadRuntimePolicy(deps.cfg);
-    if (reloaded && notifyOnReload) {
-      deps.telemetry.notifyStatusChanged();
+  const buildStatusPayload = (sync = true) => {
+    if (sync) {
+      deps.syncPolicy();
     }
     const backends = getEffectiveBackends();
     return {
@@ -115,6 +115,7 @@ export function registerAdminRoutes(app: Hono, deps: AdminDeps): void {
       allowed_workspaces: deps.cfg.allowedWorkspaces,
       allow_yolo: deps.cfg.allowYolo,
       disabled_backends: deps.cfg.disabledBackends,
+      disabled_backends_from_env: deps.cfg.disabledBackendsFromEnv,
       mcp_tool_prefix: `mcp__${deps.cfg.mcpServerName}__`,
       agent_auth_required: Boolean(deps.cfg.token || deps.cfg.agentToken),
       summary: deps.telemetry.getSummary(),
@@ -141,7 +142,7 @@ export function registerAdminRoutes(app: Hono, deps: AdminDeps): void {
         await deps.refreshQuotas();
       }
     }
-    reloadRuntimePolicy(deps.cfg);
+    deps.syncPolicy();
     const backends = getEffectiveBackends();
     return c.json({
       updated_at: new Date().toISOString(),
@@ -217,6 +218,7 @@ export function registerAdminRoutes(app: Hono, deps: AdminDeps): void {
             allowed_workspaces: snap.allowed_workspaces,
             allow_yolo: snap.allow_yolo,
             disabled_backends: snap.disabled_backends,
+            disabled_backends_from_env: snap.disabled_backends_from_env,
           });
         }
       });

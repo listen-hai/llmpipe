@@ -24,6 +24,7 @@ import {
   performSelfUpdate,
   restartAutostartService,
 } from './runtime/service.js';
+import { parseBackendModel } from './routing.js';
 import { BACKEND_IDS, type BackendId } from './types.js';
 
 function printHelp(): void {
@@ -101,11 +102,13 @@ async function runInitWizard(): Promise<void> {
   const grokSt = runtime.grok.getStatus();
 
   const fmt = (st: typeof codexSt) =>
-    !st.installed
-      ? `✕ ${st.backend.padEnd(9)} not installed`
-      : st.loggedIn
-        ? `✓ ${st.backend.padEnd(9)} ${(st.version || 'installed').slice(0, 22).padEnd(23)} ready (${st.modelsCount} models)`
-        : `○ ${st.backend.padEnd(9)} ${(st.version || 'installed').slice(0, 22).padEnd(23)} not logged in — ${st.note || ''}`;
+    isBackendDisabled(cfg, st.backend)
+      ? `⊘ ${st.backend.padEnd(9)} disabled by config`
+      : !st.installed
+        ? `✕ ${st.backend.padEnd(9)} not installed`
+        : st.loggedIn
+          ? `✓ ${st.backend.padEnd(9)} ${(st.version || 'installed').slice(0, 22).padEnd(23)} ready (${st.modelsCount} models)`
+          : `○ ${st.backend.padEnd(9)} ${(st.version || 'installed').slice(0, 22).padEnd(23)} not logged in — ${st.note || ''}`;
 
   console.log(`  ${fmt(agySt)}`);
   console.log(`  ${fmt(claudeSt)}`);
@@ -164,6 +167,7 @@ async function runInitWizard(): Promise<void> {
     const port = Number.isFinite(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 ? parsedPort : currentPort;
 
     const savedPath = saveUserConfig(cfg.home, {
+      ...existing,
       port,
       defaultModel,
       allowedWorkspaces,
@@ -347,26 +351,33 @@ async function runProviderCommand(subArgs: string[]): Promise<void> {
   const savedDisabled = normalizeDisabledBackends(existing.disabledBackends ?? []);
   const validSet = new Set<string>(BACKEND_IDS);
 
-  const printReloadNote = () => {
-    if (cfg.disabledBackendsFromEnv) {
-      console.log('Note: LLMPIPE_DISABLED_BACKENDS is currently set in env and overrides config.json.');
-    } else {
-      console.log('Takes effect immediately on running gateways (no restart needed).');
-    }
-  };
-
-  const notifyRunningGateway = async (refresh: boolean): Promise<void> => {
+  const notifyRunningGateway = async (refresh: boolean): Promise<'ok' | 'auth_or_http_error' | 'unreachable'> => {
     try {
       const headers: Record<string, string> = {};
       if (cfg.token) headers.authorization = `Bearer ${cfg.token}`;
       const url = `http://${cfg.host}:${cfg.port}${refresh ? '/status/refresh' : '/status'}`;
-      await fetch(url, {
+      const res = await fetch(url, {
         method: refresh ? 'POST' : 'GET',
         headers,
         signal: AbortSignal.timeout(refresh ? 3_500 : 1_500),
       });
+      return res.ok ? 'ok' : 'auth_or_http_error';
     } catch {
-      // Gateway may not be running; config.json is already saved.
+      return 'unreachable';
+    }
+  };
+
+  const printReloadNote = (gwStatus: 'ok' | 'auth_or_http_error' | 'unreachable') => {
+    if (cfg.disabledBackendsFromEnv) {
+      console.log('Note: LLMPIPE_DISABLED_BACKENDS is currently set in env and overrides config.json.');
+    } else if (gwStatus === 'ok') {
+      console.log('Applied immediately to running gateway (no restart needed).');
+    } else if (gwStatus === 'auth_or_http_error') {
+      console.log(
+        `Saved to ${cfg.configPath}, but could not confirm live reload on http://${cfg.host}:${cfg.port} (check LLMPIPE_TOKEN).`,
+      );
+    } else {
+      console.log(`Saved to ${cfg.configPath} (gateway not currently listening on http://${cfg.host}:${cfg.port}).`);
     }
   };
 
@@ -387,18 +398,35 @@ async function runProviderCommand(subArgs: string[]): Promise<void> {
   if (action === 'disable' || action === 'off') {
     const rawTargets = subArgs.slice(1).map((s) => s.trim().toLowerCase()).filter(Boolean);
     if (rawTargets.length === 0) {
-      throw new Error(`Usage: llmpipe provider disable <${BACKEND_IDS.join('|')}> [...]`);
+      throw new Error(`Usage: llmpipe provider disable <${BACKEND_IDS.join('|')}|all> [...]`);
     }
-    for (const name of rawTargets) {
-      if (!validSet.has(name)) {
-        throw new Error(`Unknown provider "${name}" (valid: ${BACKEND_IDS.join(', ')})`);
+    let next: BackendId[];
+    let disabledNames: string[];
+    if (rawTargets.includes('all')) {
+      if (rawTargets.length > 1) {
+        throw new Error('Cannot combine "all" with other provider names');
       }
+      next = [...BACKEND_IDS];
+      disabledNames = ['all'];
+    } else {
+      for (const name of rawTargets) {
+        if (!validSet.has(name)) {
+          throw new Error(`Unknown provider "${name}" (valid: ${BACKEND_IDS.join(', ')}, or "all")`);
+        }
+      }
+      next = normalizeDisabledBackends([...savedDisabled, ...rawTargets]);
+      disabledNames = rawTargets;
     }
-    const next = normalizeDisabledBackends([...savedDisabled, ...rawTargets]);
     saveUserConfig(cfg.home, { ...existing, disabledBackends: next });
-    await notifyRunningGateway(false);
-    console.log(`✓ Disabled provider(s): ${rawTargets.join(', ')}`);
-    printReloadNote();
+    const gwStatus = await notifyRunningGateway(false);
+    console.log(`✓ Disabled provider(s): ${disabledNames.join(', ')}`);
+    const defaultBackend = parseBackendModel(cfg.defaultModel).backend;
+    if (next.includes(defaultBackend)) {
+      console.log(
+        `Warning: defaultModel "${cfg.defaultModel}" uses disabled provider "${defaultBackend}". Update defaultModel if needed.`,
+      );
+    }
+    printReloadNote(gwStatus);
     return;
   }
 
@@ -409,6 +437,9 @@ async function runProviderCommand(subArgs: string[]): Promise<void> {
     }
     let next: BackendId[];
     if (rawTargets.includes('all')) {
+      if (rawTargets.length > 1) {
+        throw new Error('Cannot combine "all" with other provider names');
+      }
       next = [];
     } else {
       for (const name of rawTargets) {
@@ -420,9 +451,9 @@ async function runProviderCommand(subArgs: string[]): Promise<void> {
       next = savedDisabled.filter((b) => !removeSet.has(b));
     }
     saveUserConfig(cfg.home, { ...existing, disabledBackends: next });
-    await notifyRunningGateway(true);
+    const gwStatus = await notifyRunningGateway(true);
     console.log(`✓ Enabled provider(s): ${rawTargets.includes('all') ? 'all' : rawTargets.join(', ')}`);
-    printReloadNote();
+    printReloadNote(gwStatus);
     return;
   }
 
@@ -767,9 +798,12 @@ async function main(): Promise<void> {
       active.runtime.opencode.getStatus(),
     ]) {
       const disabled = isBackendDisabled(cfg, st.backend);
-      const access = disabled
-        ? 'disabled'
-        : st.modeAEnabled && st.modeBEnabled
+      if (disabled) {
+        console.log(`[llmpipe] backend=${st.backend} status=disabled`);
+        continue;
+      }
+      const access =
+        st.modeAEnabled && st.modeBEnabled
           ? 'api+agent'
           : st.modeBEnabled
             ? 'agent-only'
@@ -833,6 +867,10 @@ async function main(): Promise<void> {
     const runtime = createGatewayRuntime(cfg);
     try {
       await runtime.probeAll();
+      const mask = (id: BackendId, st: ReturnType<typeof runtime.agy.getStatus>) =>
+        isBackendDisabled(cfg, id)
+          ? { ...st, disabled: true, modeAEnabled: false, modeBEnabled: false, note: 'disabled by user config' }
+          : { ...st, disabled: false };
       console.log(
         JSON.stringify(
           {
@@ -840,13 +878,14 @@ async function main(): Promise<void> {
             node: process.version,
             home: cfg.home,
             configFile: cfg.hasConfigFile ? cfg.configPath : null,
+            disabledBackends: cfg.disabledBackends,
             autostart: getAutostartStatus(),
             backends: {
-              agy: runtime.agy.getStatus(),
-              claude: runtime.claude.getStatus(),
-              codex: runtime.codex.getStatus(),
-              grok: runtime.grok.getStatus(),
-              opencode: runtime.opencode.getStatus(),
+              agy: mask('agy', runtime.agy.getStatus()),
+              claude: mask('claude', runtime.claude.getStatus()),
+              codex: mask('codex', runtime.codex.getStatus()),
+              grok: mask('grok', runtime.grok.getStatus()),
+              opencode: mask('opencode', runtime.opencode.getStatus()),
             },
           },
           null,

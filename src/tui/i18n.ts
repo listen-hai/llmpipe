@@ -26,26 +26,22 @@ export interface TuiStrings {
   requestDetail: string;
   modelsAccessTitle: string;
   colProvider: string;
+  colStatus: string;
   colModelApi: string;
   colAgent: string;
-  colModels: string;
+  statusReady: string;
+  statusMissing: string;
   modelsDetailHeader: (backend: string, count: number) => string;
   modelsMoreCount: (n: number) => string;
   noModelsAvailable: string;
   workspacesShort: string;
-  backendAccessHeader: string;
-  workspacesHeader: string;
-  advertisedModelsHeader: (n: number) => string;
   defaultModel: string;
-  toolPrefix: string;
   yoloLabel: string;
   enabled: string;
   disabled: string;
   providerDisabled: string;
-  providersAllEnabled: string;
+  providersAllEnabled: (count: number) => string;
   providersDisabledSummary: (disabled: string[]) => string;
-  noneConfigured: string;
-  workspaceTip: string;
   connectionTitle: string;
   tokensVisible: string;
   tokensMasked: string;
@@ -110,6 +106,7 @@ export interface TuiStrings {
     autostartEnabled: (startedNow: boolean) => string;
     autostartDisabled: string;
     providerToggled: (name: string, enabled: boolean) => string;
+    providerDisabledDefaultWarn: (name: string, defaultModel: string) => string;
     portSaved: (port: number) => string;
     invalidPort: string;
     modelSaved: (model: string) => string;
@@ -177,26 +174,22 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
     requestDetail: 'REQUEST DETAIL',
     modelsAccessTitle: 'PROVIDERS & MODELS',
     colProvider: 'PROVIDER',
+    colStatus: 'STATUS',
     colModelApi: 'MODEL API',
     colAgent: 'AGENT',
-    colModels: 'MODELS',
+    statusReady: 'ready',
+    statusMissing: 'missing',
     modelsDetailHeader: (b, n) => `${b} — ${n} model${n === 1 ? '' : 's'}`,
     modelsMoreCount: (n) => `... (+${n} more)`,
     noModelsAvailable: 'No models available',
     workspacesShort: 'Workspaces',
-    backendAccessHeader: 'Backend Access',
-    workspacesHeader: 'Allowed Agent Workspaces',
-    advertisedModelsHeader: (n) => `OpenAI Model API Models (${n})`,
     defaultModel: 'Default Model',
-    toolPrefix: 'Claude Tool Prefix',
     yoloLabel: 'YOLO',
     enabled: 'ENABLED',
     disabled: 'disabled',
     providerDisabled: 'disabled',
-    providersAllEnabled: 'all 5 enabled',
+    providersAllEnabled: (n) => `all ${n} enabled`,
     providersDisabledSummary: (d) => `${d.length} disabled (${d.join(', ')})`,
-    noneConfigured: '(none — add in [4] Manage or `llmpipe workspace add <dir>`)',
-    workspaceTip: 'Hot-manage workspaces anytime: [4] Manage or `llmpipe workspace add <dir>`',
     connectionTitle: 'CONNECTION',
     tokensVisible: 'visible',
     tokensMasked: 'masked',
@@ -262,6 +255,8 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
         now ? 'Autostart enabled & background service started' : 'Autostart registered (will start on login)',
       autostartDisabled: 'Autostart disabled & service file removed',
       providerToggled: (name, on) => `Provider "${name}" ${on ? 'enabled' : 'disabled'} (hot-applied)`,
+      providerDisabledDefaultWarn: (name, model) =>
+        `Disabled "${name}" — warning: default model "${model}" uses it`,
       portSaved: (p) => `Saved port ${p} — select "Restart Gateway" to apply`,
       invalidPort: 'Port must be an integer between 1 and 65535',
       modelSaved: (m) => `Saved default model "${m}" — restart gateway to apply`,
@@ -327,26 +322,22 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
     requestDetail: '请求详情',
     modelsAccessTitle: '后端与模型一览',
     colProvider: '后端',
+    colStatus: '状态',
     colModelApi: '模型接口',
     colAgent: '代理',
-    colModels: '可用模型',
+    statusReady: '就绪',
+    statusMissing: '未安装',
     modelsDetailHeader: (b, n) => `${b} — 共 ${n} 个模型`,
     modelsMoreCount: (n) => `...（还有 ${n} 个）`,
     noModelsAvailable: '暂无可用模型',
     workspacesShort: '工作区',
-    backendAccessHeader: '各后端支持的访问方式',
-    workspacesHeader: 'Coding Agent 允许工作区白名单',
-    advertisedModelsHeader: (n) => `OpenAI Model API 可用模型 (${n})`,
     defaultModel: '默认模型',
-    toolPrefix: 'Claude 工具前缀',
     yoloLabel: 'YOLO',
     enabled: '已开启',
     disabled: '未开启',
     providerDisabled: '已禁用',
-    providersAllEnabled: '全部 5 个已启用',
+    providersAllEnabled: (n) => `全部 ${n} 个已启用`,
     providersDisabledSummary: (d) => `已禁用 ${d.length} 个 (${d.join(', ')})`,
-    noneConfigured: '(未配置 — 可在 [4] 管理 或 `llmpipe workspace add <目录>` 添加)',
-    workspaceTip: '运行期随时热管理白名单：[4] 管理 或 `llmpipe workspace add <目录>`',
     connectionTitle: '连接配置',
     tokensVisible: '已显示',
     tokensMasked: '已隐藏',
@@ -411,6 +402,8 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       autostartEnabled: (now) => (now ? '开机自启已开启并启动后台服务' : '已注册开机自启（下次登录自动生效）'),
       autostartDisabled: '已关闭开机自启并删除服务文件',
       providerToggled: (name, on) => `Provider "${name}" 已${on ? '启用' : '禁用'}（立即热生效）`,
+      providerDisabledDefaultWarn: (name, model) =>
+        `已禁用 "${name}" — 注意：默认模型 "${model}" 依赖该后端`,
       portSaved: (p) => `端口已保存为 ${p} — 请选择「重启网关」生效`,
       invalidPort: '端口必须是 1 到 65535 之间的整数',
       modelSaved: (m) => `默认模型已保存为 "${m}" — 重启网关后生效`,

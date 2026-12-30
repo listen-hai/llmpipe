@@ -11,6 +11,7 @@ export interface GatewayStatusSnapshot {
   allowed_workspaces: string[];
   allow_yolo: boolean;
   disabled_backends?: BackendId[];
+  disabled_backends_from_env?: boolean;
   mcp_tool_prefix: string;
   agent_auth_required: boolean;
   summary: TelemetrySummary;
@@ -63,6 +64,7 @@ export interface StatusUpdatePayload {
   allowed_workspaces?: string[];
   allow_yolo?: boolean;
   disabled_backends?: BackendId[];
+  disabled_backends_from_env?: boolean;
 }
 
 const ALL_BACKENDS: BackendId[] = [...BACKEND_IDS];
@@ -176,6 +178,9 @@ export function startEventStream(
                 ...(typeof payload.allow_yolo === 'boolean' ? { allow_yolo: payload.allow_yolo } : {}),
                 ...(Array.isArray(payload.disabled_backends)
                   ? { disabled_backends: payload.disabled_backends as BackendId[] }
+                  : {}),
+                ...(typeof payload.disabled_backends_from_env === 'boolean'
+                  ? { disabled_backends_from_env: payload.disabled_backends_from_env }
                   : {}),
               });
             }

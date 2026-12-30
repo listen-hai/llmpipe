@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, render, Text, useApp, useInput, useWindowSize } from 'ink';
 import { expandHome, loadConfig, loadUserConfig, normalizeDisabledBackends, VERSION } from '../config.js';
+import { parseBackendModel } from '../routing.js';
 import {
   canonicalWorkspacePath,
   detectInstallMethod,
@@ -485,6 +486,9 @@ function GatewayDashboard({
                   ...(update.disabled_backends !== undefined
                     ? { disabled_backends: update.disabled_backends }
                     : {}),
+                  ...(update.disabled_backends_from_env !== undefined
+                    ? { disabled_backends_from_env: update.disabled_backends_from_env }
+                    : {}),
                 }
               : prev,
           );
@@ -824,14 +828,20 @@ function GatewayDashboard({
 
   const toggleProvider = (target: BackendId) => {
     try {
-      const current = normalizeDisabledBackends(savedCfg.disabledBackends ?? []);
-      const wasDisabled = current.includes(target);
-      const next = wasDisabled
-        ? current.filter((b) => b !== target)
-        : normalizeDisabledBackends([...current, target]);
+      // P1-2: Read fresh config.json from disk so external CLI edits are never overwritten
+      const diskCfg = loadUserConfig(homeDir).config;
+      const diskDisabled = normalizeDisabledBackends(diskCfg.disabledBackends ?? []);
+      const currentlyDisabled =
+        snapshot?.backends[target]?.disabled !== undefined
+          ? Boolean(snapshot.backends[target].disabled)
+          : diskDisabled.includes(target);
+      const wantEnable = currentlyDisabled;
+      const next = wantEnable
+        ? diskDisabled.filter((b) => b !== target)
+        : normalizeDisabledBackends([...diskDisabled, target]);
       updateGatewaySettings(homeDir, { disabledBackends: next });
       setSavedCfgVersion((v) => v + 1);
-      if (wasDisabled && !snapshot?.backends[target]?.installed) {
+      if (wantEnable && !snapshot?.backends[target]?.installed) {
         void triggerQuotaRefresh(baseUrl, token)
           .then(() => fetchGatewayModels(baseUrl, token).then(setModels))
           .catch(() => {});
@@ -841,10 +851,16 @@ function GatewayDashboard({
           .then(setModels)
           .catch(() => {});
       }
+      const envOverrides =
+        snapshot?.disabled_backends_from_env ?? process.env.LLMPIPE_DISABLED_BACKENDS !== undefined;
+      const effectiveDefault = diskCfg.defaultModel ?? snapshot?.default_model ?? 'codex/gpt-6.2-sol';
+      const defaultUsesTarget = !wantEnable && parseBackendModel(effectiveDefault).backend === target;
       showToast(
-        process.env.LLMPIPE_DISABLED_BACKENDS !== undefined
+        envOverrides
           ? t.manageMessages.envOverrideWarn('LLMPIPE_DISABLED_BACKENDS')
-          : t.manageMessages.providerToggled(target, wasDisabled),
+          : defaultUsesTarget
+            ? t.manageMessages.providerDisabledDefaultWarn(target, effectiveDefault)
+            : t.manageMessages.providerToggled(target, wantEnable),
       );
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err));
@@ -1114,7 +1130,7 @@ function GatewayDashboard({
     }
 
     if (tab === 'manage') {
-      if (rows < 22) return;
+      if (rows < 23) return;
       // Manage box: row 4 border, row 5 title, row 6 subtitle, row 7 spacer, rows 8..19 items
       const itemOffset = ev.row - 8;
       if (itemOffset >= 0 && itemOffset < MANAGE_ACTIONS.length) {
@@ -1203,9 +1219,16 @@ function GatewayDashboard({
   const currentModel = savedCfg.defaultModel ?? snapshot?.default_model ?? 'codex/gpt-6.2-sol';
   const currentYolo = savedCfg.allowYolo ?? snapshot?.allow_yolo ?? false;
   const currentWs = savedCfg.allowedWorkspaces ?? snapshot?.allowed_workspaces ?? [];
+  const disabledFromEnv = Boolean(snapshot?.disabled_backends_from_env);
   const currentDisabled = normalizeDisabledBackends(
-    savedCfg.disabledBackends ?? snapshot?.disabled_backends ?? [],
+    disabledFromEnv
+      ? (snapshot?.disabled_backends ?? [])
+      : (snapshot?.disabled_backends ?? savedCfg.disabledBackends ?? []),
   );
+  const disabledValueLabel =
+    (currentDisabled.length === 0
+      ? t.providersAllEnabled(BACKENDS.length)
+      : t.providersDisabledSummary(currentDisabled)) + (disabledFromEnv ? ' [env]' : '');
 
   const manageRows: Array<{ id: ManageActionId; label: string; value: string; color?: string }> = [
     {
@@ -1217,10 +1240,7 @@ function GatewayDashboard({
     {
       id: 'providers',
       label: t.manageItems.providers,
-      value:
-        currentDisabled.length === 0
-          ? t.providersAllEnabled
-          : t.providersDisabledSummary(currentDisabled),
+      value: disabledValueLabel,
       color: currentDisabled.length === 0 ? 'green' : 'yellow',
     },
     { id: 'port', label: t.manageItems.port, value: String(currentPort), color: 'cyan' },
@@ -1321,27 +1341,6 @@ function GatewayDashboard({
           <Text dimColor wrap="truncate-end">
             {t.manageSubtitle}
           </Text>
-          <Box marginTop={1} flexDirection="column">
-            {manageRows.map((row, idx) => {
-              const sel = idx === manageIdx;
-              return (
-                <Box key={row.id} flexDirection="row">
-                  <Box width={30} flexShrink={0}>
-                    <Text color={sel ? 'cyan' : undefined} bold={sel}>
-                      {sel ? '▸ ' : '  '}
-                      {row.label}
-                    </Text>
-                  </Box>
-                  <Box flexGrow={1}>
-                    <Text color={row.color as never} bold={sel} wrap="truncate-end">
-                      {row.value}
-                    </Text>
-                  </Box>
-                </Box>
-              );
-            })}
-          </Box>
-
           {dialog ? (
             dialog.kind === 'providers' ? (
               <Box marginTop={1} flexDirection="column" borderStyle="round" borderColor="cyan" paddingX={1}>
@@ -1383,11 +1382,35 @@ function GatewayDashboard({
                 <Text dimColor>{dialog.kind === 'confirm' ? t.managePrompts.confirmHint : t.managePrompts.inputHint}</Text>
               </Box>
             )
-          ) : autostart.servicePath ? (
-            <Box marginTop={1}>
-              <Text dimColor>Service: {autostart.servicePath}</Text>
-            </Box>
-          ) : null}
+          ) : (
+            <>
+              <Box marginTop={1} flexDirection="column">
+                {manageRows.map((row, idx) => {
+                  const sel = idx === manageIdx;
+                  return (
+                    <Box key={row.id} flexDirection="row">
+                      <Box width={30} flexShrink={0}>
+                        <Text color={sel ? 'cyan' : undefined} bold={sel}>
+                          {sel ? '▸ ' : '  '}
+                          {row.label}
+                        </Text>
+                      </Box>
+                      <Box flexGrow={1}>
+                        <Text color={row.color as never} bold={sel} wrap="truncate-end">
+                          {row.value}
+                        </Text>
+                      </Box>
+                    </Box>
+                  );
+                })}
+              </Box>
+              {autostart.servicePath ? (
+                <Box marginTop={1}>
+                  <Text dimColor>Service: {autostart.servicePath}</Text>
+                </Box>
+              ) : null}
+            </>
+          )}
         </Box>
       ) : !snapshot ? (
         <Box flexGrow={1} alignItems="center" justifyContent="center" flexDirection="column">
@@ -1536,8 +1559,6 @@ function GatewayDashboard({
             if (fromSnap && fromSnap.length > 0) return fromSnap;
             return models.filter((m) => m.id.startsWith(`${b}/`)).map((m) => m.id);
           };
-          const shortModelName = (b: BackendId, id: string): string =>
-            id.startsWith(`${b}/`) ? id.slice(b.length + 1) : id;
 
           const selectedBackend = BACKENDS[modelsIdx] ?? BACKENDS[0]!;
           const selectedSt = snapshot.backends[selectedBackend];
@@ -1545,7 +1566,10 @@ function GatewayDashboard({
           const selectedTotal = selectedSt.disabled ? 0 : Math.max(selectedSt.modelsCount, selectedList.length);
           const gridCols = columns >= 115 ? 3 : columns >= 76 ? 2 : 1;
           const availDetailRows = Math.max(2, rows - 17);
-          const maxShown = gridCols * availDetailRows;
+          const fullCapacity = gridCols * availDetailRows;
+          // P2-7: Reserve 1 row for `... (+N more)` whenever models overflow available rows
+          const hasOverflow = selectedTotal > fullCapacity;
+          const maxShown = hasOverflow ? gridCols * Math.max(1, availDetailRows - 1) : fullCapacity;
           const shownModels = selectedList.slice(0, maxShown);
           const remainingCount = Math.max(0, selectedTotal - shownModels.length);
           const wsSummary =
@@ -1573,25 +1597,25 @@ function GatewayDashboard({
 
               {/* Row 6: Table header */}
               <Box flexDirection="row" height={1} overflow="hidden" flexShrink={0}>
-                <Box width={14} flexShrink={0}>
+                <Box width={16} flexShrink={0}>
                   <Text dimColor bold>
                     {'  '}
                     {t.colProvider}
                   </Text>
                 </Box>
-                <Box width={12} flexShrink={0}>
+                <Box width={16} flexShrink={0}>
+                  <Text dimColor bold>
+                    {t.colStatus}
+                  </Text>
+                </Box>
+                <Box width={14} flexShrink={0}>
                   <Text dimColor bold>
                     {t.colModelApi}
                   </Text>
                 </Box>
-                <Box width={9} flexShrink={0}>
-                  <Text dimColor bold>
-                    {t.colAgent}
-                  </Text>
-                </Box>
                 <Box flexGrow={1} overflow="hidden">
                   <Text dimColor bold>
-                    {t.colModels}
+                    {t.colAgent}
                   </Text>
                 </Box>
               </Box>
@@ -1603,27 +1627,21 @@ function GatewayDashboard({
                 const isDisabled = Boolean(st.disabled);
                 const dot = isDisabled ? '⊘' : !st.installed ? '✕' : st.loggedIn ? '●' : '○';
                 const dotColor = isDisabled ? 'gray' : !st.installed ? 'red' : st.loggedIn ? 'green' : 'yellow';
+                const statusLabel = isDisabled
+                  ? t.providerDisabled
+                  : !st.installed
+                    ? t.statusMissing
+                    : st.loggedIn
+                      ? t.statusReady
+                      : t.notLoggedIn;
                 const apiMark = isDisabled ? '⊘' : st.modeAEnabled ? '✓' : '✕';
                 const apiColor = isDisabled ? 'gray' : st.modeAEnabled ? 'green' : 'red';
                 const agentMark = isDisabled ? '⊘' : st.modeBEnabled ? '✓' : '✕';
                 const agentColor = isDisabled ? 'gray' : st.modeBEnabled ? 'green' : 'red';
-                const list = getModelsForBackend(b);
-                const total = isDisabled ? 0 : Math.max(st.modelsCount, list.length);
-                const preview = isDisabled
-                  ? t.providerDisabled
-                  : !st.installed
-                    ? 'not installed'
-                    : !st.loggedIn
-                      ? t.notLoggedIn
-                      : list.length > 0
-                        ? `(${total}) ${list.slice(0, 6).map((id) => shortModelName(b, id)).join(', ')}${total > 6 ? ', ...' : ''}`
-                        : total > 0
-                          ? `(${total})`
-                          : '-';
 
                 return (
                   <Box key={b} flexDirection="row" height={1} overflow="hidden" flexShrink={0}>
-                    <Box width={14} flexShrink={0}>
+                    <Box width={16} flexShrink={0}>
                       <Text color={sel ? 'cyan' : undefined} bold={sel}>
                         {sel ? '▸ ' : '  '}
                       </Text>
@@ -1632,21 +1650,21 @@ function GatewayDashboard({
                         {b.padEnd(9)}
                       </Text>
                     </Box>
-                    <Box width={12} flexShrink={0}>
+                    <Box width={16} flexShrink={0}>
+                      <Text color={dotColor} dimColor={isDisabled}>
+                        {statusLabel}
+                      </Text>
+                    </Box>
+                    <Box width={14} flexShrink={0}>
                       <Text color={apiColor} bold={!isDisabled && st.modeAEnabled} dimColor={isDisabled}>
                         {'   '}
                         {apiMark}
                       </Text>
                     </Box>
-                    <Box width={9} flexShrink={0}>
+                    <Box flexGrow={1} overflow="hidden">
                       <Text color={agentColor} bold={!isDisabled && st.modeBEnabled} dimColor={isDisabled}>
                         {'  '}
                         {agentMark}
-                      </Text>
-                    </Box>
-                    <Box flexGrow={1} overflow="hidden">
-                      <Text color={sel && !isDisabled ? 'white' : undefined} dimColor={isDisabled || !sel} wrap="truncate-end">
-                        {preview}
                       </Text>
                     </Box>
                   </Box>

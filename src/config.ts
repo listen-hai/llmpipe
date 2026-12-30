@@ -4,16 +4,21 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { z } from 'zod';
-import { BACKEND_IDS, type BackendId } from './types.js';
+import { BACKEND_IDS, GatewayError, type BackendId } from './types.js';
 
 export const VERSION = '1.0.0';
+
+const BackendIdInputSchema = z.preprocess(
+  (v) => (typeof v === 'string' ? v.trim().toLowerCase() : v),
+  z.enum(BACKEND_IDS),
+);
 
 export const UserConfigSchema = z.object({
   port: z.number().int().min(1).max(65535).optional(),
   defaultModel: z.string().trim().min(1).optional(),
   allowedWorkspaces: z.array(z.string().trim().min(1)).optional(),
   allowYolo: z.boolean().optional(),
-  disabledBackends: z.array(z.enum(BACKEND_IDS)).optional(),
+  disabledBackends: z.array(BackendIdInputSchema).optional(),
   mcpServerName: z.string().trim().min(1).max(16).optional(),
   claudeModeAEnabled: z.boolean().optional(),
 });
@@ -60,18 +65,38 @@ export interface AppConfig {
   mcpServerName: string;
 }
 
-export function normalizeDisabledBackends(list: readonly string[]): BackendId[] {
+export function normalizeDisabledBackends(
+  list: readonly string[],
+  opts?: { warnUnknown?: boolean },
+): BackendId[] {
   const valid = new Set<string>(BACKEND_IDS);
   const out = new Set<BackendId>();
+  const unknown: string[] = [];
   for (const item of list) {
     const lc = item.trim().toLowerCase();
+    if (!lc) continue;
     if (valid.has(lc)) out.add(lc as BackendId);
+    else unknown.push(item.trim());
+  }
+  if (opts?.warnUnknown && unknown.length > 0) {
+    console.warn(
+      `[config] Ignoring unknown provider name(s) in LLMPIPE_DISABLED_BACKENDS: ${unknown.join(', ')} (valid: ${BACKEND_IDS.join(', ')})`,
+    );
   }
   return BACKEND_IDS.filter((b) => out.has(b));
 }
 
 export function isBackendDisabled(cfg: AppConfig, backend: BackendId): boolean {
   return cfg.disabledBackends.includes(backend);
+}
+
+export function backendDisabledError(backend: BackendId): GatewayError {
+  return new GatewayError(
+    403,
+    'backend_disabled',
+    `Provider "${backend}" is disabled (re-enable via \`llmpipe provider enable ${backend}\` or TUI [4] Manage).`,
+    false,
+  );
 }
 
 export function expandHome(raw: string, userHome = os.homedir()): string {
@@ -196,7 +221,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
 
   const disabledBackendsFromEnv = env.LLMPIPE_DISABLED_BACKENDS !== undefined;
   const disabledBackends = disabledBackendsFromEnv
-    ? normalizeDisabledBackends(env.LLMPIPE_DISABLED_BACKENDS!.split(','))
+    ? normalizeDisabledBackends(env.LLMPIPE_DISABLED_BACKENDS!.split(','), { warnUnknown: true })
     : normalizeDisabledBackends(saved.disabledBackends ?? []);
 
   const rawMcpName = (env.LLMPIPE_MCP_SERVER_NAME?.trim() || saved.mcpServerName || 'llmpipe').replace(
@@ -273,6 +298,8 @@ export function reloadRuntimePolicy(cfg: AppConfig): boolean {
   try {
     loaded = loadUserConfig(cfg.home);
   } catch (err) {
+    // Cache statKey even on failure so identical malformed files don't spam stderr on every request
+    configStatCache.set(cfg, statKey);
     console.error(
       `[config] hot-reload skipped (keeping previous policy): ${err instanceof Error ? err.message : String(err)}`,
     );

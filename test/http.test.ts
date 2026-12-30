@@ -266,18 +266,32 @@ describe('HTTP gateway security, CSRF, fallback, and admin routes', () => {
       const models1Json = (await models1.json()) as { data: Array<{ id: string }> };
       expect(models1Json.data.map((m) => m.id)).toEqual(['claude/sonnet']);
 
-      // 2. /status reports codex disabled: true and disabled_backends: ['codex']
+      // 2. /status reports codex disabled: true, disabled_backends: ['codex'], and empty codex backend_models
       const st1 = await rt.app.request('/status', { headers: { host: '127.0.0.1:42069' } });
       const st1Json = (await st1.json()) as {
         disabled_backends: string[];
+        disabled_backends_from_env: boolean;
+        backend_models: { codex: string[]; claude: string[] };
         backends: { codex: { disabled?: boolean; modeAEnabled: boolean; modeBEnabled: boolean } };
       };
       expect(st1Json.disabled_backends).toEqual(['codex']);
+      expect(st1Json.disabled_backends_from_env).toBe(false);
+      expect(st1Json.backend_models.codex).toEqual([]);
+      expect(st1Json.backend_models.claude).toEqual(['claude/sonnet']);
       expect(st1Json.backends.codex.disabled).toBe(true);
       expect(st1Json.backends.codex.modeAEnabled).toBe(false);
       expect(st1Json.backends.codex.modeBEnabled).toBe(false);
 
-      // 3. /v1/chat/completions rejects codex with 403 backend_disabled
+      // R11 P2-1: MCP gateway_quotas reflects disabled_backends and disabled flag
+      const mcpQuotas = (await rt.agents.getQuotaSnapshot(false)) as {
+        disabled_backends: string[];
+        quotas: { codex: { disabled: boolean }; claude: { disabled: boolean } };
+      };
+      expect(mcpQuotas.disabled_backends).toEqual(['codex']);
+      expect(mcpQuotas.quotas.codex.disabled).toBe(true);
+      expect(mcpQuotas.quotas.claude.disabled).toBe(false);
+
+      // 3. /v1/chat/completions (non-streaming & streaming) rejects codex with 403 backend_disabled
       const chatDenied = await rt.app.request('/v1/chat/completions', {
         method: 'POST',
         headers: { host: '127.0.0.1:42069', 'content-type': 'application/json' },
@@ -286,6 +300,13 @@ describe('HTTP gateway security, CSRF, fallback, and admin routes', () => {
       expect(chatDenied.status).toBe(403);
       const chatDeniedJson = (await chatDenied.json()) as { error: { code: string } };
       expect(chatDeniedJson.error.code).toBe('backend_disabled');
+
+      const streamDenied = await rt.app.request('/v1/chat/completions', {
+        method: 'POST',
+        headers: { host: '127.0.0.1:42069', 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'codex/gpt-6.2-sol', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+      });
+      expect(streamDenied.status).toBe(403);
 
       // 4. /v1/responses rejects codex with 403 backend_disabled
       const respDenied = await rt.app.request('/v1/responses', {
@@ -297,7 +318,7 @@ describe('HTTP gateway security, CSRF, fallback, and admin routes', () => {
       const respDeniedJson = (await respDenied.json()) as { error: { code: string } };
       expect(respDeniedJson.error.code).toBe('backend_disabled');
 
-      // 5. /v1/agents/run rejects codex with 403 backend_disabled
+      // 5. /v1/agents/run & agent_start reject codex with 403 backend_disabled
       const agentDenied = await rt.app.request('/v1/agents/run', {
         method: 'POST',
         headers: {
@@ -311,7 +332,15 @@ describe('HTTP gateway security, CSRF, fallback, and admin routes', () => {
       const agentDeniedJson = (await agentDenied.json()) as { error: { code: string } };
       expect(agentDeniedJson.error.code).toBe('backend_disabled');
 
-      // 6. Hot re-enable via config.json -> works immediately without restart
+      expect(() =>
+        rt.agents.startBackground({ backend: 'codex', cwd: tmpHome, prompt: 'hi', permissionMode: 'read-only' }),
+      ).toThrow(/disabled/);
+
+      // 6. R11 P1-3: Calling /v1/models FIRST after config.json hot-change STILL notifies SSE status subscribers once!
+      let statusEvents = 0;
+      const unsub = rt.telemetry.subscribe((ev) => {
+        if (ev.type === 'status') statusEvents += 1;
+      });
       saveUserConfig(tmpHome, {
         allowedWorkspaces: [tmpHome],
         disabledBackends: [],
@@ -320,15 +349,102 @@ describe('HTTP gateway security, CSRF, fallback, and admin routes', () => {
       const models2 = await rt.app.request('/v1/models', { headers: { host: '127.0.0.1:42069' } });
       const models2Json = (await models2.json()) as { data: Array<{ id: string }> };
       expect(models2Json.data.map((m) => m.id)).toEqual(['claude/sonnet', 'codex/gpt-6.2-sol']);
+      await rt.app.request('/status', { headers: { host: '127.0.0.1:42069' } });
+      unsub();
+      expect(statusEvents).toBe(1);
 
+      // 7. Works immediately with Idempotency-Key + previous_response_id; disabling again blocks BOTH replay & continuation!
       const chatOk = await rt.app.request('/v1/chat/completions', {
         method: 'POST',
-        headers: { host: '127.0.0.1:42069', 'content-type': 'application/json' },
+        headers: {
+          host: '127.0.0.1:42069',
+          'content-type': 'application/json',
+          'idempotency-key': 'idem-disable-check',
+        },
         body: JSON.stringify({ model: 'codex/gpt-6.2-sol', messages: [{ role: 'user', content: 'hi' }] }),
       });
       expect(chatOk.status).toBe(200);
       const chatOkJson = (await chatOk.json()) as { choices: Array<{ message: { content: string } }> };
       expect(chatOkJson.choices[0]?.message.content).toBe('codex-ok');
+
+      const respOk = await rt.app.request('/v1/responses', {
+        method: 'POST',
+        headers: { host: '127.0.0.1:42069', 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'codex/gpt-6.2-sol', input: 'hi' }),
+      });
+      expect(respOk.status).toBe(200);
+      const respOkJson = (await respOk.json()) as { id: string };
+
+      // Re-disable codex -> R11 P2-2 idempotency replay AND previous_response_id MUST both return 403!
+      saveUserConfig(tmpHome, {
+        allowedWorkspaces: [tmpHome],
+        disabledBackends: ['codex'],
+      });
+      const replayDenied = await rt.app.request('/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          host: '127.0.0.1:42069',
+          'content-type': 'application/json',
+          'idempotency-key': 'idem-disable-check',
+        },
+        body: JSON.stringify({ model: 'codex/gpt-6.2-sol', messages: [{ role: 'user', content: 'hi' }] }),
+      });
+      expect(replayDenied.status).toBe(403);
+
+      const prevRespDenied = await rt.app.request('/v1/responses', {
+        method: 'POST',
+        headers: { host: '127.0.0.1:42069', 'content-type': 'application/json' },
+        body: JSON.stringify({ previous_response_id: respOkJson.id, input: 'follow up' }),
+      });
+      expect(prevRespDenied.status).toBe(403);
+
+      await rt.shutdown();
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it('lazily probes a startup-disabled backend upon re-enable even during an active refresh (R11 P1-4)', async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'llmpipe-lazyprobe-'));
+    try {
+      saveUserConfig(tmpHome, { disabledBackends: ['codex', 'grok'] });
+      const cfg = loadConfig({
+        HOME: os.homedir(),
+        LLMPIPE_HOME: tmpHome,
+        LLMPIPE_SKIP_CLAUDE: '1',
+        LLMPIPE_SKIP_AGY: '1',
+        LLMPIPE_SKIP_OPENCODE: '1',
+      });
+      const rt = createGatewayRuntime(cfg);
+
+      const probed: string[] = [];
+      let releaseFirstProbe!: () => void;
+      const firstProbeGate = new Promise<void>((r) => {
+        releaseFirstProbe = r;
+      });
+      rt.codex.probe = async () => {
+        probed.push('codex');
+        await firstProbeGate;
+      };
+      rt.grok.probe = async () => {
+        probed.push('grok');
+      };
+
+      // Startup probeAll skips both disabled backends
+      await rt.probeAll();
+      expect(probed).toEqual([]);
+
+      // Re-enable codex -> triggers lazy probe (blocks on firstProbeGate)
+      saveUserConfig(tmpHome, { disabledBackends: ['grok'] });
+      rt.syncPolicy();
+      expect(probed).toEqual(['codex']);
+
+      // While codex probe is STILL in flight, re-enable grok -> queued via pendingLazyProbe!
+      saveUserConfig(tmpHome, { disabledBackends: [] });
+      rt.syncPolicy();
+      releaseFirstProbe();
+      await new Promise((r) => setTimeout(r, 30));
+      expect(probed).toEqual(['codex', 'grok']);
 
       await rt.shutdown();
     } finally {

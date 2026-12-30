@@ -11,7 +11,7 @@ import {
   type SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { isSameDir, VERSION, type AppConfig } from '../config.js';
+import { backendDisabledError, isBackendDisabled, isSameDir, reloadRuntimePolicy, VERSION, type AppConfig } from '../config.js';
 import {
   extractSystemPrompt,
   extractTrailingToolResults,
@@ -561,6 +561,14 @@ export class ClaudeAdapter {
     let latestOverage: boolean | undefined;
 
     try {
+      reloadRuntimePolicy(this.cfg);
+      if (isBackendDisabled(this.cfg, 'claude')) {
+        if (claimedSession) {
+          this.destroySession(claimedSession, 'Provider disabled while queued');
+          claimedSession = null;
+        }
+        throw backendDisabledError('claude');
+      }
       if (claimedSession) {
         sessionMode = 'live';
         onEvent({ type: 'meta', sessionMode });
@@ -1139,6 +1147,8 @@ export class ClaudeAdapter {
     try {
       release = await this.semaphore.acquire(signal);
       if (signal.aborted) throw new GatewayError(499, 'cancelled', 'Agent run cancelled');
+      reloadRuntimePolicy(this.cfg);
+      if (isBackendDisabled(this.cfg, 'claude')) throw backendDisabledError('claude');
 
       const t0 = Date.now();
       const model = input.model || 'sonnet';

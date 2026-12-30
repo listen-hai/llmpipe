@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import type { Context } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
-import type { AppConfig } from '../config.js';
+import { backendDisabledError, isBackendDisabled, reloadRuntimePolicy, type AppConfig } from '../config.js';
 import type { TelemetryHub } from '../runtime/telemetry.js';
 import type { TurnRunner } from '../runtime/turnRunner.js';
 import {
@@ -20,6 +20,7 @@ export interface OpenAIHandlerDeps {
   cfg: AppConfig;
   runner: TurnRunner;
   telemetry: TelemetryHub;
+  syncPolicy?: () => boolean;
 }
 
 const ChatCompletionSchema = z.object({
@@ -253,6 +254,12 @@ export async function handleChatCompletions(c: Context, deps: OpenAIHandlerDeps)
     );
   }
   if (replayed) {
+    if (deps.syncPolicy) deps.syncPolicy();
+    else reloadRuntimePolicy(deps.cfg);
+    if (isBackendDisabled(deps.cfg, replayed.backend)) {
+      const err = backendDisabledError(replayed.backend);
+      return c.json({ error: { message: err.message, type: 'api_error', code: err.code } }, 403);
+    }
     deps.telemetry.recordRequestFinish({
       id: reqId,
       api: 'chat',

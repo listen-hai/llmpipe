@@ -649,6 +649,15 @@ describe('adapter helpers', () => {
         expect(envCfg.disabledBackends).toEqual(['agy', 'claude']);
         expect(envCfg.disabledBackendsFromEnv).toBe(true);
 
+        // Case-insensitive disabledBackends in config.json loads cleanly (R11 P2-6)
+        fs.writeFileSync(
+          liveCfg.configPath,
+          JSON.stringify({ allowedWorkspaces: [tmpHome, ws2], allowYolo: true, disabledBackends: ['Codex', ' GROK '] }),
+        );
+        const futureCase = new Date(Date.now() + 2000);
+        fs.utimesSync(liveCfg.configPath, futureCase, futureCase);
+        expect(loadConfig({ HOME: os.homedir(), LLMPIPE_HOME: tmpHome }).disabledBackends).toEqual(['codex', 'grok']);
+
         // Malformed edit MUST fail-closed (retain previous valid policy!)
         fs.writeFileSync(liveCfg.configPath, '{ broken');
         const future2 = new Date(Date.now() + 4000);

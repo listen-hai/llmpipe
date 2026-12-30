@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { promisify } from 'node:util';
-import { isSameDir, VERSION, type AppConfig } from '../config.js';
+import { backendDisabledError, isBackendDisabled, isSameDir, reloadRuntimePolicy, VERSION, type AppConfig } from '../config.js';
 import {
   extractSystemPrompt,
   extractTrailingToolResults,
@@ -924,6 +924,18 @@ export class CodexAdapter {
     let currentThread: CodexThreadState | null = claimedThread;
 
     try {
+      reloadRuntimePolicy(this.cfg);
+      if (isBackendDisabled(this.cfg, 'codex')) {
+        if (currentThread) {
+          if (claimedCalls) {
+            for (const [k, v] of claimedCalls) currentThread.awaitingCalls.set(k, v);
+          }
+          this.closeThreadState(currentThread, true, backendDisabledError('codex'));
+          this.threads.delete(currentThread.threadId);
+          currentThread = null;
+        }
+        throw backendDisabledError('codex');
+      }
       try {
         await this.ensureDaemon();
         if (signal.aborted) throw new GatewayError(499, 'client_closed', 'Client disconnected');
@@ -1238,8 +1250,10 @@ export class CodexAdapter {
 
     try {
       release = await this.semaphore.acquire(signal);
-      await this.ensureDaemon();
       if (signal.aborted) throw new GatewayError(499, 'cancelled', 'Agent run cancelled');
+      reloadRuntimePolicy(this.cfg);
+      if (isBackendDisabled(this.cfg, 'codex')) throw backendDisabledError('codex');
+      await this.ensureDaemon();
 
       const t0 = Date.now();
       let threadId: string;

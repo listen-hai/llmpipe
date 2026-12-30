@@ -36,7 +36,7 @@
 
 ### Option 1: One-line zero-sudo installer (macOS / Linux)
 
-Installs cleanly under `~/.llmpipe/app` and symlinks `~/.local/bin/llmpipe` without touching `~/.zshrc` or `~/.bashrc`:
+Downloads a pre-bundled ~1 MB release tarball from GitHub Releases (verified via SHA-256, no `git`, `pnpm`, or local build required), extracts into `~/.llmpipe/releases/`, and symlinks `~/.local/bin/llmpipe` without touching `~/.zshrc` or `~/.bashrc`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/listen-hai/llmpipe/main/scripts/install.sh | bash

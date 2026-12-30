@@ -36,7 +36,7 @@
 
 ### 方式 1：一键零 sudo 脚本安装（macOS / Linux）
 
-全部收口安装在 `~/.llmpipe/app`，软链到 `~/.local/bin/llmpipe`，**绝不偷偷修改 `~/.zshrc` / `~/.bashrc`**：
+默认直接从 GitHub Releases 下载预打包的 ~1 MB 精简包（SHA-256 校验，**无需 `git`、无需 `npm install`、无需本地编译**），原子安装到 `~/.llmpipe/releases/` 并软链到 `~/.local/bin/llmpipe`，**绝不偷偷修改 `~/.zshrc` / `~/.bashrc`**：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/listen-hai/llmpipe/main/scripts/install.sh | bash

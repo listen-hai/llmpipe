@@ -39,6 +39,9 @@ importers:
       '@types/react':
         specifier: ^19.3.4
         version: 19.3.4
+      esbuild:
+        specifier: ^0.28.2
+        version: 0.28.2
       tsx:
         specifier: ^4.19.4
         version: 4.23.16

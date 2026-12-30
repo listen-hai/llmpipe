@@ -1,0 +1,117 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing git tag to publish (e.g. v1.0.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Validate release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG="${INPUT_TAG:-${REF_NAME}}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          IS_PRE="false"
+          if [[ "$VERSION" == *-* ]]; then
+            IS_PRE="true"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout exact tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.meta.outputs.tag }}
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck, build, and test
+        run: pnpm typecheck && pnpm build && pnpm test
+
+      - name: Bundle release tarball & SHA256SUMS
+        env:
+          LLMPIPE_RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: pnpm run bundle:release
+
+      - name: Smoke-test bundled CLI and chunk entrypoint resolution
+        env:
+          EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          node dist-bundle/cli.mjs --version | grep -Fx "$EXPECTED_VERSION"
+          node dist-bundle/cli.mjs --help >/dev/null
+          # Verify bundled release-bundle install detection works even with code-split chunks
+          TMP_HOME="$(mktemp -d)"
+          mkdir -p "$TMP_HOME/releases/v${EXPECTED_VERSION}"
+          cp -R dist-bundle/. "$TMP_HOME/releases/v${EXPECTED_VERSION}/"
+          LLMPIPE_HOME="$TMP_HOME" node "$TMP_HOME/releases/v${EXPECTED_VERSION}/cli.mjs" status | grep -F "release-bundle"
+          rm -rf "$TMP_HOME"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: |
+            dist-release/llmpipe-*.tar.gz
+            dist-release/SHA256SUMS.txt
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: dist-release
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.build.outputs.tag }}
+          IS_PRE: ${{ needs.build.outputs.is_prerelease }}
+          REPO: ${{ github.repository }}
+        run: |
+          FLAGS=(--repo "$REPO" --verify-tag --title "llmpipe ${TAG}" --generate-notes)
+          if [ "$IS_PRE" = "true" ]; then
+            FLAGS+=(--prerelease --latest=false)
+          fi
+          gh release create "$TAG" "dist-release/llmpipe-${TAG}.tar.gz" "dist-release/SHA256SUMS.txt" "${FLAGS[@]}"

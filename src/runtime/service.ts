@@ -10,6 +10,7 @@ import {
   expandHome,
   loadUserConfig,
   saveUserConfig,
+  VERSION,
   writeAtomicFile,
   type AppConfig,
   type UserConfig,
@@ -77,13 +78,44 @@ export function resolveStableNodeBin(execPath: string = process.execPath): strin
 }
 
 function resolveCliEntrypoint(): string {
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  const distCli = path.resolve(here, '..', 'cli.js');
-  try {
-    return fs.realpathSync(distCli);
-  } catch {
-    return distCli;
+  const hereFile = fileURLToPath(import.meta.url);
+  const hereDir = path.dirname(hereFile);
+  // R15 P0-2: With esbuild code-splitting, service.ts may live in `chunks/chunk-*.mjs`,
+  // so walk up to find the bundled release root (`cli.mjs` + llmpipe `package.json`).
+  let dir = hereDir;
+  for (let depth = 0; depth < 3; depth++) {
+    const bundledCli = path.join(dir, 'cli.mjs');
+    if (fs.existsSync(bundledCli) && isLlmpipeOwnedAppDir(dir)) {
+      try {
+        return fs.realpathSync(bundledCli);
+      } catch {
+        return bundledCli;
+      }
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
   }
+  const candidate = path.resolve(hereDir, '..', 'cli.js');
+  try {
+    return fs.realpathSync(candidate);
+  } catch {
+    return candidate;
+  }
+}
+
+/**
+ * For autostart services (`launchd` / `systemd`), prefer the stable `~/.llmpipe/current/cli.mjs`
+ * symlink on `release-bundle` installs so version upgrades never require rewriting service files.
+ */
+function resolveStableServiceCliEntrypoint(llmpipeHome: string): string {
+  const actual = resolveCliEntrypoint();
+  const currentLink = path.join(llmpipeHome, 'current', 'cli.mjs');
+  const releasesRoot = path.join(llmpipeHome, 'releases');
+  if (fs.existsSync(currentLink) && isDirInside(releasesRoot, path.dirname(actual))) {
+    return currentLink;
+  }
+  return actual;
 }
 
 function buildServicePathEnv(userHome: string): string {
@@ -251,7 +283,7 @@ export async function enableAutostart(
     throw new Error(`Autostart is supported on macOS (launchd) and Linux (systemd --user) only.`);
   }
 
-  const cliScript = resolveCliEntrypoint();
+  const cliScript = resolveStableServiceCliEntrypoint(cfg.home);
   if (!fs.existsSync(cliScript)) {
     throw new Error(`Built CLI entrypoint not found at ${cliScript} (run \`pnpm build\` first).`);
   }
@@ -465,9 +497,17 @@ export interface RunningGatewayProcess {
 /** Find node/bun processes actually executing llmpipe's CLI `serve` (never editors/tail). */
 export function findRunningGatewayProcesses(llmpipeHome: string, localBin: string): RunningGatewayProcess[] {
   const appCli = path.join(llmpipeHome, 'app', 'dist', 'cli.js');
+  const currentLinkCli = path.join(llmpipeHome, 'current', 'cli.mjs');
+  const releasesPrefix = path.join(llmpipeHome, 'releases') + path.sep;
   const currentCli = resolveCliEntrypoint();
   const res = spawnSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8', timeout: 3_000 });
   if (res.status !== 0 || !res.stdout) return [];
+  const matchesCliToken = (tok: string): boolean =>
+    tok === appCli ||
+    tok === currentCli ||
+    tok === currentLinkCli ||
+    tok === localBin ||
+    (tok.startsWith(releasesPrefix) && tok.endsWith(`${path.sep}cli.mjs`));
   const found: RunningGatewayProcess[] = [];
   for (const line of res.stdout.split(/\r?\n/)) {
     const m = line.trim().match(/^(\d+)\s+(.+)$/);
@@ -478,12 +518,11 @@ export function findRunningGatewayProcesses(llmpipeHome: string, localBin: strin
     const tokens = cmd.split(/\s+/);
     const exe = path.basename(tokens[0] || '');
     const isJsRuntime = exe === 'node' || exe === 'bun';
-    const matchesScript =
-      isJsRuntime && tokens.some((tok) => tok === appCli || tok === currentCli || tok === localBin);
+    const matchesScript = isJsRuntime && tokens.some(matchesCliToken);
     const matchesDirect = tokens[0] === localBin;
     if (!matchesScript && !matchesDirect) continue;
     // Ignore non-gateway subcommands like `llmpipe tui` or `llmpipe status`
-    const subIdx = tokens.findIndex((tok) => tok === appCli || tok === currentCli || tok === localBin);
+    const subIdx = tokens.findIndex(matchesCliToken);
     const afterScript = subIdx >= 0 ? tokens.slice(subIdx + 1) : [];
     const firstArg = afterScript.find((t) => !t.startsWith('-'));
     if (firstArg && firstArg !== 'serve') continue;
@@ -557,7 +596,32 @@ export async function performCleanUninstall(log: (line: string) => void = consol
     }
   }
 
-  // 5. P1-4: Verify `app` is actually llmpipe before recursive delete; remove only llmpipe-owned entries
+  // 5. P1-4: Verify llmpipe-owned dirs before recursive delete; remove only llmpipe-owned entries
+  const currentLink = path.join(llmpipeHome, 'current');
+  try {
+    if (fs.lstatSync(currentLink).isSymbolicLink()) {
+      fs.rmSync(currentLink, { force: true });
+      log(`✓ Removed ${currentLink}`);
+    }
+  } catch {
+    // not present
+  }
+  const releasesDir = path.join(llmpipeHome, 'releases');
+  if (fs.existsSync(releasesDir)) {
+    for (const entry of fs.readdirSync(releasesDir)) {
+      const full = path.join(releasesDir, entry);
+      if (isLlmpipeOwnedAppDir(full)) {
+        fs.rmSync(full, { recursive: true, force: true });
+        log(`✓ Removed ${full}`);
+      }
+    }
+    try {
+      fs.rmdirSync(releasesDir);
+      log(`✓ Removed empty ${releasesDir}`);
+    } catch {
+      log(`- Kept ${releasesDir} (contains non-llmpipe entries)`);
+    }
+  }
   const appTarget = path.join(llmpipeHome, 'app');
   if (fs.existsSync(appTarget)) {
     if (isLlmpipeOwnedAppDir(appTarget)) {
@@ -576,11 +640,21 @@ export async function performCleanUninstall(log: (line: string) => void = consol
       log(`- Kept ${cwdTarget} (non-empty)`);
     }
   }
-  for (const file of ['config.json', 'routing.json', 'agent-token', 'gateway.log']) {
+  for (const file of ['config.json', 'routing.json', 'agent-token', 'gateway.log', 'update.lock']) {
     const target = path.join(llmpipeHome, file);
     if (fs.existsSync(target)) {
       fs.rmSync(target, { force: true });
       log(`✓ Removed ${target}`);
+    }
+  }
+  // R15 P2-13: Clean up any interrupted install/update temp staging directories
+  if (fs.existsSync(llmpipeHome)) {
+    for (const entry of fs.readdirSync(llmpipeHome)) {
+      if (entry.startsWith('.install-tmp.') || entry.startsWith('.update-tmp-') || entry.startsWith('upgrade-')) {
+        const full = path.join(llmpipeHome, entry);
+        fs.rmSync(full, { recursive: true, force: true });
+        log(`✓ Removed ${full}`);
+      }
     }
   }
   if (fs.existsSync(llmpipeHome)) {
@@ -593,7 +667,7 @@ export async function performCleanUninstall(log: (line: string) => void = consol
   }
 }
 
-export type InstallMethod = 'managed-git' | 'source-git' | 'global-npm' | 'global-pnpm' | 'unknown';
+export type InstallMethod = 'release-bundle' | 'managed-git' | 'source-git' | 'global-npm' | 'global-pnpm' | 'unknown';
 
 export interface InstallInfo {
   method: InstallMethod;
@@ -606,6 +680,8 @@ export interface SelfUpdateResult {
   installRoot: string;
   previousCommit?: string;
   currentCommit?: string;
+  previousVersion?: string;
+  currentVersion?: string;
   restartedService?: boolean;
   message: string;
 }
@@ -637,7 +713,14 @@ export function detectInstallMethod(
   cliScriptPath: string = resolveCliEntrypoint(),
   opts?: { npmGlobalRoot?: string | null; pnpmGlobalRoot?: string | null },
 ): InstallInfo {
-  const installRoot = path.resolve(path.dirname(cliScriptPath), '..');
+  const isBundledEntry = path.basename(cliScriptPath) === 'cli.mjs';
+  const installRoot = isBundledEntry ? path.dirname(cliScriptPath) : path.resolve(path.dirname(cliScriptPath), '..');
+  const releasesDir = path.join(homeDir, 'releases');
+
+  if (isBundledEntry && isDirInside(releasesDir, installRoot) && isLlmpipeOwnedAppDir(installRoot)) {
+    return { method: 'release-bundle', installRoot };
+  }
+
   const managedAppDir = path.join(homeDir, 'app');
 
   // P1-3: Never treat a symlinked `~/.llmpipe/app -> dev-repo` as managed-git (avoids reset --hard on dev repos)
@@ -669,6 +752,116 @@ export function detectInstallMethod(
     return { method: 'global-npm', installRoot };
   }
   return { method: 'unknown', installRoot };
+}
+
+export function compareSemver(a: string, b: string): number {
+  const parse = (raw: string) => {
+    const cleaned = raw.trim().replace(/^v/i, '');
+    const dashIdx = cleaned.indexOf('-');
+    const core = dashIdx === -1 ? cleaned : cleaned.slice(0, dashIdx);
+    const pre = dashIdx === -1 ? null : cleaned.slice(dashIdx + 1).split('+')[0]!;
+    const nums = core.split('+')[0]!.split('.').map((n) => Number.parseInt(n, 10) || 0);
+    return { major: nums[0] ?? 0, minor: nums[1] ?? 0, patch: nums[2] ?? 0, pre };
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  if (pa.major !== pb.major) return pa.major > pb.major ? 1 : -1;
+  if (pa.minor !== pb.minor) return pa.minor > pb.minor ? 1 : -1;
+  if (pa.patch !== pb.patch) return pa.patch > pb.patch ? 1 : -1;
+  if (pa.pre === pb.pre) return 0;
+  if (pa.pre === null) return 1;
+  if (pb.pre === null) return -1;
+  // R15 P2-16: Compare prerelease dot-separated identifiers per SemVer 2.0.0 (numeric < lexical)
+  const partsA = pa.pre.split('.');
+  const partsB = pb.pre.split('.');
+  const len = Math.max(partsA.length, partsB.length);
+  for (let i = 0; i < len; i++) {
+    const xa = partsA[i];
+    const xb = partsB[i];
+    if (xa === undefined) return -1;
+    if (xb === undefined) return 1;
+    if (xa === xb) continue;
+    const na = /^\d+$/.test(xa) ? Number.parseInt(xa, 10) : null;
+    const nb = /^\d+$/.test(xb) ? Number.parseInt(xb, 10) : null;
+    if (na !== null && nb !== null) return na > nb ? 1 : -1;
+    if (na !== null) return -1;
+    if (nb !== null) return 1;
+    return xa < xb ? -1 : 1;
+  }
+  return 0;
+}
+
+const RELEASE_TAG_RE = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+
+export function parseSha256Sums(raw: string, filename: string): string | null {
+  for (const line of raw.split(/\r?\n/)) {
+    const m = /^([a-fA-F0-9]{64})\s+\*?(.+)$/.exec(line.trim());
+    if (!m) continue;
+    const file = path.basename(m[2]!.trim());
+    if (file === filename) return m[1]!.toLowerCase();
+  }
+  return null;
+}
+
+export async function fetchLatestGithubReleaseTag(repoSlug = 'listen-hai/llmpipe'): Promise<string> {
+  // Primary: follow HTTP 302 redirect on `/releases/latest` (zero GitHub API rate-limit impact!)
+  const webRes = await fetch(`https://github.com/${repoSlug}/releases/latest`, {
+    redirect: 'manual',
+    signal: AbortSignal.timeout(15_000),
+  });
+  const location = webRes.headers.get('location') || '';
+  const tagMatch = /\/releases\/tag\/([^/?#]+)$/.exec(location);
+  if (tagMatch?.[1]) {
+    const tag = decodeURIComponent(tagMatch[1]);
+    if (RELEASE_TAG_RE.test(tag)) return tag;
+  }
+
+  // Fallback: GitHub REST API
+  const apiRes = await fetch(`https://api.github.com/repos/${repoSlug}/releases/latest`, {
+    headers: { accept: 'application/vnd.github+json', 'user-agent': `llmpipe/${VERSION}` },
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!apiRes.ok) {
+    throw new Error(`Failed to check latest GitHub release (HTTP ${apiRes.status})`);
+  }
+  const data = (await apiRes.json()) as { tag_name?: unknown };
+  const tag = typeof data.tag_name === 'string' ? data.tag_name.trim() : '';
+  if (!RELEASE_TAG_RE.test(tag)) {
+    throw new Error(`Unexpected release tag "${tag}" from GitHub`);
+  }
+  return tag;
+}
+
+function readInstalledReleaseVersion(installRoot: string): string {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(installRoot, 'package.json'), 'utf8')) as { version?: unknown };
+    if (typeof pkg.version === 'string' && pkg.version.trim()) return pkg.version.trim();
+  } catch {
+    // fallback below
+  }
+  return VERSION;
+}
+
+function atomicSwapSymlink(linkPath: string, targetPath: string): void {
+  fs.mkdirSync(path.dirname(linkPath), { recursive: true });
+  const tmpLink = `${linkPath}.tmp.${process.pid}.${Date.now()}`;
+  fs.rmSync(tmpLink, { force: true });
+  fs.symlinkSync(targetPath, tmpLink);
+  fs.renameSync(tmpLink, linkPath);
+}
+
+function servicePointsToCurrentRelease(servicePath: string | null, homeDir: string): 'current' | 'old-release' | 'other' {
+  if (!servicePath || !fs.existsSync(servicePath)) return 'other';
+  try {
+    const content = fs.readFileSync(servicePath, 'utf8');
+    const currentCli = path.join(homeDir, 'current', 'cli.mjs');
+    if (content.includes(currentCli)) return 'current';
+    const releasesPrefix = path.join(homeDir, 'releases') + path.sep;
+    if (content.includes(releasesPrefix)) return 'old-release';
+    return 'other';
+  } catch {
+    return 'other';
+  }
 }
 
 function validateGitRef(ref: string): string {
@@ -759,9 +952,15 @@ export async function performSelfUpdate(
     ownsServer?: boolean;
     npmGlobalRoot?: string | null;
     pnpmGlobalRoot?: string | null;
+    repoSlug?: string;
     log?: (line: string) => void;
     /** Test hook: override install+build step to verify failure rollback & pending marker recovery. */
     installAndBuildOverride?: (dir: string) => Promise<void>;
+    /** Test hook: override GitHub release discovery & asset fetching for release-bundle tests. */
+    releaseClientOverride?: {
+      fetchLatestTag: () => Promise<string>;
+      fetchAsset: (tag: string, filename: string) => Promise<Buffer>;
+    };
   },
 ): Promise<SelfUpdateResult> {
   const log = opts?.log ?? (() => {});
@@ -774,6 +973,175 @@ export async function performSelfUpdate(
     throw new Error(
       `Cannot auto-update non-git install at ${info.installRoot}. Re-run install.sh or reinstall via npm/pnpm.`,
     );
+  }
+
+  if (info.method === 'release-bundle') {
+    const repoSlug = opts?.repoSlug || 'listen-hai/llmpipe';
+    const currentVer = readInstalledReleaseVersion(info.installRoot);
+    log(`Checking latest release for ${repoSlug}...`);
+    const latestTag = opts?.releaseClientOverride
+      ? await opts.releaseClientOverride.fetchLatestTag()
+      : await fetchLatestGithubReleaseTag(repoSlug);
+    if (!RELEASE_TAG_RE.test(latestTag)) {
+      throw new Error(`Invalid release tag "${latestTag}"`);
+    }
+    const latestVer = latestTag.replace(/^v/i, '');
+    const normalizedTag = latestTag.startsWith('v') ? latestTag : `v${latestTag}`;
+
+    if (compareSemver(latestVer, currentVer) <= 0) {
+      return {
+        status: 'up-to-date',
+        method: 'release-bundle',
+        installRoot: info.installRoot,
+        previousVersion: currentVer,
+        currentVersion: currentVer,
+        message: `Already up to date (v${currentVer})`,
+      };
+    }
+
+    if (opts?.checkOnly) {
+      return {
+        status: 'update-available',
+        method: 'release-bundle',
+        installRoot: info.installRoot,
+        previousVersion: currentVer,
+        currentVersion: latestVer,
+        message: `Update available: v${currentVer} → v${latestVer} (run \`llmpipe update\`)`,
+      };
+    }
+
+    const releaseLock = acquireUpdateLock(cfg.home);
+    const tmpBase = path.join(cfg.home, `.update-tmp-${process.pid}-${Date.now()}`);
+    try {
+      // R15 P2-8: Re-check `current` version AFTER acquiring lock so a concurrent process never overwrites active release
+      const currentLink = path.join(cfg.home, 'current');
+      if (fs.existsSync(currentLink)) {
+        const activeVer = readInstalledReleaseVersion(currentLink);
+        if (compareSemver(latestVer, activeVer) <= 0) {
+          return {
+            status: 'up-to-date',
+            method: 'release-bundle',
+            installRoot: fs.realpathSync(currentLink),
+            previousVersion: activeVer,
+            currentVersion: activeVer,
+            message: `Already up to date (v${activeVer})`,
+          };
+        }
+      }
+
+      fs.mkdirSync(tmpBase, { recursive: true, mode: 0o700 });
+      const tarName = `llmpipe-${normalizedTag}.tar.gz`;
+      const fetchAsset =
+        opts?.releaseClientOverride?.fetchAsset ??
+        (async (tag: string, filename: string): Promise<Buffer> => {
+          const url = `https://github.com/${repoSlug}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(filename)}`;
+          const res = await fetch(url, { signal: AbortSignal.timeout(60_000) });
+          if (!res.ok) throw new Error(`Failed to download ${filename} (HTTP ${res.status})`);
+          return Buffer.from(await res.arrayBuffer());
+        });
+
+      log(`Downloading ${tarName} and SHA256SUMS.txt...`);
+      const [tarBuf, sumsBuf] = await Promise.all([
+        fetchAsset(latestTag, tarName),
+        fetchAsset(latestTag, 'SHA256SUMS.txt'),
+      ]);
+
+      const expectedSha = parseSha256Sums(sumsBuf.toString('utf8'), tarName);
+      if (!expectedSha) {
+        throw new Error(`SHA256SUMS.txt does not contain an entry for ${tarName}`);
+      }
+      const actualSha = crypto.createHash('sha256').update(tarBuf).digest('hex');
+      if (actualSha !== expectedSha) {
+        throw new Error(
+          `SHA-256 verification failed for ${tarName} (expected ${expectedSha.slice(0, 12)}, got ${actualSha.slice(0, 12)})`,
+        );
+      }
+
+      const tarPath = path.join(tmpBase, tarName);
+      const stageDir = path.join(tmpBase, 'stage');
+      fs.mkdirSync(stageDir, { recursive: true, mode: 0o755 });
+      fs.writeFileSync(tarPath, tarBuf, { mode: 0o600 });
+
+      log(`Verifying and extracting ${tarName}...`);
+      // R15 P2-15: `-o` avoids preserving archive uid/gid when invoked as root
+      await execFileAsync('tar', ['-xzof', tarPath, '-C', stageDir], { timeout: 30_000 });
+
+      const stagedCli = path.join(stageDir, 'cli.mjs');
+      let cliIsRegularFile = false;
+      try {
+        cliIsRegularFile = fs.lstatSync(stagedCli).isFile();
+      } catch {
+        cliIsRegularFile = false;
+      }
+      if (!cliIsRegularFile || !isLlmpipeOwnedAppDir(stageDir)) {
+        throw new Error(`Extracted ${tarName} is missing cli.mjs or valid llmpipe package.json`);
+      }
+      fs.chmodSync(stagedCli, 0o755);
+
+      const releasesDir = path.join(cfg.home, 'releases');
+      fs.mkdirSync(releasesDir, { recursive: true, mode: 0o755 });
+      const finalDir = path.join(releasesDir, normalizedTag);
+      fs.rmSync(finalDir, { recursive: true, force: true });
+      fs.renameSync(stageDir, finalDir);
+
+      // Atomic symlink flip: ~/.llmpipe/current -> ~/.llmpipe/releases/vX.Y.Z
+      atomicSwapSymlink(currentLink, finalDir);
+
+      // R15 P2-11: Only update ~/.local/bin/llmpipe if it is a symlink pointing inside llmpipeHome
+      const userHome = process.env.HOME || os.homedir();
+      const localBin = path.join(userHome, '.local', 'bin', 'llmpipe');
+      try {
+        const binStat = fs.lstatSync(localBin);
+        if (binStat.isSymbolicLink() && isDirInside(cfg.home, path.dirname(fs.realpathSync(localBin)))) {
+          atomicSwapSymlink(localBin, path.join(currentLink, 'cli.mjs'));
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+      }
+
+      // Prune older releases (keep new current + previous version for quick rollback)
+      const prevDirName = path.basename(info.installRoot);
+      for (const entry of fs.readdirSync(releasesDir)) {
+        if (entry === normalizedTag || entry === prevDirName) continue;
+        const candidate = path.join(releasesDir, entry);
+        if (isLlmpipeOwnedAppDir(candidate)) {
+          fs.rmSync(candidate, { recursive: true, force: true });
+        }
+      }
+
+      // R15 P2-10: Restart background service if it points to `current/cli.mjs` (or rewrite if pointing to old release)
+      const autostart = getAutostartStatus();
+      let restartedService = false;
+      let restartFailedNote = '';
+      const svcKind = servicePointsToCurrentRelease(autostart.servicePath, cfg.home);
+      if (autostart.installed && svcKind === 'old-release') {
+        await enableAutostart(cfg, { loadNow: autostart.running }).catch(() => {});
+      }
+      if (autostart.running && (svcKind === 'current' || svcKind === 'old-release')) {
+        restartedService = await restartAutostartService(cfg.host, cfg.port);
+        if (!restartedService) {
+          restartFailedNote = ' (service restart failed; run `llmpipe autostart restart`)';
+        }
+      }
+
+      const span = `v${currentVer} → v${latestVer}`;
+      return {
+        status: 'updated',
+        method: 'release-bundle',
+        installRoot: finalDir,
+        previousVersion: currentVer,
+        currentVersion: latestVer,
+        restartedService,
+        message: restartedService
+          ? `Updated ${span} and restarted background service`
+          : opts?.ownsServer
+            ? `Updated ${span} — quit & re-run \`llmpipe serve --tui\` to load new version${restartFailedNote}`
+            : `Updated ${span} — restart llmpipe to load new version${restartFailedNote}`,
+      };
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+      releaseLock();
+    }
   }
 
   if (info.method === 'global-npm' || info.method === 'global-pnpm') {

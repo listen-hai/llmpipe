@@ -25,9 +25,11 @@ import { RunningSemaphore } from '../src/runtime/semaphore.js';
 import {
   buildLaunchdPlist,
   buildSystemdUnit,
+  compareSemver,
   detectInstallMethod,
   inspectBackendCliVersion,
   isLlmpipeOwnedAppDir,
+  parseSha256Sums,
   performSelfUpdate,
   resetGatewayConfig,
   rotateAgentToken,
@@ -1016,6 +1018,106 @@ describe('adapter helpers', () => {
       expect(grokNonZero.checkStatus).toBe('ok');
       expect(grokNonZero.updateAvailable).toBe(true);
       expect(grokNonZero.latestVersion).toBe('2.0.99');
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('supports release-bundle detection, semver comparison, SHA-256 verification, and atomic symlink self-update', async () => {
+    const crypto = await import('node:crypto');
+    const { execFileSync } = await import('node:child_process');
+    expect(compareSemver('v1.0.1', '1.0.0')).toBe(1);
+    expect(compareSemver('1.0.0', 'v1.0.0')).toBe(0);
+    expect(compareSemver('1.0.0-beta.1', '1.0.0')).toBe(-1);
+    expect(compareSemver('1.0.0-beta.10', '1.0.0-beta.2')).toBe(1);
+    expect(compareSemver('1.0.0-beta-3', '1.0.0-beta-2')).toBe(1);
+    expect(
+      parseSha256Sums(
+        'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  llmpipe-v1.1.0.tar.gz\n',
+        'llmpipe-v1.1.0.tar.gz',
+      ),
+    ).toBe('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'llmpipe-rel-upd-'));
+    const homeDir = path.join(tmpRoot, 'home');
+    const relOld = path.join(homeDir, 'releases', 'v0.9.0');
+    const relV1 = path.join(homeDir, 'releases', 'v1.0.0');
+    const currentLink = path.join(homeDir, 'current');
+    try {
+      for (const [dir, ver] of [
+        [relOld, '0.9.0'],
+        [relV1, '1.0.0'],
+      ] as const) {
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'llmpipe', version: ver }));
+        fs.writeFileSync(path.join(dir, 'cli.mjs'), '#!/usr/bin/env node\n', { mode: 0o755 });
+      }
+      fs.symlinkSync(relV1, currentLink);
+
+      const cliV1 = path.join(relV1, 'cli.mjs');
+      expect(detectInstallMethod(homeDir, cliV1).method).toBe('release-bundle');
+
+      // Up-to-date check
+      const upToDate = await performSelfUpdate(
+        { home: homeDir, host: '127.0.0.1', port: 42069 },
+        {
+          checkOnly: true,
+          cliScriptPath: cliV1,
+          releaseClientOverride: {
+            fetchLatestTag: async () => 'v1.0.0',
+            fetchAsset: async () => Buffer.alloc(0),
+          },
+        },
+      );
+      expect(upToDate.status).toBe('up-to-date');
+
+      // Build a real v1.1.0 tarball for atomic update & SHA-256 tests
+      const pkgStage = path.join(tmpRoot, 'pkg-v1.1.0');
+      fs.mkdirSync(pkgStage, { recursive: true });
+      fs.writeFileSync(path.join(pkgStage, 'package.json'), JSON.stringify({ name: 'llmpipe', version: '1.1.0' }));
+      fs.writeFileSync(path.join(pkgStage, 'cli.mjs'), '#!/usr/bin/env node\nconsole.log("1.1.0");\n', { mode: 0o755 });
+      const tarPath = path.join(tmpRoot, 'llmpipe-v1.1.0.tar.gz');
+      execFileSync('tar', ['-czf', tarPath, '-C', pkgStage, '.']);
+      const tarBuf = fs.readFileSync(tarPath);
+      const validSha = crypto.createHash('sha256').update(tarBuf).digest('hex');
+
+      // Bad SHA-256 MUST fail closed without touching `current`
+      await expect(
+        performSelfUpdate(
+          { home: homeDir, host: '127.0.0.1', port: 42069 },
+          {
+            checkOnly: false,
+            cliScriptPath: cliV1,
+            releaseClientOverride: {
+              fetchLatestTag: async () => 'v1.1.0',
+              fetchAsset: async (_tag, file) =>
+                file === 'SHA256SUMS.txt'
+                  ? Buffer.from(`${'0'.repeat(64)}  llmpipe-v1.1.0.tar.gz\n`)
+                  : tarBuf,
+            },
+          },
+        ),
+      ).rejects.toThrow(/SHA-256 verification failed/);
+      expect(fs.realpathSync(currentLink)).toBe(fs.realpathSync(relV1));
+
+      // Valid SHA-256 updates atomically, flips `current` -> v1.1.0, keeps v1.0.0, prunes v0.9.0
+      const updated = await performSelfUpdate(
+        { home: homeDir, host: '127.0.0.1', port: 42069 },
+        {
+          checkOnly: false,
+          cliScriptPath: cliV1,
+          releaseClientOverride: {
+            fetchLatestTag: async () => 'v1.1.0',
+            fetchAsset: async (_tag, file) =>
+              file === 'SHA256SUMS.txt' ? Buffer.from(`${validSha}  llmpipe-v1.1.0.tar.gz\n`) : tarBuf,
+          },
+        },
+      );
+      expect(updated.status).toBe('updated');
+      expect(updated.currentVersion).toBe('1.1.0');
+      expect(fs.realpathSync(currentLink)).toBe(fs.realpathSync(path.join(homeDir, 'releases', 'v1.1.0')));
+      expect(fs.existsSync(relV1)).toBe(true);
+      expect(fs.existsSync(relOld)).toBe(false);
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

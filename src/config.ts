@@ -6,7 +6,9 @@ import { execFileSync } from 'node:child_process';
 import { z } from 'zod';
 import { BACKEND_IDS, GatewayError, type BackendId } from './types.js';
 
-export const VERSION = '1.0.0';
+declare const __LLMPIPE_BUILD_VERSION__: string | undefined;
+
+export const VERSION = typeof __LLMPIPE_BUILD_VERSION__ === 'string' ? __LLMPIPE_BUILD_VERSION__ : '1.0.0';
 
 const BackendIdInputSchema = z.preprocess(
   (v) => (typeof v === 'string' ? v.trim().toLowerCase() : v),

@@ -20,6 +20,7 @@ import {
   enableAutostart,
   findRunningGatewayProcesses,
   getAutostartStatus,
+  getBackendBinPath,
   listBackendCliVersions,
   performCleanUninstall,
   performSelfUpdate,
@@ -385,12 +386,17 @@ async function runProviderCommand(subArgs: string[]): Promise<void> {
 
   if (action === 'list' || action === 'ls') {
     const activeDisabled = new Set(cfg.disabledBackends);
+    const detected = BACKEND_IDS.filter((id) => Boolean(getBackendBinPath(cfg, id)) || activeDisabled.has(id));
     if (cfg.disabledBackendsFromEnv) {
       console.log('Active provider status (overridden by LLMPIPE_DISABLED_BACKENDS env):');
     } else {
-      console.log(`Providers (${cfg.configPath}):`);
+      console.log(`Detected providers (${cfg.configPath}):`);
     }
-    for (const id of BACKEND_IDS) {
+    if (detected.length === 0) {
+      console.log('  (none detected — install claude, codex, agy, grok, or opencode)');
+      return;
+    }
+    for (const id of detected) {
       const off = activeDisabled.has(id);
       console.log(`  ${off ? '⊘' : '✓'} ${id.padEnd(9)} ${off ? 'disabled' : 'enabled'}`);
     }
@@ -462,19 +468,25 @@ async function runProviderCommand(subArgs: string[]): Promise<void> {
   if (action === 'versions' || action === 'version' || action === 'v') {
     const rest = subArgs.slice(1);
     for (const arg of rest) {
-      if (arg !== '--check' && arg !== '--json') {
-        throw new Error(`Unknown argument "${arg}" for \`llmpipe provider versions\` (expected: --check, --json)`);
+      if (arg !== '--check' && arg !== '--json' && arg !== '--all') {
+        throw new Error(`Unknown argument "${arg}" for \`llmpipe provider versions\` (expected: --check, --json, --all)`);
       }
     }
     const checkLatest = rest.includes('--check');
     const asJson = rest.includes('--json');
-    const list = await listBackendCliVersions(cfg, { checkLatest });
+    const showAll = rest.includes('--all');
+    const fullList = await listBackendCliVersions(cfg, { checkLatest });
     if (asJson) {
-      console.log(JSON.stringify(list, null, 2));
+      // R13 P2-10: Keep --json output stable (always includes all backends with installed boolean)
+      console.log(JSON.stringify(fullList, null, 2));
       return;
     }
+    const list = showAll ? fullList : fullList.filter((item) => item.installed);
     const disabledSet = new Set(cfg.disabledBackends);
-    console.log('\nBackend CLI Versions:');
+    console.log('\nDetected Backend CLI Versions:');
+    if (list.length === 0) {
+      console.log('  (none detected — install claude, codex, agy, grok, or opencode)');
+    }
     for (const item of list) {
       const isOff = disabledSet.has(item.backend);
       const dot = isOff ? '⊘' : item.installed ? '✓' : '✕';
@@ -502,6 +514,10 @@ async function runProviderCommand(subArgs: string[]): Promise<void> {
       if (item.binPath) {
         console.log(`      bin: ${pathPart}`);
       }
+    }
+    const missing = fullList.filter((item) => !item.installed).map((item) => item.backend);
+    if (!showAll && missing.length > 0) {
+      console.log(`\nNot installed: ${missing.join(', ')} (pass --all to show)`);
     }
     console.log('\nUpgrade one provider via its official CLI updater:\n  llmpipe provider upgrade <name>\n');
     return;
@@ -659,6 +675,7 @@ async function runStatusCommand(subArgs: string[]): Promise<void> {
       string,
       {
         installed: boolean;
+        binPath?: string | null;
         loggedIn: boolean;
         disabled?: boolean;
         modeAEnabled: boolean;
@@ -672,10 +689,16 @@ async function runStatusCommand(subArgs: string[]): Promise<void> {
       { windows: Array<{ name: string; remainingPercent: number | null }> }
     >;
 
-    console.log('\nBackends:');
-    for (const name of BACKEND_IDS) {
+    const detectedNames = BACKEND_IDS.filter((name) => {
       const b = backends[name];
-      if (!b) continue;
+      return Boolean(b && (b.installed || b.binPath || b.disabled));
+    });
+    console.log('\nBackends:');
+    if (detectedNames.length === 0) {
+      console.log('  (none detected — install claude, codex, agy, grok, or opencode and refresh)');
+    }
+    for (const name of detectedNames) {
+      const b = backends[name]!;
       if (b.disabled) {
         console.log(`  ⊘ ${name.padEnd(8)}  disabled   disabled by config (re-enable: \`llmpipe provider enable ${name}\`)`);
         continue;

@@ -11,6 +11,7 @@ import {
   disableAutostart,
   enableAutostart,
   getAutostartStatus,
+  getBackendBinPath,
   performSelfUpdate,
   resetGatewayConfig,
   restartAutostartService,
@@ -95,23 +96,37 @@ type ActiveDialog =
     }
   | { kind: 'typed-confirm'; action: 'uninstall'; prompt: string; expected: string; value: string };
 
-const FILTERS: FilterId[] = ['all', ...BACKEND_IDS, 'error'];
 const BACKENDS: BackendId[] = [...BACKEND_IDS];
-const MANAGE_ACTIONS: ManageActionId[] = [
-  'autostart',
-  'providers',
-  'port',
-  'defaultModel',
-  'yolo',
-  'addWorkspace',
-  'clearWorkspaces',
-  'rotateToken',
-  'update',
-  'upgradeCli',
-  'restart',
-  'reset',
-  'uninstall',
+
+interface ManageSectionSpec {
+  key: 'providers' | 'access' | 'service';
+  actions: ManageActionId[];
+}
+
+const MANAGE_SECTIONS: ManageSectionSpec[] = [
+  { key: 'providers', actions: ['providers', 'defaultModel', 'upgradeCli'] },
+  { key: 'access', actions: ['port', 'yolo', 'addWorkspace', 'clearWorkspaces', 'rotateToken'] },
+  { key: 'service', actions: ['autostart', 'restart', 'update', 'reset', 'uninstall'] },
 ];
+
+const MANAGE_ACTIONS: ManageActionId[] = MANAGE_SECTIONS.flatMap((s) => s.actions);
+
+/** Exact 1-indexed terminal row -> ManageActionId index map (shared by render & mouse hit-testing). */
+const MANAGE_ROW_TO_INDEX: ReadonlyMap<number, number> = (() => {
+  const map = new Map<number, number>();
+  // Row 4: top border, Row 5: title, Row 6+: section headers & items (1 row each)
+  let row = 6;
+  let actionIdx = 0;
+  for (const sec of MANAGE_SECTIONS) {
+    row += 1; // section header row
+    for (let i = 0; i < sec.actions.length; i++) {
+      map.set(row, actionIdx);
+      row += 1;
+      actionIdx += 1;
+    }
+  }
+  return map;
+})();
 
 /** Visual column width accounting for double-width CJK characters. */
 function displayWidth(str: string): number {
@@ -271,7 +286,16 @@ function BackendRow({
 
   // Adaptive single-line quota layout: never wrap chips onto multiple lines
   const wins = isDisabled ? [] : quota.windows.slice(0, 4);
-  const availCols = Math.max(16, columns - 56);
+  const activeTag =
+    st.running > 0 && st.suspended > 0
+      ? `r:${st.running} s:${st.suspended}`
+      : st.running > 0
+        ? `run:${st.running}`
+        : st.suspended > 0
+          ? `sus:${st.suspended}`
+          : '';
+  const activeColWidth = activeTag ? activeTag.length + 2 : 0;
+  const availCols = Math.max(16, columns - (42 + activeColWidth));
   const fits = (bw: number, showRst: boolean, cmp: boolean) =>
     wins.reduce((sum, w) => sum + estimateChipWidth(w, bw, showRst, cmp), 0) <= availCols;
 
@@ -314,11 +338,11 @@ function BackendRow({
           {accessLabel}
         </Text>
       </Box>
-      <Box width={14} flexShrink={0}>
-        <Text dimColor>
-          run:{st.running} sus:{st.suspended}
-        </Text>
-      </Box>
+      {activeTag ? (
+        <Box width={activeColWidth} flexShrink={0}>
+          <Text color={st.running > 0 ? 'yellow' : 'gray'}>{activeTag}</Text>
+        </Box>
+      ) : null}
       <Box flexGrow={1} flexDirection="row" flexWrap="nowrap" overflow="hidden">
         {isDisabled ? (
           <Text dimColor wrap="truncate-end">
@@ -398,16 +422,16 @@ function GatewayDashboard({
   const [snapshot, setSnapshot] = useState<GatewayStatusSnapshot | null>(null);
   const [models, setModels] = useState<AdvertisedModel[]>([]);
   const [logs, setLogs] = useState<RequestLogEntry[]>([]);
-  const [filterIdx, setFilterIdx] = useState(0);
+  const [activeFilterState, setActiveFilterState] = useState<FilterId>('all');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [showDetail, setShowDetail] = useState(false);
   const [revealSecret, setRevealSecret] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
 
-  // Manage tab state
+  // Manage & Models tab state
   const [manageIdx, setManageIdx] = useState(0);
-  const [modelsIdx, setModelsIdx] = useState(0);
+  const [selectedModelsBackend, setSelectedModelsBackend] = useState<BackendId | null>(null);
   const [autostart, setAutostart] = useState<AutostartStatus>(() => getAutostartStatus());
   const [savedCfgVersion, setSavedCfgVersion] = useState(0);
   const [restartEpoch, setRestartEpoch] = useState(0);
@@ -508,7 +532,38 @@ function GatewayDashboard({
     return () => ac.abort();
   }, [baseUrl, token, restartEpoch]);
 
-  const activeFilter = FILTERS[filterIdx]!;
+  // Only surface CLIs actually detected on this machine (or explicitly disabled so user can re-enable them)
+  const detectedBackends = useMemo<BackendId[]>(() => {
+    if (snapshot) {
+      return BACKENDS.filter((b) => {
+        const st = snapshot.backends[b];
+        return Boolean(st && (st.installed || st.binPath || st.disabled));
+      });
+    }
+    void savedCfgVersion;
+    try {
+      const local = loadConfig();
+      const disabledSet = new Set(local.disabledBackends);
+      return BACKENDS.filter((b) => Boolean(getBackendBinPath(local, b)) || disabledSet.has(b));
+    } catch {
+      return [];
+    }
+  }, [snapshot, savedCfgVersion]);
+
+  const activeFilters = useMemo<FilterId[]>(() => ['all', ...detectedBackends, 'error'], [detectedBackends]);
+  const activeFilter: FilterId = activeFilters.includes(activeFilterState) ? activeFilterState : 'all';
+  const cycleFilter = () => {
+    const cur = activeFilters.indexOf(activeFilter);
+    const next = activeFilters[(cur + 1) % activeFilters.length] ?? 'all';
+    setActiveFilterState(next);
+    setSelectedId(null);
+  };
+  const safeModelsIdx = useMemo(() => {
+    if (detectedBackends.length === 0) return 0;
+    if (!selectedModelsBackend) return 0;
+    const hit = detectedBackends.indexOf(selectedModelsBackend);
+    return hit === -1 ? 0 : hit;
+  }, [detectedBackends, selectedModelsBackend]);
 
   const visibleLogs = useMemo(() => {
     const rev = [...logs].reverse();
@@ -967,28 +1022,32 @@ function GatewayDashboard({
           setDialog(null);
           return;
         }
+        if (detectedBackends.length === 0) return;
+        const maxCursor = detectedBackends.length - 1;
         if (key.upArrow || input === 'k') {
           setDialog((prev) =>
-            prev && prev.kind === 'upgrade-cli' ? { ...prev, cursor: Math.max(0, prev.cursor - 1) } : prev,
+            prev && prev.kind === 'upgrade-cli'
+              ? { ...prev, cursor: Math.max(0, Math.min(maxCursor, prev.cursor) - 1) }
+              : prev,
           );
           return;
         }
         if (key.downArrow || input === 'j') {
           setDialog((prev) =>
             prev && prev.kind === 'upgrade-cli'
-              ? { ...prev, cursor: Math.min(BACKENDS.length - 1, prev.cursor + 1) }
+              ? { ...prev, cursor: Math.min(maxCursor, prev.cursor + 1) }
               : prev,
           );
           return;
         }
         if (key.return) {
-          const target = BACKENDS[dialog.cursor];
+          const target = detectedBackends[Math.min(dialog.cursor, maxCursor)];
           if (target) runSingleCliUpgrade(target);
           return;
         }
         if (/^[1-9]$/.test(input)) {
           const idx = Number.parseInt(input, 10) - 1;
-          const target = BACKENDS[idx];
+          const target = detectedBackends[idx];
           if (target) {
             setDialog({ kind: 'upgrade-cli', cursor: idx });
             runSingleCliUpgrade(target);
@@ -1001,28 +1060,32 @@ function GatewayDashboard({
           setDialog(null);
           return;
         }
+        if (detectedBackends.length === 0) return;
+        const maxCursor = detectedBackends.length - 1;
         if (key.upArrow || input === 'k') {
           setDialog((prev) =>
-            prev && prev.kind === 'providers' ? { ...prev, cursor: Math.max(0, prev.cursor - 1) } : prev,
+            prev && prev.kind === 'providers'
+              ? { ...prev, cursor: Math.max(0, Math.min(maxCursor, prev.cursor) - 1) }
+              : prev,
           );
           return;
         }
         if (key.downArrow || input === 'j') {
           setDialog((prev) =>
             prev && prev.kind === 'providers'
-              ? { ...prev, cursor: Math.min(BACKENDS.length - 1, prev.cursor + 1) }
+              ? { ...prev, cursor: Math.min(maxCursor, prev.cursor + 1) }
               : prev,
           );
           return;
         }
         if (key.return || input === ' ') {
-          const target = BACKENDS[dialog.cursor];
+          const target = detectedBackends[Math.min(dialog.cursor, maxCursor)];
           if (target) toggleProvider(target);
           return;
         }
         if (/^[1-9]$/.test(input)) {
           const idx = Number.parseInt(input, 10) - 1;
-          const target = BACKENDS[idx];
+          const target = detectedBackends[idx];
           if (target) {
             setDialog({ kind: 'providers', cursor: idx });
             toggleProvider(target);
@@ -1123,8 +1186,7 @@ function GatewayDashboard({
       } else if (key.return) {
         setShowDetail((v) => !v);
       } else if (input === 'f') {
-        setFilterIdx((i) => (i + 1) % FILTERS.length);
-        setSelectedId(null);
+        cycleFilter();
       } else if (input === 'c') {
         void clearGatewayLogs(baseUrl, token)
           .then(() => {
@@ -1135,12 +1197,15 @@ function GatewayDashboard({
           .catch(() => showToast(t.toastClearFailed));
       }
     } else if (tab === 'models') {
+      if (detectedBackends.length === 0) return;
       if (key.upArrow || input === 'k') {
-        setModelsIdx((i) => Math.max(0, i - 1));
+        const nextIdx = Math.max(0, safeModelsIdx - 1);
+        setSelectedModelsBackend(detectedBackends[nextIdx] ?? null);
       } else if (key.downArrow || input === 'j') {
-        setModelsIdx((i) => Math.min(BACKENDS.length - 1, i + 1));
+        const nextIdx = Math.min(detectedBackends.length - 1, safeModelsIdx + 1);
+        setSelectedModelsBackend(detectedBackends[nextIdx] ?? null);
       } else if (input === ' ') {
-        const target = BACKENDS[modelsIdx];
+        const target = detectedBackends[safeModelsIdx];
         if (target) toggleProvider(target);
       }
     } else if (tab === 'connect') {
@@ -1165,7 +1230,8 @@ function GatewayDashboard({
     }
   });
 
-  const listHeight = Math.max(3, rows - (showDetail && selectedEntry ? 23 : 17));
+  const visibleBackendRows = Math.max(1, detectedBackends.length);
+  const listHeight = Math.max(3, rows - (showDetail && selectedEntry ? 18 : 12) - visibleBackendRows);
   const startRow = Math.max(
     0,
     Math.min(resolvedIdx - Math.floor(listHeight / 2), Math.max(0, visibleLogs.length - listHeight)),
@@ -1186,8 +1252,9 @@ function GatewayDashboard({
       if (tab === 'monitor' && visibleLogs.length > 0) {
         const nextIdx = Math.max(0, resolvedIdx - 1);
         setSelectedId(visibleLogs[nextIdx]?.id ?? null);
-      } else if (tab === 'models') {
-        setModelsIdx((i) => Math.max(0, i - 1));
+      } else if (tab === 'models' && detectedBackends.length > 0) {
+        const nextIdx = Math.max(0, safeModelsIdx - 1);
+        setSelectedModelsBackend(detectedBackends[nextIdx] ?? null);
       } else if (tab === 'manage') {
         setManageIdx((i) => Math.max(0, i - 1));
       }
@@ -1197,8 +1264,9 @@ function GatewayDashboard({
       if (tab === 'monitor' && visibleLogs.length > 0) {
         const nextIdx = Math.min(visibleLogs.length - 1, resolvedIdx + 1);
         setSelectedId(visibleLogs[nextIdx]?.id ?? null);
-      } else if (tab === 'models') {
-        setModelsIdx((i) => Math.min(BACKENDS.length - 1, i + 1));
+      } else if (tab === 'models' && detectedBackends.length > 0) {
+        const nextIdx = Math.min(detectedBackends.length - 1, safeModelsIdx + 1);
+        setSelectedModelsBackend(detectedBackends[nextIdx] ?? null);
       } else if (tab === 'manage') {
         setManageIdx((i) => Math.min(MANAGE_ACTIONS.length - 1, i + 1));
       }
@@ -1255,12 +1323,11 @@ function GatewayDashboard({
     }
 
     if (tab === 'manage') {
-      if (rows < 24) return;
-      // Manage box: row 4 border, row 5 title, row 6 subtitle, row 7 spacer, rows 8..20 items
-      const itemOffset = ev.row - 8;
-      if (itemOffset >= 0 && itemOffset < MANAGE_ACTIONS.length) {
-        setManageIdx(itemOffset);
-        const act = MANAGE_ACTIONS[itemOffset];
+      if (rows < 23) return;
+      const hitIdx = MANAGE_ROW_TO_INDEX.get(ev.row);
+      if (hitIdx !== undefined) {
+        setManageIdx(hitIdx);
+        const act = MANAGE_ACTIONS[hitIdx];
         if (act) triggerManageAction(act);
       }
       return;
@@ -1269,14 +1336,14 @@ function GatewayDashboard({
     if (!snapshot) return;
 
     if (tab === 'monitor') {
-      if (rows < 18) return;
-      // Header (3) + Backends box (3 + BACKENDS.length) + Traffic border (1) -> header row is 8 + BACKENDS.length
-      const trafficHeaderRow = 8 + BACKENDS.length;
+      // Header (3) + Backends box (3 + visibleBackendRows) + Traffic border (1) -> header row is 8 + visibleBackendRows
+      const trafficHeaderRow = 8 + visibleBackendRows;
       if (ev.row === trafficHeaderRow && ev.col >= columns - 22) {
-        setFilterIdx((i) => (i + 1) % FILTERS.length);
-        setSelectedId(null);
+        cycleFilter();
         return;
       }
+      const minLogRows = 15 + visibleBackendRows + (showDetail && selectedEntry ? 6 : 0);
+      if (rows < minLogRows) return;
       const rowOffset = ev.row - (trafficHeaderRow + 1);
       if (rowOffset >= 0 && rowOffset < windowLogs.length) {
         const clicked = windowLogs[rowOffset];
@@ -1290,10 +1357,10 @@ function GatewayDashboard({
         }
       }
     } else if (tab === 'models') {
-      // Models box: row 4 border, row 5 title+summary, row 6 table header, rows 7..11 provider rows
+      // Models box: row 4 border, row 5 title+summary, row 6 table header, rows 7..6+detectedBackends.length
       const rowOffset = ev.row - 7;
-      if (rowOffset >= 0 && rowOffset < BACKENDS.length) {
-        setModelsIdx(rowOffset);
+      if (rowOffset >= 0 && rowOffset < detectedBackends.length) {
+        setSelectedModelsBackend(detectedBackends[rowOffset] ?? null);
       }
     } else if (tab === 'connect') {
       if (ev.row === 5 && ev.col >= columns - 32) {
@@ -1350,41 +1417,63 @@ function GatewayDashboard({
       ? (snapshot?.disabled_backends ?? [])
       : (snapshot?.disabled_backends ?? savedCfg.disabledBackends ?? []),
   );
+  const detectedDisabled = currentDisabled.filter((b) => detectedBackends.includes(b));
   const disabledValueLabel =
-    (currentDisabled.length === 0
-      ? t.providersAllEnabled(BACKENDS.length)
-      : t.providersDisabledSummary(currentDisabled)) + (disabledFromEnv ? ' [env]' : '');
+    (detectedBackends.length === 0
+      ? '-'
+      : detectedDisabled.length === 0
+        ? t.providersAllEnabled(detectedBackends.length)
+        : t.providersDisabledSummary(detectedDisabled)) + (disabledFromEnv ? ' [env]' : '');
 
-  const manageRows: Array<{ id: ManageActionId; label: string; value: string; color?: string }> = [
-    {
-      id: 'autostart',
-      label: t.manageItems.autostart,
-      value: autostartLabel,
-      color: autostart.installed ? 'green' : 'yellow',
-    },
-    {
+  const manageRowMap: Record<ManageActionId, { id: ManageActionId; label: string; value: string; color?: string }> = {
+    providers: {
       id: 'providers',
       label: t.manageItems.providers,
       value: disabledValueLabel,
-      color: currentDisabled.length === 0 ? 'green' : 'yellow',
+      color: detectedDisabled.length === 0 ? 'green' : 'yellow',
     },
-    { id: 'port', label: t.manageItems.port, value: String(currentPort), color: 'cyan' },
-    { id: 'defaultModel', label: t.manageItems.defaultModel, value: currentModel, color: 'cyan' },
-    {
+    defaultModel: { id: 'defaultModel', label: t.manageItems.defaultModel, value: currentModel, color: 'cyan' },
+    upgradeCli: {
+      id: 'upgradeCli',
+      label: t.manageItems.upgradeCli,
+      value: busyCliUpgrade
+        ? t.manageMessages.upgradingCli(busyCliUpgrade, BACKEND_CLI_SPECS[busyCliUpgrade].displayCommand)
+        : cliUpgradeNote?.text || (detectedBackends.length > 0 ? detectedBackends.join(' · ') : '-'),
+      color: busyCliUpgrade ? 'yellow' : cliUpgradeNote?.isError ? 'red' : 'cyan',
+    },
+    port: { id: 'port', label: t.manageItems.port, value: String(currentPort), color: 'cyan' },
+    yolo: {
       id: 'yolo',
       label: t.manageItems.yolo,
       value: currentYolo ? t.enabled : t.disabled,
       color: currentYolo ? 'red' : 'green',
     },
-    {
+    addWorkspace: {
       id: 'addWorkspace',
       label: t.manageItems.addWorkspace,
       value: currentWs.length > 0 ? `${currentWs.length} (${currentWs[0]}${currentWs.length > 1 ? ', ...' : ''})` : '(none)',
       color: currentWs.length > 0 ? 'green' : 'gray',
     },
-    { id: 'clearWorkspaces', label: t.manageItems.clearWorkspaces, value: `${currentWs.length} saved`, color: 'yellow' },
-    { id: 'rotateToken', label: t.manageItems.rotateToken, value: maskedAgentToken, color: 'yellow' },
-    {
+    clearWorkspaces: {
+      id: 'clearWorkspaces',
+      label: t.manageItems.clearWorkspaces,
+      value: `${currentWs.length} saved`,
+      color: 'yellow',
+    },
+    rotateToken: { id: 'rotateToken', label: t.manageItems.rotateToken, value: maskedAgentToken, color: 'yellow' },
+    autostart: {
+      id: 'autostart',
+      label: t.manageItems.autostart,
+      value: autostartLabel,
+      color: autostart.installed ? 'green' : 'yellow',
+    },
+    restart: {
+      id: 'restart',
+      label: t.manageItems.restart,
+      value: ownsServer ? t.embedded : autostart.installed ? autostart.label : 'manual',
+      color: 'cyan',
+    },
+    update: {
       id: 'update',
       label: t.manageItems.update,
       value: busyUpdate
@@ -1392,23 +1481,9 @@ function GatewayDashboard({
         : updateStatusNote?.text || `v${VERSION} (${installInfo.method})`,
       color: busyUpdate ? 'yellow' : updateStatusNote?.isError ? 'red' : 'green',
     },
-    {
-      id: 'upgradeCli',
-      label: t.manageItems.upgradeCli,
-      value: busyCliUpgrade
-        ? t.manageMessages.upgradingCli(busyCliUpgrade, BACKEND_CLI_SPECS[busyCliUpgrade].displayCommand)
-        : cliUpgradeNote?.text || BACKENDS.join(' · '),
-      color: busyCliUpgrade ? 'yellow' : cliUpgradeNote?.isError ? 'red' : 'cyan',
-    },
-    {
-      id: 'restart',
-      label: t.manageItems.restart,
-      value: ownsServer ? t.embedded : autostart.installed ? autostart.label : 'manual',
-      color: 'cyan',
-    },
-    { id: 'reset', label: t.manageItems.reset, value: 'config.json + agent-token', color: 'yellow' },
-    { id: 'uninstall', label: t.manageItems.uninstall, value: '~/.llmpipe + autostart + bin', color: 'red' },
-  ];
+    reset: { id: 'reset', label: t.manageItems.reset, value: 'config.json + agent-token', color: 'yellow' },
+    uninstall: { id: 'uninstall', label: t.manageItems.uninstall, value: '~/.llmpipe + autostart + bin', color: 'red' },
+  };
 
   return (
     <Box flexDirection="column" width={columns} height={rows}>
@@ -1467,78 +1542,148 @@ function GatewayDashboard({
       </Box>
 
       {tab === 'manage' ? (
-        <Box flexDirection="column" flexGrow={1} borderStyle="single" borderColor="gray" paddingX={1}>
-          <Text bold color="cyan" wrap="truncate-end">
-            {t.manageTitle}
-          </Text>
-          <Text dimColor wrap="truncate-end">
-            {t.manageSubtitle}
-          </Text>
+        <Box flexDirection="column" flexGrow={1} borderStyle="single" borderColor="gray" paddingX={1} overflow="hidden">
+          <Box height={1} flexShrink={0} overflow="hidden">
+            <Text bold color="cyan" wrap="truncate-end">
+              {t.manageTitle}{' '}
+            </Text>
+            <Text dimColor>{t.manageLocalTag}</Text>
+          </Box>
           {dialog ? (
             dialog.kind === 'upgrade-cli' ? (
-              <Box marginTop={1} flexDirection="column" borderStyle="round" borderColor="cyan" paddingX={1}>
-                <Text bold color="cyan">
-                  {t.managePrompts.upgradeCli}
-                </Text>
-                {BACKENDS.map((b, idx) => {
-                  const sel = idx === dialog.cursor;
-                  const st = snapshot?.backends[b];
-                  const ver = cliVersionOverrides[b] ?? st?.version ?? (st?.installed === false ? t.statusMissing : '-');
-                  const spec = BACKEND_CLI_SPECS[b];
-                  const isRunning = busyCliUpgrade === b;
-                  return (
-                    <Text key={b} wrap="truncate-end">
-                      <Text color={sel ? 'cyan' : undefined} bold={sel}>
-                        {sel ? '▸ ' : '  '}
-                        {idx + 1}.{' '}
-                      </Text>
-                      <Text bold={sel} color={isRunning ? 'yellow' : sel ? 'cyan' : undefined}>
-                        {b.padEnd(9)}
-                      </Text>
-                      <Text dimColor>{String(ver).slice(0, 26).padEnd(27)} </Text>
-                      <Text color={isRunning ? 'yellow' : 'green'}>
-                        {isRunning ? 'upgrading...' : spec.displayCommand}
-                      </Text>
+              <Box
+                marginTop={rows >= 20 ? 1 : 0}
+                flexDirection="column"
+                borderStyle="round"
+                borderColor="cyan"
+                paddingX={1}
+                flexShrink={0}
+              >
+                <Box height={1} flexShrink={0} overflow="hidden">
+                  <Text bold color="cyan" wrap="truncate-end">
+                    {t.managePrompts.upgradeCli}
+                  </Text>
+                </Box>
+                {detectedBackends.length === 0 ? (
+                  <Box height={1} flexShrink={0} overflow="hidden">
+                    <Text dimColor wrap="truncate-end">
+                      {t.noDetectedBackends}
                     </Text>
-                  );
-                })}
+                  </Box>
+                ) : (
+                  detectedBackends.map((b, idx) => {
+                    const sel = idx === Math.min(dialog.cursor, detectedBackends.length - 1);
+                    const st = snapshot?.backends[b];
+                    const ver = cliVersionOverrides[b] ?? st?.version ?? '-';
+                    const spec = BACKEND_CLI_SPECS[b];
+                    const isRunning = busyCliUpgrade === b;
+                    return (
+                      <Box key={b} flexDirection="row" height={1} flexShrink={0} overflow="hidden">
+                        <Box width={16} flexShrink={0}>
+                          <Text wrap="truncate-end">
+                            <Text color={sel ? 'cyan' : undefined} bold={sel}>
+                              {sel ? '▸ ' : '  '}
+                              {idx + 1}.{' '}
+                            </Text>
+                            <Text bold={sel} color={isRunning ? 'yellow' : sel ? 'cyan' : undefined}>
+                              {b}
+                            </Text>
+                          </Text>
+                        </Box>
+                        {columns >= 72 ? (
+                          <Box width={24} flexShrink={0}>
+                            <Text dimColor wrap="truncate-end">
+                              {String(ver).slice(0, 22)}
+                            </Text>
+                          </Box>
+                        ) : null}
+                        <Box flexGrow={1} overflow="hidden">
+                          <Text color={isRunning ? 'yellow' : 'green'} wrap="truncate-end">
+                            {isRunning ? 'upgrading...' : spec.displayCommand}
+                          </Text>
+                        </Box>
+                      </Box>
+                    );
+                  })
+                )}
                 {cliUpgradeNote ? (
-                  <Box marginTop={1}>
+                  <Box marginTop={rows >= 20 ? 1 : 0} height={1} flexShrink={0} overflow="hidden">
                     <Text color={cliUpgradeNote.isError ? 'red' : 'green'} wrap="truncate-end">
                       {cliUpgradeNote.text}
                     </Text>
                   </Box>
                 ) : null}
-                <Text dimColor>{t.managePrompts.upgradeCliHint}</Text>
+                <Box marginTop={rows >= 20 ? 1 : 0} height={1} flexShrink={0} overflow="hidden">
+                  <Text dimColor wrap="truncate-end">
+                    {t.managePrompts.upgradeCliHint}
+                  </Text>
+                </Box>
               </Box>
             ) : dialog.kind === 'providers' ? (
-              <Box marginTop={1} flexDirection="column" borderStyle="round" borderColor="cyan" paddingX={1}>
-                <Text bold color="cyan">
-                  {t.managePrompts.providers}
-                </Text>
-                {BACKENDS.map((b, idx) => {
-                  const sel = idx === dialog.cursor;
-                  const off = currentDisabled.includes(b);
-                  return (
-                    <Text key={b} wrap="truncate-end">
-                      <Text color={sel ? 'cyan' : undefined} bold={sel}>
-                        {sel ? '▸ ' : '  '}
-                        {idx + 1}.{' '}
-                      </Text>
-                      <Text color={off ? 'red' : 'green'} bold>
-                        {off ? '[✕]' : '[✓]'}
-                      </Text>{' '}
-                      <Text bold={sel && !off} dimColor={off}>
-                        {b.padEnd(9)}
-                      </Text>
-                      <Text dimColor> {off ? t.providerDisabled : t.accessCapabilities[b]}</Text>
+              <Box
+                marginTop={rows >= 20 ? 1 : 0}
+                flexDirection="column"
+                borderStyle="round"
+                borderColor="cyan"
+                paddingX={1}
+                flexShrink={0}
+              >
+                <Box height={1} flexShrink={0} overflow="hidden">
+                  <Text bold color="cyan" wrap="truncate-end">
+                    {t.managePrompts.providers}
+                  </Text>
+                </Box>
+                {detectedBackends.length === 0 ? (
+                  <Box height={1} flexShrink={0} overflow="hidden">
+                    <Text dimColor wrap="truncate-end">
+                      {t.noDetectedBackends}
                     </Text>
-                  );
-                })}
-                <Text dimColor>{t.managePrompts.providersHint}</Text>
+                  </Box>
+                ) : (
+                  detectedBackends.map((b, idx) => {
+                    const sel = idx === Math.min(dialog.cursor, detectedBackends.length - 1);
+                    const off = currentDisabled.includes(b);
+                    return (
+                      <Box key={b} flexDirection="row" height={1} flexShrink={0} overflow="hidden">
+                        <Box width={20} flexShrink={0}>
+                          <Text wrap="truncate-end">
+                            <Text color={sel ? 'cyan' : undefined} bold={sel}>
+                              {sel ? '▸ ' : '  '}
+                              {idx + 1}.{' '}
+                            </Text>
+                            <Text color={off ? 'red' : 'green'} bold>
+                              {off ? '[✕]' : '[✓]'}
+                            </Text>
+                            <Text> </Text>
+                            <Text bold={sel && !off} dimColor={off}>
+                              {b}
+                            </Text>
+                          </Text>
+                        </Box>
+                        <Box flexGrow={1} overflow="hidden">
+                          <Text dimColor wrap="truncate-end">
+                            {off ? t.providerDisabled : t.providerShortAccess[b]}
+                          </Text>
+                        </Box>
+                      </Box>
+                    );
+                  })
+                )}
+                <Box marginTop={rows >= 20 ? 1 : 0} height={1} flexShrink={0} overflow="hidden">
+                  <Text dimColor wrap="truncate-end">
+                    {t.managePrompts.providersHint}
+                  </Text>
+                </Box>
               </Box>
             ) : (
-              <Box marginTop={1} flexDirection="column" borderStyle="round" borderColor="yellow" paddingX={1}>
+              <Box
+                marginTop={rows >= 20 ? 1 : 0}
+                flexDirection="column"
+                borderStyle="round"
+                borderColor="yellow"
+                paddingX={1}
+                flexShrink={0}
+              >
                 <Text bold color="yellow">
                   {dialog.prompt}
                 </Text>
@@ -1552,33 +1697,82 @@ function GatewayDashboard({
               </Box>
             )
           ) : (
-            <>
-              <Box marginTop={1} flexDirection="column">
-                {manageRows.map((row, idx) => {
-                  const sel = idx === manageIdx;
-                  return (
-                    <Box key={row.id} flexDirection="row">
-                      <Box width={30} flexShrink={0}>
-                        <Text color={sel ? 'cyan' : undefined} bold={sel}>
-                          {sel ? '▸ ' : '  '}
-                          {row.label}
+            (() => {
+              // R13 P1-3: On short terminals (<23 rows), render a scrollable window around manageIdx
+              if (rows < 23) {
+                const maxVisible = Math.max(3, rows - 7);
+                const winStart = Math.max(
+                  0,
+                  Math.min(manageIdx - Math.floor(maxVisible / 2), Math.max(0, MANAGE_ACTIONS.length - maxVisible)),
+                );
+                const slice = MANAGE_ACTIONS.slice(winStart, winStart + maxVisible);
+                return (
+                  <Box flexDirection="column" flexShrink={0}>
+                    {slice.map((actId, offset) => {
+                      const idx = winStart + offset;
+                      const row = manageRowMap[actId];
+                      const sel = idx === manageIdx;
+                      return (
+                        <Box key={row.id} flexDirection="row" height={1} flexShrink={0} overflow="hidden">
+                          <Box width={30} flexShrink={0}>
+                            <Text color={sel ? 'cyan' : undefined} bold={sel} wrap="truncate-end">
+                              {sel ? '▸ ' : '  '}
+                              {row.label}
+                            </Text>
+                          </Box>
+                          <Box flexGrow={1} overflow="hidden">
+                            <Text color={row.color as never} bold={sel} wrap="truncate-end">
+                              {row.value}
+                            </Text>
+                          </Box>
+                        </Box>
+                      );
+                    })}
+                  </Box>
+                );
+              }
+              let flatIdx = 0;
+              return (
+                <>
+                  {MANAGE_SECTIONS.map((sec) => (
+                    <Box key={sec.key} flexDirection="column" flexShrink={0}>
+                      <Box height={1} flexShrink={0}>
+                        <Text dimColor bold>
+                          {t.manageSections[sec.key]}
                         </Text>
                       </Box>
-                      <Box flexGrow={1}>
-                        <Text color={row.color as never} bold={sel} wrap="truncate-end">
-                          {row.value}
-                        </Text>
-                      </Box>
+                      {sec.actions.map((actId) => {
+                        const idx = flatIdx++;
+                        const row = manageRowMap[actId];
+                        const sel = idx === manageIdx;
+                        return (
+                          <Box key={row.id} flexDirection="row" height={1} flexShrink={0} overflow="hidden">
+                            <Box width={30} flexShrink={0}>
+                              <Text color={sel ? 'cyan' : undefined} bold={sel} wrap="truncate-end">
+                                {sel ? '▸ ' : '  '}
+                                {row.label}
+                              </Text>
+                            </Box>
+                            <Box flexGrow={1} overflow="hidden">
+                              <Text color={row.color as never} bold={sel} wrap="truncate-end">
+                                {row.value}
+                              </Text>
+                            </Box>
+                          </Box>
+                        );
+                      })}
                     </Box>
-                  );
-                })}
-              </Box>
-              {autostart.servicePath ? (
-                <Box marginTop={1}>
-                  <Text dimColor>Service: {autostart.servicePath}</Text>
-                </Box>
-              ) : null}
-            </>
+                  ))}
+                  {rows >= 25 && autostart.servicePath ? (
+                    <Box marginTop={1} height={1} flexShrink={0} overflow="hidden">
+                      <Text dimColor wrap="truncate-end">
+                        Service: {autostart.servicePath}
+                      </Text>
+                    </Box>
+                  ) : null}
+                </>
+              );
+            })()
           )}
         </Box>
       ) : !snapshot ? (
@@ -1589,15 +1783,23 @@ function GatewayDashboard({
           <Text dimColor>{t.startHint}</Text>
         </Box>
       ) : tab === 'monitor' ? (
-        <Box flexDirection="column" flexGrow={1}>
-          {/* Backends & Quotas */}
-          <Box flexDirection="column" borderStyle="single" borderColor="gray" paddingX={1}>
+        <Box flexDirection="column" flexGrow={1} overflow="hidden">
+          {/* Backends & Quotas (detected CLIs only) */}
+          <Box flexDirection="column" borderStyle="single" borderColor="gray" paddingX={1} flexShrink={0}>
             <Text bold color="white">
               {t.backendsQuotas}
             </Text>
-            {BACKENDS.map((b) => (
-              <BackendRow key={b} backend={b} snapshot={snapshot} quota={snapshot.quotas[b]} columns={columns} t={t} />
-            ))}
+            {detectedBackends.length === 0 ? (
+              <Box height={1} overflow="hidden">
+                <Text dimColor wrap="truncate-end">
+                  {t.noDetectedBackends}
+                </Text>
+              </Box>
+            ) : (
+              detectedBackends.map((b) => (
+                <BackendRow key={b} backend={b} snapshot={snapshot} quota={snapshot.quotas[b]} columns={columns} t={t} />
+              ))
+            )}
           </Box>
 
           {/* Live Traffic + Token & Estimated Spend Summary */}
@@ -1729,29 +1931,34 @@ function GatewayDashboard({
             return models.filter((m) => m.id.startsWith(`${b}/`)).map((m) => m.id);
           };
 
-          const selectedBackend = BACKENDS[modelsIdx] ?? BACKENDS[0]!;
-          const selectedSt = snapshot.backends[selectedBackend];
-          const selectedList = getModelsForBackend(selectedBackend);
-          const selectedTotal = selectedSt.disabled ? 0 : Math.max(selectedSt.modelsCount, selectedList.length);
+          const selectedBackend = detectedBackends[safeModelsIdx] ?? null;
+          const selectedSt = selectedBackend ? snapshot.backends[selectedBackend] : null;
+          const selectedList = selectedBackend ? getModelsForBackend(selectedBackend) : [];
+          const selectedTotal =
+            selectedSt && !selectedSt.disabled ? Math.max(selectedSt.modelsCount, selectedList.length) : 0;
           const selectedBinLine =
-            rows >= 20 && (selectedSt.version || selectedSt.binPath)
+            rows >= 20 && selectedSt && (selectedSt.version || selectedSt.binPath)
               ? `${selectedSt.version ?? (selectedSt.installed ? 'installed' : t.statusMissing)}${
                   selectedSt.binPath ? ` · ${selectedSt.binPath}` : ''
                 }`
               : null;
           const gridCols = columns >= 115 ? 3 : columns >= 76 ? 2 : 1;
-          const availDetailRows = Math.max(2, rows - (selectedBinLine ? 18 : 17));
+          const tableRowsUsed = Math.max(1, detectedBackends.length);
+          const rawDetailRows = rows - (selectedBinLine ? 13 : 12) - tableRowsUsed;
+          const showDetailCard = rawDetailRows >= 1;
+          const availDetailRows = Math.max(1, rawDetailRows);
           const fullCapacity = gridCols * availDetailRows;
           // P2-7: Reserve 1 row for `... (+N more)` whenever models overflow available rows
           const hasOverflow = selectedTotal > fullCapacity;
-          const maxShown = hasOverflow ? gridCols * Math.max(1, availDetailRows - 1) : fullCapacity;
+          const maxShown =
+            hasOverflow && availDetailRows > 1 ? gridCols * (availDetailRows - 1) : hasOverflow ? 0 : fullCapacity;
           const shownModels = selectedList.slice(0, maxShown);
           const remainingCount = Math.max(0, selectedTotal - shownModels.length);
           const wsSummary =
             snapshot.allowed_workspaces.length > 0 ? snapshot.allowed_workspaces.join(', ') : '(none)';
 
           return (
-            <Box flexDirection="column" flexGrow={1} borderStyle="single" borderColor="gray" paddingX={1}>
+            <Box flexDirection="column" flexGrow={1} borderStyle="single" borderColor="gray" paddingX={1} overflow="hidden">
               {/* Row 5: Title + compact inline config summary */}
               <Box justifyContent="space-between" height={1} overflow="hidden" flexShrink={0}>
                 <Box flexShrink={0}>
@@ -1795,118 +2002,128 @@ function GatewayDashboard({
                 </Box>
               </Box>
 
-              {/* Rows 7..11: Provider matrix rows */}
-              {BACKENDS.map((b, idx) => {
-                const st = snapshot.backends[b];
-                const sel = idx === modelsIdx;
-                const isDisabled = Boolean(st.disabled);
-                const dot = isDisabled ? '⊘' : !st.installed ? '✕' : st.loggedIn ? '●' : '○';
-                const dotColor = isDisabled ? 'gray' : !st.installed ? 'red' : st.loggedIn ? 'green' : 'yellow';
-                const statusLabel = isDisabled
-                  ? t.providerDisabled
-                  : !st.installed
-                    ? t.statusMissing
-                    : st.loggedIn
-                      ? t.statusReady
-                      : t.notLoggedIn;
-                const apiMark = isDisabled ? '⊘' : st.modeAEnabled ? '✓' : '✕';
-                const apiColor = isDisabled ? 'gray' : st.modeAEnabled ? 'green' : 'red';
-                const agentMark = isDisabled ? '⊘' : st.modeBEnabled ? '✓' : '✕';
-                const agentColor = isDisabled ? 'gray' : st.modeBEnabled ? 'green' : 'red';
-
-                return (
-                  <Box key={b} flexDirection="row" height={1} overflow="hidden" flexShrink={0}>
-                    <Box width={16} flexShrink={0}>
-                      <Text color={sel ? 'cyan' : undefined} bold={sel}>
-                        {sel ? '▸ ' : '  '}
-                      </Text>
-                      <Text color={dotColor}>{dot} </Text>
-                      <Text bold={sel || !isDisabled} color={sel ? 'cyan' : undefined} dimColor={isDisabled && !sel}>
-                        {b.padEnd(9)}
-                      </Text>
-                    </Box>
-                    <Box width={16} flexShrink={0}>
-                      <Text color={dotColor} dimColor={isDisabled}>
-                        {statusLabel}
-                      </Text>
-                    </Box>
-                    <Box width={14} flexShrink={0}>
-                      <Text color={apiColor} bold={!isDisabled && st.modeAEnabled} dimColor={isDisabled}>
-                        {'   '}
-                        {apiMark}
-                      </Text>
-                    </Box>
-                    <Box flexGrow={1} overflow="hidden">
-                      <Text color={agentColor} bold={!isDisabled && st.modeBEnabled} dimColor={isDisabled}>
-                        {'  '}
-                        {agentMark}
-                      </Text>
-                    </Box>
-                  </Box>
-                );
-              })}
-
-              {/* Selected Provider Full Model List */}
-              <Box
-                marginTop={1}
-                flexDirection="column"
-                borderStyle="round"
-                borderColor={selectedSt.disabled ? 'gray' : 'cyan'}
-                paddingX={1}
-                flexGrow={1}
-                overflow="hidden"
-              >
-                <Box justifyContent="space-between" height={1} overflow="hidden" flexShrink={0}>
-                  <Text bold color={selectedSt.disabled ? 'gray' : 'cyan'} wrap="truncate-end">
-                    {t.modelsDetailHeader(selectedBackend, selectedTotal)}
-                  </Text>
-                  <Text dimColor>
-                    {t.colModelApi}{' '}
-                    <Text color={selectedSt.disabled ? 'gray' : selectedSt.modeAEnabled ? 'green' : 'red'}>
-                      {selectedSt.disabled ? '⊘' : selectedSt.modeAEnabled ? '✓' : '✕'}
-                    </Text>{' '}
-                    · {t.colAgent}{' '}
-                    <Text color={selectedSt.disabled ? 'gray' : selectedSt.modeBEnabled ? 'green' : 'red'}>
-                      {selectedSt.disabled ? '⊘' : selectedSt.modeBEnabled ? '✓' : '✕'}
-                    </Text>
+              {/* Rows 7+: Detected provider matrix rows */}
+              {detectedBackends.length === 0 ? (
+                <Box height={1} overflow="hidden" flexShrink={0}>
+                  <Text dimColor wrap="truncate-end">
+                    {t.noDetectedBackends}
                   </Text>
                 </Box>
+              ) : (
+                detectedBackends.map((b, idx) => {
+                  const st = snapshot.backends[b];
+                  const sel = idx === safeModelsIdx;
+                  const isDisabled = Boolean(st.disabled);
+                  const dot = isDisabled ? '⊘' : !st.installed ? '✕' : st.loggedIn ? '●' : '○';
+                  const dotColor = isDisabled ? 'gray' : !st.installed ? 'red' : st.loggedIn ? 'green' : 'yellow';
+                  const statusLabel = isDisabled
+                    ? t.providerDisabled
+                    : !st.installed
+                      ? t.statusMissing
+                      : st.loggedIn
+                        ? t.statusReady
+                        : t.notLoggedIn;
+                  const apiMark = isDisabled ? '⊘' : st.modeAEnabled ? '✓' : '✕';
+                  const apiColor = isDisabled ? 'gray' : st.modeAEnabled ? 'green' : 'red';
+                  const agentMark = isDisabled ? '⊘' : st.modeBEnabled ? '✓' : '✕';
+                  const agentColor = isDisabled ? 'gray' : st.modeBEnabled ? 'green' : 'red';
 
-                {selectedBinLine ? (
-                  <Box height={1} overflow="hidden" flexShrink={0}>
-                    <Text dimColor wrap="truncate-end">
-                      {t.cliPathLabel}: {selectedBinLine}
+                  return (
+                    <Box key={b} flexDirection="row" height={1} overflow="hidden" flexShrink={0}>
+                      <Box width={16} flexShrink={0}>
+                        <Text color={sel ? 'cyan' : undefined} bold={sel}>
+                          {sel ? '▸ ' : '  '}
+                        </Text>
+                        <Text color={dotColor}>{dot} </Text>
+                        <Text bold={sel || !isDisabled} color={sel ? 'cyan' : undefined} dimColor={isDisabled && !sel}>
+                          {b.padEnd(9)}
+                        </Text>
+                      </Box>
+                      <Box width={16} flexShrink={0}>
+                        <Text color={dotColor} dimColor={isDisabled}>
+                          {statusLabel}
+                        </Text>
+                      </Box>
+                      <Box width={14} flexShrink={0}>
+                        <Text color={apiColor} bold={!isDisabled && st.modeAEnabled} dimColor={isDisabled}>
+                          {'   '}
+                          {apiMark}
+                        </Text>
+                      </Box>
+                      <Box flexGrow={1} overflow="hidden">
+                        <Text color={agentColor} bold={!isDisabled && st.modeBEnabled} dimColor={isDisabled}>
+                          {'  '}
+                          {agentMark}
+                        </Text>
+                      </Box>
+                    </Box>
+                  );
+                })
+              )}
+
+              {/* Selected Provider Full Model List */}
+              {showDetailCard && selectedBackend && selectedSt ? (
+                <Box
+                  marginTop={1}
+                  flexDirection="column"
+                  borderStyle="round"
+                  borderColor={selectedSt.disabled ? 'gray' : 'cyan'}
+                  paddingX={1}
+                  flexGrow={1}
+                  overflow="hidden"
+                >
+                  <Box justifyContent="space-between" height={1} overflow="hidden" flexShrink={0}>
+                    <Text bold color={selectedSt.disabled ? 'gray' : 'cyan'} wrap="truncate-end">
+                      {t.modelsDetailHeader(selectedBackend, selectedTotal)}
+                    </Text>
+                    <Text dimColor>
+                      {t.colModelApi}{' '}
+                      <Text color={selectedSt.disabled ? 'gray' : selectedSt.modeAEnabled ? 'green' : 'red'}>
+                        {selectedSt.disabled ? '⊘' : selectedSt.modeAEnabled ? '✓' : '✕'}
+                      </Text>{' '}
+                      · {t.colAgent}{' '}
+                      <Text color={selectedSt.disabled ? 'gray' : selectedSt.modeBEnabled ? 'green' : 'red'}>
+                        {selectedSt.disabled ? '⊘' : selectedSt.modeBEnabled ? '✓' : '✕'}
+                      </Text>
                     </Text>
                   </Box>
-                ) : null}
 
-                {selectedSt.disabled ? (
-                  <Text dimColor>{t.providerDisabled}</Text>
-                ) : shownModels.length === 0 ? (
-                  <Text dimColor>{t.noModelsAvailable}</Text>
-                ) : (
-                  <Box flexDirection="row" flexWrap="wrap" marginTop={0}>
-                    {shownModels.map((id) => {
-                      const ctx = contextLenMap.get(id);
-                      const colW = `${Math.floor(100 / gridCols)}%`;
-                      return (
-                        <Box key={id} width={colW} paddingRight={1} height={1} overflow="hidden">
-                          <Text wrap="truncate-end">
-                            <Text color="cyan">• </Text>
-                            <Text>{id}</Text>
-                            {ctx ? <Text dimColor> ({Math.round(ctx / 1000)}k)</Text> : null}
-                          </Text>
+                  {selectedBinLine ? (
+                    <Box height={1} overflow="hidden" flexShrink={0}>
+                      <Text dimColor wrap="truncate-end">
+                        {t.cliPathLabel}: {selectedBinLine}
+                      </Text>
+                    </Box>
+                  ) : null}
+
+                  {selectedSt.disabled ? (
+                    <Text dimColor>{t.providerDisabled}</Text>
+                  ) : shownModels.length === 0 ? (
+                    <Text dimColor>{t.noModelsAvailable}</Text>
+                  ) : (
+                    <Box flexDirection="row" flexWrap="wrap" marginTop={0}>
+                      {shownModels.map((id) => {
+                        const ctx = contextLenMap.get(id);
+                        const colW = `${Math.floor(100 / gridCols)}%`;
+                        return (
+                          <Box key={id} width={colW} paddingRight={1} height={1} overflow="hidden">
+                            <Text wrap="truncate-end">
+                              <Text color="cyan">• </Text>
+                              <Text>{id}</Text>
+                              {ctx ? <Text dimColor> ({Math.round(ctx / 1000)}k)</Text> : null}
+                            </Text>
+                          </Box>
+                        );
+                      })}
+                      {remainingCount > 0 ? (
+                        <Box width="100%" height={1}>
+                          <Text dimColor>{t.modelsMoreCount(remainingCount)}</Text>
                         </Box>
-                      );
-                    })}
-                    {remainingCount > 0 ? (
-                      <Box width="100%" height={1}>
-                        <Text dimColor>{t.modelsMoreCount(remainingCount)}</Text>
-                      </Box>
-                    ) : null}
-                  </Box>
-                )}
-              </Box>
+                      ) : null}
+                    </Box>
+                  )}
+                </Box>
+              ) : null}
             </Box>
           );
         })()
@@ -1992,30 +2209,64 @@ function GatewayDashboard({
                 </Box>
               </Box>
             ))}
-            <Box marginTop={1}>
-              <Text dimColor>
-                Access: <Text color="blue">agy</Text> ({t.accessAgentOnly}) · <Text color="green">claude</Text> (
-                {t.accessApiAgent}) · <Text color="green">codex</Text> ({t.accessApiAgent}) ·{' '}
-                <Text color="blue">grok</Text> ({t.accessAgentOnly}) · <Text color="blue">opencode</Text> (
-                {t.accessAgentOnly}) | {t.defaultModel}: <Text color="white">{snapshot.default_model}</Text>
+            <Box marginTop={1} height={1} overflow="hidden" flexShrink={0}>
+              <Text dimColor wrap="truncate-end">
+                {t.defaultModel}: <Text color="white">{snapshot.default_model}</Text> |{' '}
+                {detectedBackends.length > 0 ? (
+                  <>
+                    Providers:{' '}
+                    {detectedBackends.map((b, i) => {
+                      const st = snapshot.backends[b];
+                      const isOff = Boolean(st?.disabled);
+                      const tag = isOff
+                        ? t.providerDisabled
+                        : st?.modeAEnabled && st?.modeBEnabled
+                          ? t.accessApiAgent
+                          : st?.modeBEnabled
+                            ? t.accessAgentOnly
+                            : st?.modeAEnabled
+                              ? t.accessApiOnly
+                              : t.accessOff;
+                      return (
+                        <React.Fragment key={b}>
+                          {i > 0 ? ' · ' : ''}
+                          <Text color={isOff ? 'gray' : st?.modeAEnabled ? 'green' : st?.modeBEnabled ? 'blue' : 'yellow'}>
+                            {b}
+                          </Text>{' '}
+                          ({tag})
+                        </React.Fragment>
+                      );
+                    })}
+                  </>
+                ) : (
+                  t.noDetectedBackends
+                )}
               </Text>
             </Box>
           </Box>
         </Box>
       )}
 
-      {/* Footer Hotkeys & Toast */}
-      <Box justifyContent="space-between" paddingX={1}>
-        <Text dimColor>
-          {tab === 'monitor'
-            ? t.footerMonitor
-            : tab === 'connect'
-              ? t.footerConnect
-              : tab === 'manage'
-                ? t.footerManage
-                : t.footerModels}
-        </Text>
-        {toast ? <Text color="green">{toast}</Text> : null}
+      {/* Footer Hotkeys & Toast (fixed 1-row height so it is never clipped) */}
+      <Box justifyContent="space-between" paddingX={1} height={1} flexShrink={0} overflow="hidden">
+        <Box flexShrink={1} overflow="hidden">
+          <Text dimColor wrap="truncate-end">
+            {tab === 'monitor'
+              ? t.footerMonitor
+              : tab === 'connect'
+                ? t.footerConnect
+                : tab === 'manage'
+                  ? t.footerManage
+                  : t.footerModels}
+          </Text>
+        </Box>
+        {toast ? (
+          <Box flexShrink={1} marginLeft={2} overflow="hidden">
+            <Text color="green" wrap="truncate-end">
+              {toast}
+            </Text>
+          </Box>
+        ) : null}
       </Box>
     </Box>
   );

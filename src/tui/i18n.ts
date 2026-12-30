@@ -64,10 +64,16 @@ export interface TuiStrings {
   accessMonitor: string;
   noQuotaYet: string;
   notLoggedIn: string;
+  noDetectedBackends: string;
   modelsViaAcp: (n: number) => string;
   estApiValue: string;
   manageTitle: string;
-  manageSubtitle: string;
+  manageLocalTag: string;
+  manageSections: {
+    providers: string;
+    access: string;
+    service: string;
+  };
   manageAutostartOnRunning: string;
   manageAutostartOnIdle: string;
   manageAutostartOff: string;
@@ -143,6 +149,7 @@ export interface TuiStrings {
   toastCopiedToken: string;
   toastCopyUnavailable: string;
   toastLangSwitched: string;
+  providerShortAccess: Record<'agy' | 'claude' | 'codex' | 'grok' | 'opencode', string>;
   endpointSupports: {
     chat: string;
     responses: string;
@@ -152,13 +159,6 @@ export interface TuiStrings {
     quotas: string;
     logs: string;
     events: string;
-  };
-  accessCapabilities: {
-    codex: string;
-    claude: string;
-    agy: string;
-    opencode: string;
-    grok: string;
   };
 }
 
@@ -218,10 +218,16 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
     accessMonitor: 'Monitor',
     noQuotaYet: 'no quota telemetry yet',
     notLoggedIn: 'not logged in',
+    noDetectedBackends: 'No CLIs detected — install claude/codex/agy/grok/opencode, then press [r]',
     modelsViaAcp: (n) => `${n} models via opencode acp`,
     estApiValue: 'est.',
-    manageTitle: 'GATEWAY SETTINGS & LIFECYCLE (LOCAL ONLY)',
-    manageSubtitle: 'Local process actions — never exposed over HTTP. Safe zero-residue uninstall.',
+    manageTitle: 'GATEWAY MANAGEMENT',
+    manageLocalTag: '(local only)',
+    manageSections: {
+      providers: 'PROVIDERS',
+      access: 'ACCESS & CONFIG',
+      service: 'SERVICE & LIFECYCLE',
+    },
     manageAutostartOnRunning: 'ON (running)',
     manageAutostartOnIdle: 'ON (starts on login)',
     manageAutostartOff: 'OFF',
@@ -299,22 +305,22 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
     toastCopiedToken: 'Copied Agent Bearer token',
     toastCopyUnavailable: 'Clipboard copy unavailable',
     toastLangSwitched: 'Switched to English',
-    endpointSupports: {
-      chat: 'codex, claude · stream, tools, reasoning, json_schema(codex), img/pdf',
-      responses: 'codex, claude · SSE, previous_response_id, tools, json_schema(codex)',
-      models: 'available OpenAI Model API models',
-      mcp: 'codex, claude, agy, opencode, grok · agent_run/start/result/cancel, gateway_quotas',
-      agentsRun: 'codex, claude, agy, opencode, grok · REST mirror (read-only / ws-write / yolo)',
-      quotas: 'normalized 5h/weekly quotas & estimated spend (?refresh=1)',
-      logs: 'metadata-only request logs & token usage (DELETE to clear)',
-      events: 'real-time SSE (snapshot, request, quota, status)',
+    providerShortAccess: {
+      agy: 'Agent only (ACP)',
+      claude: 'Model API + Agent',
+      codex: 'Model API + Agent',
+      grok: 'Agent only (ACP)',
+      opencode: 'Agent only (ACP)',
     },
-    accessCapabilities: {
-      codex: 'Model API (/v1/chat, /v1/responses) + Coding Agent (/mcp, /v1/agents)',
-      claude: 'Model API (/v1/chat, /v1/responses) + Coding Agent (/mcp, /v1/agents)',
-      agy: 'Coding Agent only (agy acp via /mcp, /v1/agents)',
-      opencode: 'Coding Agent only (opencode acp via /mcp, /v1/agents)',
-      grok: 'Coding Agent only (grok agent stdio · read-only/yolo)',
+    endpointSupports: {
+      chat: 'stream, tools, reasoning, json_schema, img/pdf',
+      responses: 'SSE, previous_response_id, tools, json_schema',
+      models: 'advertised Model API models',
+      mcp: 'agent_run/start/result/cancel, gateway_quotas',
+      agentsRun: 'REST mirror (read-only / ws-write / yolo)',
+      quotas: '5h/weekly quotas & estimated spend (?refresh=1)',
+      logs: 'metadata-only request logs (DELETE to clear)',
+      events: 'real-time SSE (snapshot, request, quota, status)',
     },
   },
   zh: {
@@ -372,10 +378,16 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
     accessMonitor: '状态监控',
     noQuotaYet: '暂无配额数据',
     notLoggedIn: '未登录',
+    noDetectedBackends: '未检测到已安装 CLI — 安装 claude/codex/agy/grok/opencode 后按 [r] 刷新',
     modelsViaAcp: (n) => `opencode acp 已就绪 (${n} 个模型)`,
     estApiValue: '估算',
-    manageTitle: '网关设置与生命周期管理（仅本地进程执行）',
-    manageSubtitle: '所有修改/自启/卸载均仅在本地 TUI 进程执行，不暴露任何 HTTP 接口。',
+    manageTitle: '网关管理',
+    manageLocalTag: '（仅本地执行）',
+    manageSections: {
+      providers: '后端与模型',
+      access: '端口与权限',
+      service: '服务与生命周期',
+    },
     manageAutostartOnRunning: '已开启（运行中）',
     manageAutostartOnIdle: '已开启（下次登录自启）',
     manageAutostartOff: '未开启',
@@ -452,22 +464,22 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
     toastCopiedToken: '已复制 Agent Bearer Token',
     toastCopyUnavailable: '系统剪贴板不可用',
     toastLangSwitched: '已切换为中文',
+    providerShortAccess: {
+      agy: '仅代理 (ACP)',
+      claude: '模型接口 + 代理',
+      codex: '模型接口 + 代理',
+      grok: '仅代理 (ACP)',
+      opencode: '仅代理 (ACP)',
+    },
     endpointSupports: {
-      chat: 'codex, claude · 流式、原生工具调用、思考过程、json_schema(codex)、图片/PDF',
-      responses: 'codex, claude · SSE、previous_response_id、工具调用、json_schema(codex)',
-      models: '列出 OpenAI Model API 可用模型',
-      mcp: 'codex, claude, agy, opencode, grok · agent_run/start/result/cancel、gateway_quotas',
-      agentsRun: 'codex, claude, agy, opencode, grok · REST 镜像（read-only / ws-write / yolo）',
-      quotas: '归一化 5h/周配额与估算 API 花费 (?refresh=1)',
+      chat: '流式、原生工具调用、思考过程、json_schema、图片/PDF',
+      responses: 'SSE、previous_response_id、工具调用、json_schema',
+      models: '列出当前可用的模型接口列表',
+      mcp: 'agent_run/start/result/cancel、gateway_quotas',
+      agentsRun: 'REST 镜像（read-only / ws-write / yolo）',
+      quotas: '5h/周配额与估算花费 (?refresh=1)',
       logs: '仅元数据的请求日志与 Token 统计 (DELETE 清空)',
       events: '实时 SSE 事件流 (snapshot, request, quota, status)',
-    },
-    accessCapabilities: {
-      codex: '模型接口 (/v1/chat, /v1/responses) + Coding Agent (/mcp, /v1/agents)',
-      claude: '模型接口 (/v1/chat, /v1/responses) + Coding Agent (/mcp, /v1/agents)',
-      agy: '仅 Coding Agent (agy acp · /mcp, /v1/agents)',
-      opencode: '仅 Coding Agent (opencode acp · /mcp, /v1/agents)',
-      grok: '仅 Coding Agent (grok agent stdio · read-only/yolo)',
     },
   },
 };

@@ -6,10 +6,10 @@ import type { ClaudeAdapter } from '../adapters/claude.js';
 import type { CodexAdapter } from '../adapters/codex.js';
 import type { GrokAdapter } from '../adapters/grok.js';
 import type { OpenCodeAdapter } from '../adapters/opencode.js';
-import { reloadRuntimePolicy, VERSION, type AppConfig } from '../config.js';
+import { isBackendDisabled, reloadRuntimePolicy, VERSION, type AppConfig } from '../config.js';
 import type { AgentDelegationService } from '../mcp/server.js';
 import type { TelemetryHub } from '../runtime/telemetry.js';
-import { GatewayError } from '../types.js';
+import { GatewayError, type BackendId, type BackendStatus } from '../types.js';
 
 export interface AdminDeps {
   cfg: AppConfig;
@@ -42,9 +42,32 @@ const AgentCancelBodySchema = z.object({
 export function registerAdminRoutes(app: Hono, deps: AdminDeps): void {
   app.get('/healthz', (c) => c.text('ok'));
 
-  // `/v1/models` advertises OpenAI Model API models (codex + claude)
+  const maskIfDisabled = (id: BackendId, st: BackendStatus): BackendStatus =>
+    isBackendDisabled(deps.cfg, id)
+      ? {
+          ...st,
+          disabled: true,
+          modeAEnabled: false,
+          modeBEnabled: false,
+          note: 'disabled by user config',
+        }
+      : { ...st, disabled: false };
+
+  const getEffectiveBackends = (): Record<BackendId, BackendStatus> => ({
+    agy: maskIfDisabled('agy', deps.agy.getStatus()),
+    claude: maskIfDisabled('claude', deps.claude.getStatus()),
+    codex: maskIfDisabled('codex', deps.codex.getStatus()),
+    grok: maskIfDisabled('grok', deps.grok.getStatus()),
+    opencode: maskIfDisabled('opencode', deps.opencode.getStatus()),
+  });
+
+  // `/v1/models` advertises OpenAI Model API models (codex + claude, excluding disabled providers)
   app.get('/v1/models', (c) => {
-    const models = [...deps.claude.getModels(), ...deps.codex.getModels()]
+    reloadRuntimePolicy(deps.cfg);
+    const models = [
+      ...(isBackendDisabled(deps.cfg, 'claude') ? [] : deps.claude.getModels()),
+      ...(isBackendDisabled(deps.cfg, 'codex') ? [] : deps.codex.getModels()),
+    ]
       .filter((m) => m.modes.includes('model'))
       .sort((a, b) => a.id.localeCompare(b.id));
     const now = Math.floor(Date.now() / 1000);
@@ -60,18 +83,29 @@ export function registerAdminRoutes(app: Hono, deps: AdminDeps): void {
     return c.json({ object: 'list', data });
   });
 
+  const getBackendModels = (): Record<BackendId, string[]> => {
+    const pick = (id: BackendId, raw: Array<{ id: string }>): string[] =>
+      isBackendDisabled(deps.cfg, id)
+        ? []
+        : raw
+            .map((m) => m.id)
+            .sort((a, b) => a.localeCompare(b))
+            .slice(0, 48);
+    return {
+      agy: pick('agy', deps.agy.getModels()),
+      claude: pick('claude', deps.claude.getModels()),
+      codex: pick('codex', deps.codex.getModels()),
+      grok: pick('grok', deps.grok.getModels()),
+      opencode: pick('opencode', deps.opencode.getModels()),
+    };
+  };
+
   const buildStatusPayload = (notifyOnReload = true) => {
     const reloaded = reloadRuntimePolicy(deps.cfg);
     if (reloaded && notifyOnReload) {
       deps.telemetry.notifyStatusChanged();
     }
-    const backends = {
-      agy: deps.agy.getStatus(),
-      claude: deps.claude.getStatus(),
-      codex: deps.codex.getStatus(),
-      grok: deps.grok.getStatus(),
-      opencode: deps.opencode.getStatus(),
-    };
+    const backends = getEffectiveBackends();
     return {
       version: VERSION,
       home: deps.cfg.home,
@@ -80,11 +114,13 @@ export function registerAdminRoutes(app: Hono, deps: AdminDeps): void {
       default_model: deps.cfg.defaultModel,
       allowed_workspaces: deps.cfg.allowedWorkspaces,
       allow_yolo: deps.cfg.allowYolo,
+      disabled_backends: deps.cfg.disabledBackends,
       mcp_tool_prefix: `mcp__${deps.cfg.mcpServerName}__`,
       agent_auth_required: Boolean(deps.cfg.token || deps.cfg.agentToken),
       summary: deps.telemetry.getSummary(),
       quotas: deps.telemetry.buildNormalizedQuotas(backends),
       backends,
+      backend_models: getBackendModels(),
     };
   };
 
@@ -105,15 +141,11 @@ export function registerAdminRoutes(app: Hono, deps: AdminDeps): void {
         await deps.refreshQuotas();
       }
     }
-    const backends = {
-      agy: deps.agy.getStatus(),
-      claude: deps.claude.getStatus(),
-      codex: deps.codex.getStatus(),
-      grok: deps.grok.getStatus(),
-      opencode: deps.opencode.getStatus(),
-    };
+    reloadRuntimePolicy(deps.cfg);
+    const backends = getEffectiveBackends();
     return c.json({
       updated_at: new Date().toISOString(),
+      disabled_backends: deps.cfg.disabledBackends,
       summary: deps.telemetry.getSummary(),
       quotas: deps.telemetry.buildNormalizedQuotas(backends),
     });
@@ -179,10 +211,12 @@ export function registerAdminRoutes(app: Hono, deps: AdminDeps): void {
           const snap = buildStatusPayload(false);
           push(ev.type, {
             backends: snap.backends,
+            backend_models: snap.backend_models,
             quotas: snap.quotas,
             summary: snap.summary,
             allowed_workspaces: snap.allowed_workspaces,
             allow_yolo: snap.allow_yolo,
+            disabled_backends: snap.disabled_backends,
           });
         }
       });

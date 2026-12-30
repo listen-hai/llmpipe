@@ -68,10 +68,11 @@ llmpipe serve --tui
 # 2. 可选：注册开机自启后台常驻（macOS launchd / Linux systemd --user）
 llmpipe autostart on
 
-# 3. 可选：交互式初始化或运行期随时热增删工作区白名单（无需重启网关）
+# 3. 可选：交互式初始化、热增删工作区白名单或热开关指定 Provider（均无需重启网关）
 llmpipe init
 llmpipe workspace add ~/Workspace/my-repo
-llmpipe workspace list
+llmpipe provider disable codex
+llmpipe provider enable codex
 
 # 4. 随时一键检查并更新到最新 main
 llmpipe update
@@ -87,7 +88,7 @@ llmpipe tui
 - **`[1] 监控`**：实时 5 小时 & 周配额进度条 + 实时滚动请求流，汇总展示 Token 用量与**估算等值 API 花费**（点击或 `↑↓`/滚轮 + `Enter` 展开详情抽屉、点击或 `[f]` 筛选、`[r]` 刷新、`[c]` 清屏）。
 - **`[2] 模型`**：各后端支持的访问方式（`API+Agent` vs `仅Agent`）、允许的工作区白名单、YOLO 状态与 OpenAI 模型接口可用列表。
 - **`[3] 接入`**：极简连接信息（OpenAI Base URL / MCP URL / Token）+ 接口与访问方式对照表（点击或 `[y]` 复制地址、`[t]` 复制 Token、`[s]` 显隐）。
-- **`[4] 管理`**：纯本地控制中心（不暴露任何 HTTP 接口）—— 一键开关开机自启、修改端口/默认模型/YOLO/工作区、重置 Token、一键更新、重启网关、重置默认配置、二次确认彻底卸载。
+- **`[4] 管理`**：纯本地控制中心（不暴露任何 HTTP 接口）—— 一键开关开机自启、实时启用/禁用指定后端 Provider、修改端口/默认模型/YOLO/工作区、重置 Token、一键更新、重启网关、重置默认配置、二次确认彻底卸载。
 
 ---
 
@@ -130,6 +131,7 @@ llmpipe tui
 | `LLMPIPE_HOME` | `~/.llmpipe` | 网关数据根目录（`config.json`、`agent-token`、`cwd/`） |
 | `LLMPIPE_LANG` | *(自动)* | TUI 界面语言（`zh` 或 `en`，默认自动跟随系统 `LANG`） |
 | `LLMPIPE_MODEL` | `codex/gpt-6.2-sol` | 默认模型接口模型 |
+| `LLMPIPE_DISABLED_BACKENDS` | *(空)* | 逗号分隔的禁用后端列表（如 `codex,grok`），覆盖 `config.json` |
 | `LLMPIPE_TOKEN` | *(空)* | 可选全局 Bearer 鉴权（未设时 Coding Agent 仍强制使用 `agent-token`） |
 | `LLMPIPE_ALLOWED_WORKSPACES` | *(空)* | Coding Agent 目录白名单，逗号分隔（设 `*` 允许任意目录） |
 | `LLMPIPE_ALLOW_YOLO` | `0` | 设 `1` 显式允许传入 `permission_mode="yolo"` |

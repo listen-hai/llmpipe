@@ -68,10 +68,11 @@ llmpipe serve --tui
 # 2. Optional: enable login auto-start (macOS launchd / Linux systemd --user)
 llmpipe autostart on
 
-# 3. Optional: interactive setup or runtime workspace management (no gateway restart needed)
+# 3. Optional: interactive setup, workspace management, or hot-toggling providers (no restart needed)
 llmpipe init
 llmpipe workspace add ~/Workspace/my-repo
-llmpipe workspace list
+llmpipe provider disable codex
+llmpipe provider enable codex
 
 # 4. Check & update to latest main anytime
 llmpipe update
@@ -87,7 +88,7 @@ Lazy-loaded via dynamic `import()` so headless `llmpipe serve` pays **0ms startu
 - **`[1] Monitor`**: Live 5-hour & weekly quota bars + real-time scrolling traffic log with token counts and **estimated equivalent API cost** (click or `↑↓`/`wheel` + `Enter` detail drawer, click or `[f]` filter, `[r]` refresh, `[c]` clear).
 - **`[2] Models & Access`**: Per-backend access matrix (`API+Agent` vs `Agent`), allowed workspace allowlist, YOLO status, and advertised Model API models.
 - **`[3] Connect`**: Compact URL & token summary plus an endpoints & access table (click or `[y]` copy Base URL, `[t]` copy Agent token, `[s]` toggle mask).
-- **`[4] Manage`**: Local-only control center (never exposed over HTTP) — toggle login auto-start, edit port/default model/YOLO/workspaces, rotate Agent token, check & update `llmpipe`, restart gateway, reset defaults, or run confirmed zero-residue uninstall.
+- **`[4] Manage`**: Local-only control center (never exposed over HTTP) — toggle login auto-start, enable/disable individual providers live, edit port/default model/YOLO/workspaces, rotate Agent token, check & update `llmpipe`, restart gateway, reset defaults, or run confirmed zero-residue uninstall.
 
 ---
 
@@ -140,6 +141,7 @@ Settings follow the precedence: **Environment Variables > `~/.llmpipe/config.jso
 | `LLMPIPE_HOME` | `~/.llmpipe` | All gateway state (`config.json`, `agent-token`, `cwd/`) |
 | `LLMPIPE_LANG` | *(auto)* | TUI language (`en` or `zh`; auto-detected from `LANG`) |
 | `LLMPIPE_MODEL` | `codex/gpt-6.2-sol` | Default OpenAI Model API model |
+| `LLMPIPE_DISABLED_BACKENDS` | *(empty)* | Comma-separated providers to disable (e.g. `codex,grok`); overrides `config.json` |
 | `LLMPIPE_TOKEN` | *(unset)* | Optional Bearer token protecting all endpoints (Coding Agent always uses `agent-token` if unset) |
 | `LLMPIPE_ALLOWED_WORKSPACES` | *(empty)* | Comma-separated absolute roots for Coding Agent (or `*` for any directory) |
 | `LLMPIPE_ALLOW_YOLO` | `0` | Set `1` to opt into Coding Agent `permission_mode="yolo"` |

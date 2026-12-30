@@ -7,7 +7,7 @@ import type { ClaudeAdapter } from '../adapters/claude.js';
 import type { CodexAdapter } from '../adapters/codex.js';
 import type { GrokAdapter } from '../adapters/grok.js';
 import type { OpenCodeAdapter } from '../adapters/opencode.js';
-import { reloadRuntimePolicy, VERSION, type AppConfig } from '../config.js';
+import { isBackendDisabled, reloadRuntimePolicy, VERSION, type AppConfig } from '../config.js';
 import type { TelemetryHub } from '../runtime/telemetry.js';
 import { assertWorkspaceAllowed } from '../security.js';
 import { GatewayError, type AgentRunInput, type AgentRunResult, type BackendId } from '../types.js';
@@ -81,12 +81,24 @@ export class AgentDelegationService {
     }
   }
 
+  private assertBackendEnabled(backend: BackendId): void {
+    if (isBackendDisabled(this.deps.cfg, backend)) {
+      throw new GatewayError(
+        403,
+        'backend_disabled',
+        `Provider "${backend}" is disabled (re-enable via \`llmpipe provider enable ${backend}\` or TUI [4] Manage).`,
+        false,
+      );
+    }
+  }
+
   /**
    * P1-7: Non-blocking start for long-running tasks (returns `runId` immediately).
    * Callers can poll `getRun(runId)` or cancel via `cancel(backend, runId)`.
    */
   startBackground(input: AgentRunInput): { runId: string; status: 'running' } {
     this.syncRuntimePolicy();
+    this.assertBackendEnabled(input.backend);
     this.assertPermissionAllowed(input.permissionMode);
     const validatedCwd = assertWorkspaceAllowed(input.cwd, this.deps.cfg.allowedWorkspaces);
     const runId = `run_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
@@ -213,6 +225,7 @@ export class AgentDelegationService {
     apiSource: 'mcp' | 'agent' = 'agent',
   ): Promise<AgentRunResult & { runId: string }> {
     this.syncRuntimePolicy();
+    this.assertBackendEnabled(input.backend);
     this.assertPermissionAllowed(input.permissionMode);
     const validatedCwd = assertWorkspaceAllowed(input.cwd, this.deps.cfg.allowedWorkspaces);
     const runId = `run_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;

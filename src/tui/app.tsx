@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, render, Text, useApp, useInput, useWindowSize } from 'ink';
-import { expandHome, loadConfig, loadUserConfig, VERSION } from '../config.js';
+import { expandHome, loadConfig, loadUserConfig, normalizeDisabledBackends, VERSION } from '../config.js';
 import {
   canonicalWorkspacePath,
   detectInstallMethod,
@@ -67,6 +67,7 @@ type TabId = 'monitor' | 'models' | 'connect' | 'manage';
 type FilterId = 'all' | 'codex' | 'claude' | 'agy' | 'opencode' | 'grok' | 'error';
 type ManageActionId =
   | 'autostart'
+  | 'providers'
   | 'port'
   | 'defaultModel'
   | 'yolo'
@@ -79,6 +80,7 @@ type ManageActionId =
   | 'uninstall';
 
 type ActiveDialog =
+  | { kind: 'providers'; cursor: number }
   | { kind: 'input'; action: 'port' | 'defaultModel' | 'addWorkspace'; prompt: string; value: string }
   | {
       kind: 'confirm';
@@ -91,6 +93,7 @@ const FILTERS: FilterId[] = ['all', ...BACKEND_IDS, 'error'];
 const BACKENDS: BackendId[] = [...BACKEND_IDS];
 const MANAGE_ACTIONS: ManageActionId[] = [
   'autostart',
+  'providers',
   'port',
   'defaultModel',
   'yolo',
@@ -242,10 +245,12 @@ function BackendRow({
   t: TuiStrings;
 }) {
   const st = snapshot.backends[backend];
-  const dot = !st.installed ? '✕' : st.loggedIn ? '●' : '○';
-  const dotColor = !st.installed ? 'red' : st.loggedIn ? 'green' : 'yellow';
-  const accessLabel =
-    st.modeAEnabled && st.modeBEnabled
+  const isDisabled = Boolean(st.disabled);
+  const dot = isDisabled ? '⊘' : !st.installed ? '✕' : st.loggedIn ? '●' : '○';
+  const dotColor = isDisabled ? 'gray' : !st.installed ? 'red' : st.loggedIn ? 'green' : 'yellow';
+  const accessLabel = isDisabled
+    ? t.providerDisabled
+    : st.modeAEnabled && st.modeBEnabled
       ? t.accessApiAgent
       : st.modeBEnabled
         ? t.accessAgentOnly
@@ -258,7 +263,7 @@ function BackendRow({
     .slice(0, 12);
 
   // Adaptive single-line quota layout: never wrap chips onto multiple lines
-  const wins = quota.windows.slice(0, 4);
+  const wins = isDisabled ? [] : quota.windows.slice(0, 4);
   const availCols = Math.max(16, columns - 56);
   const fits = (bw: number, showRst: boolean, cmp: boolean) =>
     wins.reduce((sum, w) => sum + estimateChipWidth(w, bw, showRst, cmp), 0) <= availCols;
@@ -290,13 +295,17 @@ function BackendRow({
     <Box flexDirection="row" flexWrap="nowrap" height={1} overflow="hidden">
       <Box width={12} flexShrink={0}>
         <Text color={dotColor}>{dot} </Text>
-        <Text bold>{backend.padEnd(8)}</Text>
+        <Text bold={!isDisabled} dimColor={isDisabled}>
+          {backend.padEnd(8)}
+        </Text>
       </Box>
       <Box width={13} flexShrink={0}>
-        <Text dimColor>{(versionShort || (st.installed ? 'installed' : 'missing')).padEnd(12)}</Text>
+        <Text dimColor>{(isDisabled ? '-' : versionShort || (st.installed ? 'installed' : 'missing')).padEnd(12)}</Text>
       </Box>
       <Box width={11} flexShrink={0}>
-        <Text color={accessLabel === t.accessOff ? 'red' : 'cyan'}>{accessLabel}</Text>
+        <Text color={isDisabled ? 'gray' : accessLabel === t.accessOff ? 'red' : 'cyan'} dimColor={isDisabled}>
+          {accessLabel}
+        </Text>
       </Box>
       <Box width={14} flexShrink={0}>
         <Text dimColor>
@@ -304,7 +313,11 @@ function BackendRow({
         </Text>
       </Box>
       <Box flexGrow={1} flexDirection="row" flexWrap="nowrap" overflow="hidden">
-        {wins.length > 0 ? (
+        {isDisabled ? (
+          <Text dimColor wrap="truncate-end">
+            {t.providerDisabled}
+          </Text>
+        ) : wins.length > 0 ? (
           wins.map((w) => (
             <QuotaWindowChip
               key={w.name}
@@ -387,6 +400,7 @@ function GatewayDashboard({
 
   // Manage tab state
   const [manageIdx, setManageIdx] = useState(0);
+  const [modelsIdx, setModelsIdx] = useState(0);
   const [autostart, setAutostart] = useState<AutostartStatus>(() => getAutostartStatus());
   const [savedCfgVersion, setSavedCfgVersion] = useState(0);
   const [restartEpoch, setRestartEpoch] = useState(0);
@@ -461,12 +475,16 @@ function GatewayDashboard({
               ? {
                   ...prev,
                   backends: update.backends,
+                  ...(update.backend_models !== undefined ? { backend_models: update.backend_models } : {}),
                   quotas: update.quotas,
                   summary: update.summary,
                   ...(update.allowed_workspaces !== undefined
                     ? { allowed_workspaces: update.allowed_workspaces }
                     : {}),
                   ...(update.allow_yolo !== undefined ? { allow_yolo: update.allow_yolo } : {}),
+                  ...(update.disabled_backends !== undefined
+                    ? { disabled_backends: update.disabled_backends }
+                    : {}),
                 }
               : prev,
           );
@@ -576,6 +594,11 @@ function GatewayDashboard({
           showToast(err instanceof Error ? err.message : String(err));
         }
       })();
+      return;
+    }
+
+    if (action === 'providers') {
+      setDialog({ kind: 'providers', cursor: 0 });
       return;
     }
 
@@ -799,6 +822,35 @@ function GatewayDashboard({
     }
   };
 
+  const toggleProvider = (target: BackendId) => {
+    try {
+      const current = normalizeDisabledBackends(savedCfg.disabledBackends ?? []);
+      const wasDisabled = current.includes(target);
+      const next = wasDisabled
+        ? current.filter((b) => b !== target)
+        : normalizeDisabledBackends([...current, target]);
+      updateGatewaySettings(homeDir, { disabledBackends: next });
+      setSavedCfgVersion((v) => v + 1);
+      if (wasDisabled && !snapshot?.backends[target]?.installed) {
+        void triggerQuotaRefresh(baseUrl, token)
+          .then(() => fetchGatewayModels(baseUrl, token).then(setModels))
+          .catch(() => {});
+      } else {
+        refreshLiveStatus();
+        void fetchGatewayModels(baseUrl, token)
+          .then(setModels)
+          .catch(() => {});
+      }
+      showToast(
+        process.env.LLMPIPE_DISABLED_BACKENDS !== undefined
+          ? t.manageMessages.envOverrideWarn('LLMPIPE_DISABLED_BACKENDS')
+          : t.manageMessages.providerToggled(target, wasDisabled),
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   useInput((input, key) => {
     if (key.ctrl && input === 'c') {
       exit();
@@ -807,6 +859,40 @@ function GatewayDashboard({
 
     // Active dialog captures all keys exclusively
     if (dialog) {
+      if (dialog.kind === 'providers') {
+        if (key.escape || input === 'q') {
+          setDialog(null);
+          return;
+        }
+        if (key.upArrow || input === 'k') {
+          setDialog((prev) =>
+            prev && prev.kind === 'providers' ? { ...prev, cursor: Math.max(0, prev.cursor - 1) } : prev,
+          );
+          return;
+        }
+        if (key.downArrow || input === 'j') {
+          setDialog((prev) =>
+            prev && prev.kind === 'providers'
+              ? { ...prev, cursor: Math.min(BACKENDS.length - 1, prev.cursor + 1) }
+              : prev,
+          );
+          return;
+        }
+        if (key.return || input === ' ') {
+          const target = BACKENDS[dialog.cursor];
+          if (target) toggleProvider(target);
+          return;
+        }
+        if (/^[1-9]$/.test(input)) {
+          const idx = Number.parseInt(input, 10) - 1;
+          const target = BACKENDS[idx];
+          if (target) {
+            setDialog({ kind: 'providers', cursor: idx });
+            toggleProvider(target);
+          }
+        }
+        return;
+      }
       if (key.escape) {
         setDialog(null);
         showToast(t.manageMessages.cancelled);
@@ -907,6 +993,15 @@ function GatewayDashboard({
           })
           .catch(() => showToast(t.toastClearFailed));
       }
+    } else if (tab === 'models') {
+      if (key.upArrow || input === 'k') {
+        setModelsIdx((i) => Math.max(0, i - 1));
+      } else if (key.downArrow || input === 'j') {
+        setModelsIdx((i) => Math.min(BACKENDS.length - 1, i + 1));
+      } else if (input === ' ') {
+        const target = BACKENDS[modelsIdx];
+        if (target) toggleProvider(target);
+      }
     } else if (tab === 'connect') {
       if (input === 's') {
         setRevealSecret((v) => !v);
@@ -950,6 +1045,8 @@ function GatewayDashboard({
       if (tab === 'monitor' && visibleLogs.length > 0) {
         const nextIdx = Math.max(0, resolvedIdx - 1);
         setSelectedId(visibleLogs[nextIdx]?.id ?? null);
+      } else if (tab === 'models') {
+        setModelsIdx((i) => Math.max(0, i - 1));
       } else if (tab === 'manage') {
         setManageIdx((i) => Math.max(0, i - 1));
       }
@@ -959,6 +1056,8 @@ function GatewayDashboard({
       if (tab === 'monitor' && visibleLogs.length > 0) {
         const nextIdx = Math.min(visibleLogs.length - 1, resolvedIdx + 1);
         setSelectedId(visibleLogs[nextIdx]?.id ?? null);
+      } else if (tab === 'models') {
+        setModelsIdx((i) => Math.min(BACKENDS.length - 1, i + 1));
       } else if (tab === 'manage') {
         setManageIdx((i) => Math.min(MANAGE_ACTIONS.length - 1, i + 1));
       }
@@ -1015,8 +1114,8 @@ function GatewayDashboard({
     }
 
     if (tab === 'manage') {
-      if (rows < 21) return;
-      // Manage box: row 4 border, row 5 title, row 6 subtitle, row 7 spacer, rows 8..18 items
+      if (rows < 22) return;
+      // Manage box: row 4 border, row 5 title, row 6 subtitle, row 7 spacer, rows 8..19 items
       const itemOffset = ev.row - 8;
       if (itemOffset >= 0 && itemOffset < MANAGE_ACTIONS.length) {
         setManageIdx(itemOffset);
@@ -1048,6 +1147,12 @@ function GatewayDashboard({
             setShowDetail(true);
           }
         }
+      }
+    } else if (tab === 'models') {
+      // Models box: row 4 border, row 5 title+summary, row 6 table header, rows 7..11 provider rows
+      const rowOffset = ev.row - 7;
+      if (rowOffset >= 0 && rowOffset < BACKENDS.length) {
+        setModelsIdx(rowOffset);
       }
     } else if (tab === 'connect') {
       if (ev.row === 5 && ev.col >= columns - 32) {
@@ -1098,6 +1203,9 @@ function GatewayDashboard({
   const currentModel = savedCfg.defaultModel ?? snapshot?.default_model ?? 'codex/gpt-6.2-sol';
   const currentYolo = savedCfg.allowYolo ?? snapshot?.allow_yolo ?? false;
   const currentWs = savedCfg.allowedWorkspaces ?? snapshot?.allowed_workspaces ?? [];
+  const currentDisabled = normalizeDisabledBackends(
+    savedCfg.disabledBackends ?? snapshot?.disabled_backends ?? [],
+  );
 
   const manageRows: Array<{ id: ManageActionId; label: string; value: string; color?: string }> = [
     {
@@ -1105,6 +1213,15 @@ function GatewayDashboard({
       label: t.manageItems.autostart,
       value: autostartLabel,
       color: autostart.installed ? 'green' : 'yellow',
+    },
+    {
+      id: 'providers',
+      label: t.manageItems.providers,
+      value:
+        currentDisabled.length === 0
+          ? t.providersAllEnabled
+          : t.providersDisabledSummary(currentDisabled),
+      color: currentDisabled.length === 0 ? 'green' : 'yellow',
     },
     { id: 'port', label: t.manageItems.port, value: String(currentPort), color: 'cyan' },
     { id: 'defaultModel', label: t.manageItems.defaultModel, value: currentModel, color: 'cyan' },
@@ -1226,18 +1343,46 @@ function GatewayDashboard({
           </Box>
 
           {dialog ? (
-            <Box marginTop={1} flexDirection="column" borderStyle="round" borderColor="yellow" paddingX={1}>
-              <Text bold color="yellow">
-                {dialog.prompt}
-              </Text>
-              {dialog.kind === 'input' || dialog.kind === 'typed-confirm' ? (
-                <Text>
-                  &gt; <Text bold color="white">{dialog.value}</Text>
-                  <Text color="cyan">█</Text>
+            dialog.kind === 'providers' ? (
+              <Box marginTop={1} flexDirection="column" borderStyle="round" borderColor="cyan" paddingX={1}>
+                <Text bold color="cyan">
+                  {t.managePrompts.providers}
                 </Text>
-              ) : null}
-              <Text dimColor>{dialog.kind === 'confirm' ? t.managePrompts.confirmHint : t.managePrompts.inputHint}</Text>
-            </Box>
+                {BACKENDS.map((b, idx) => {
+                  const sel = idx === dialog.cursor;
+                  const off = currentDisabled.includes(b);
+                  return (
+                    <Text key={b} wrap="truncate-end">
+                      <Text color={sel ? 'cyan' : undefined} bold={sel}>
+                        {sel ? '▸ ' : '  '}
+                        {idx + 1}.{' '}
+                      </Text>
+                      <Text color={off ? 'red' : 'green'} bold>
+                        {off ? '[✕]' : '[✓]'}
+                      </Text>{' '}
+                      <Text bold={sel && !off} dimColor={off}>
+                        {b.padEnd(9)}
+                      </Text>
+                      <Text dimColor> {off ? t.providerDisabled : t.accessCapabilities[b]}</Text>
+                    </Text>
+                  );
+                })}
+                <Text dimColor>{t.managePrompts.providersHint}</Text>
+              </Box>
+            ) : (
+              <Box marginTop={1} flexDirection="column" borderStyle="round" borderColor="yellow" paddingX={1}>
+                <Text bold color="yellow">
+                  {dialog.prompt}
+                </Text>
+                {dialog.kind === 'input' || dialog.kind === 'typed-confirm' ? (
+                  <Text>
+                    &gt; <Text bold color="white">{dialog.value}</Text>
+                    <Text color="cyan">█</Text>
+                  </Text>
+                ) : null}
+                <Text dimColor>{dialog.kind === 'confirm' ? t.managePrompts.confirmHint : t.managePrompts.inputHint}</Text>
+              </Box>
+            )
           ) : autostart.servicePath ? (
             <Box marginTop={1}>
               <Text dimColor>Service: {autostart.servicePath}</Text>
@@ -1381,58 +1526,189 @@ function GatewayDashboard({
           ) : null}
         </Box>
       ) : tab === 'models' ? (
-        <Box flexDirection="column" flexGrow={1} borderStyle="single" borderColor="gray" paddingX={1}>
-          <Text bold color="cyan">
-            {t.modelsAccessTitle}
-          </Text>
-          <Text>
-            {t.defaultModel}: <Text bold>{snapshot.default_model}</Text> | {t.toolPrefix}:{' '}
-            <Text color="cyan">{snapshot.mcp_tool_prefix}</Text> | {t.yoloLabel}:{' '}
-            <Text color={snapshot.allow_yolo ? 'red' : 'green'}>
-              {snapshot.allow_yolo ? t.enabled : t.disabled}
-            </Text>
-          </Text>
-          <Box marginTop={1} flexDirection="row">
-            <Box flexDirection="column" width="52%" paddingRight={2}>
-              <Text bold>{t.backendAccessHeader}</Text>
-              {BACKENDS.map((b) => {
-                const st = snapshot.backends[b];
-                const dotColor = !st.installed ? 'red' : st.loggedIn ? 'green' : 'yellow';
-                return (
-                  <Text key={b} wrap="truncate-end">
-                    <Text color={dotColor}>{!st.installed ? '✕' : st.loggedIn ? '●' : '○'}</Text>{' '}
-                    <Text bold>{b.padEnd(8)}</Text> <Text dimColor>{t.accessCapabilities[b]}</Text>
+        (() => {
+          const contextLenMap = new Map<string, number>();
+          for (const m of models) {
+            if (m.context_length) contextLenMap.set(m.id, m.context_length);
+          }
+          const getModelsForBackend = (b: BackendId): string[] => {
+            const fromSnap = snapshot.backend_models?.[b];
+            if (fromSnap && fromSnap.length > 0) return fromSnap;
+            return models.filter((m) => m.id.startsWith(`${b}/`)).map((m) => m.id);
+          };
+          const shortModelName = (b: BackendId, id: string): string =>
+            id.startsWith(`${b}/`) ? id.slice(b.length + 1) : id;
+
+          const selectedBackend = BACKENDS[modelsIdx] ?? BACKENDS[0]!;
+          const selectedSt = snapshot.backends[selectedBackend];
+          const selectedList = getModelsForBackend(selectedBackend);
+          const selectedTotal = selectedSt.disabled ? 0 : Math.max(selectedSt.modelsCount, selectedList.length);
+          const gridCols = columns >= 115 ? 3 : columns >= 76 ? 2 : 1;
+          const availDetailRows = Math.max(2, rows - 17);
+          const maxShown = gridCols * availDetailRows;
+          const shownModels = selectedList.slice(0, maxShown);
+          const remainingCount = Math.max(0, selectedTotal - shownModels.length);
+          const wsSummary =
+            snapshot.allowed_workspaces.length > 0 ? snapshot.allowed_workspaces.join(', ') : '(none)';
+
+          return (
+            <Box flexDirection="column" flexGrow={1} borderStyle="single" borderColor="gray" paddingX={1}>
+              {/* Row 5: Title + compact inline config summary */}
+              <Box justifyContent="space-between" height={1} overflow="hidden" flexShrink={0}>
+                <Box flexShrink={0}>
+                  <Text bold color="cyan">
+                    {t.modelsAccessTitle}
                   </Text>
+                </Box>
+                <Box flexShrink={1} marginLeft={2} overflow="hidden">
+                  <Text dimColor wrap="truncate-end">
+                    {t.defaultModel}: <Text color="white">{snapshot.default_model}</Text> · {t.yoloLabel}:{' '}
+                    <Text color={snapshot.allow_yolo ? 'red' : 'green'}>
+                      {snapshot.allow_yolo ? t.enabled : t.disabled}
+                    </Text>{' '}
+                    · {t.workspacesShort}: <Text color="green">{wsSummary}</Text>
+                  </Text>
+                </Box>
+              </Box>
+
+              {/* Row 6: Table header */}
+              <Box flexDirection="row" height={1} overflow="hidden" flexShrink={0}>
+                <Box width={14} flexShrink={0}>
+                  <Text dimColor bold>
+                    {'  '}
+                    {t.colProvider}
+                  </Text>
+                </Box>
+                <Box width={12} flexShrink={0}>
+                  <Text dimColor bold>
+                    {t.colModelApi}
+                  </Text>
+                </Box>
+                <Box width={9} flexShrink={0}>
+                  <Text dimColor bold>
+                    {t.colAgent}
+                  </Text>
+                </Box>
+                <Box flexGrow={1} overflow="hidden">
+                  <Text dimColor bold>
+                    {t.colModels}
+                  </Text>
+                </Box>
+              </Box>
+
+              {/* Rows 7..11: Provider matrix rows */}
+              {BACKENDS.map((b, idx) => {
+                const st = snapshot.backends[b];
+                const sel = idx === modelsIdx;
+                const isDisabled = Boolean(st.disabled);
+                const dot = isDisabled ? '⊘' : !st.installed ? '✕' : st.loggedIn ? '●' : '○';
+                const dotColor = isDisabled ? 'gray' : !st.installed ? 'red' : st.loggedIn ? 'green' : 'yellow';
+                const apiMark = isDisabled ? '⊘' : st.modeAEnabled ? '✓' : '✕';
+                const apiColor = isDisabled ? 'gray' : st.modeAEnabled ? 'green' : 'red';
+                const agentMark = isDisabled ? '⊘' : st.modeBEnabled ? '✓' : '✕';
+                const agentColor = isDisabled ? 'gray' : st.modeBEnabled ? 'green' : 'red';
+                const list = getModelsForBackend(b);
+                const total = isDisabled ? 0 : Math.max(st.modelsCount, list.length);
+                const preview = isDisabled
+                  ? t.providerDisabled
+                  : !st.installed
+                    ? 'not installed'
+                    : !st.loggedIn
+                      ? t.notLoggedIn
+                      : list.length > 0
+                        ? `(${total}) ${list.slice(0, 6).map((id) => shortModelName(b, id)).join(', ')}${total > 6 ? ', ...' : ''}`
+                        : total > 0
+                          ? `(${total})`
+                          : '-';
+
+                return (
+                  <Box key={b} flexDirection="row" height={1} overflow="hidden" flexShrink={0}>
+                    <Box width={14} flexShrink={0}>
+                      <Text color={sel ? 'cyan' : undefined} bold={sel}>
+                        {sel ? '▸ ' : '  '}
+                      </Text>
+                      <Text color={dotColor}>{dot} </Text>
+                      <Text bold={sel || !isDisabled} color={sel ? 'cyan' : undefined} dimColor={isDisabled && !sel}>
+                        {b.padEnd(9)}
+                      </Text>
+                    </Box>
+                    <Box width={12} flexShrink={0}>
+                      <Text color={apiColor} bold={!isDisabled && st.modeAEnabled} dimColor={isDisabled}>
+                        {'   '}
+                        {apiMark}
+                      </Text>
+                    </Box>
+                    <Box width={9} flexShrink={0}>
+                      <Text color={agentColor} bold={!isDisabled && st.modeBEnabled} dimColor={isDisabled}>
+                        {'  '}
+                        {agentMark}
+                      </Text>
+                    </Box>
+                    <Box flexGrow={1} overflow="hidden">
+                      <Text color={sel && !isDisabled ? 'white' : undefined} dimColor={isDisabled || !sel} wrap="truncate-end">
+                        {preview}
+                      </Text>
+                    </Box>
+                  </Box>
                 );
               })}
 
-              <Box marginTop={1} flexDirection="column">
-                <Text bold>{t.workspacesHeader}</Text>
-                {snapshot.allowed_workspaces.length === 0 ? (
-                  <Text color="yellow">{t.noneConfigured}</Text>
-                ) : (
-                  snapshot.allowed_workspaces.map((ws) => (
-                    <Text key={ws} color="green">
-                      • {ws}
+              {/* Selected Provider Full Model List */}
+              <Box
+                marginTop={1}
+                flexDirection="column"
+                borderStyle="round"
+                borderColor={selectedSt.disabled ? 'gray' : 'cyan'}
+                paddingX={1}
+                flexGrow={1}
+                overflow="hidden"
+              >
+                <Box justifyContent="space-between" height={1} overflow="hidden" flexShrink={0}>
+                  <Text bold color={selectedSt.disabled ? 'gray' : 'cyan'} wrap="truncate-end">
+                    {t.modelsDetailHeader(selectedBackend, selectedTotal)}
+                  </Text>
+                  <Text dimColor>
+                    {t.colModelApi}{' '}
+                    <Text color={selectedSt.disabled ? 'gray' : selectedSt.modeAEnabled ? 'green' : 'red'}>
+                      {selectedSt.disabled ? '⊘' : selectedSt.modeAEnabled ? '✓' : '✕'}
+                    </Text>{' '}
+                    · {t.colAgent}{' '}
+                    <Text color={selectedSt.disabled ? 'gray' : selectedSt.modeBEnabled ? 'green' : 'red'}>
+                      {selectedSt.disabled ? '⊘' : selectedSt.modeBEnabled ? '✓' : '✕'}
                     </Text>
-                  ))
+                  </Text>
+                </Box>
+
+                {selectedSt.disabled ? (
+                  <Text dimColor>{t.providerDisabled}</Text>
+                ) : shownModels.length === 0 ? (
+                  <Text dimColor>{t.noModelsAvailable}</Text>
+                ) : (
+                  <Box flexDirection="row" flexWrap="wrap" marginTop={0}>
+                    {shownModels.map((id) => {
+                      const ctx = contextLenMap.get(id);
+                      const colW = `${Math.floor(100 / gridCols)}%`;
+                      return (
+                        <Box key={id} width={colW} paddingRight={1} height={1} overflow="hidden">
+                          <Text wrap="truncate-end">
+                            <Text color="cyan">• </Text>
+                            <Text>{id}</Text>
+                            {ctx ? <Text dimColor> ({Math.round(ctx / 1000)}k)</Text> : null}
+                          </Text>
+                        </Box>
+                      );
+                    })}
+                    {remainingCount > 0 ? (
+                      <Box width="100%" height={1}>
+                        <Text dimColor>{t.modelsMoreCount(remainingCount)}</Text>
+                      </Box>
+                    ) : null}
+                  </Box>
                 )}
-                <Text dimColor>{t.workspaceTip}</Text>
               </Box>
             </Box>
-            <Box flexDirection="column" width="48%">
-              <Text bold>{t.advertisedModelsHeader(models.length)}</Text>
-              {models.slice(0, Math.max(6, rows - 12)).map((m) => (
-                <Text key={m.id} wrap="truncate-end">
-                  • {m.id}{' '}
-                  <Text dimColor>
-                    {m.context_length ? `(${Math.round(m.context_length / 1000)}k)` : ''} {m.owned_by || ''}
-                  </Text>
-                </Text>
-              ))}
-            </Box>
-          </Box>
-        </Box>
+          );
+        })()
       ) : (
         <Box flexDirection="column" flexGrow={1}>
           {/* Compact Connection Info */}

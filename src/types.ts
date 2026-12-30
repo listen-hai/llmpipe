@@ -99,6 +99,7 @@ export interface BackendQuota {
 export interface BackendStatus {
   backend: BackendId;
   installed: boolean;
+  disabled?: boolean;
   version: string | null;
   loggedIn: boolean;
   modeAEnabled: boolean;

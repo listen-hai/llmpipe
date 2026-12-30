@@ -5,7 +5,7 @@ import { ClaudeAdapter } from '../adapters/claude.js';
 import { CodexAdapter } from '../adapters/codex.js';
 import { GrokAdapter } from '../adapters/grok.js';
 import { OpenCodeAdapter } from '../adapters/opencode.js';
-import { ensureDirectories, type AppConfig } from '../config.js';
+import { ensureDirectories, isBackendDisabled, reloadRuntimePolicy, type AppConfig } from '../config.js';
 import { NativeLedger } from '../ledger.js';
 import { AgentDelegationService, handleMcpHttpRequest } from '../mcp/server.js';
 import { killAllTrackedChildren } from '../runtime/process.js';
@@ -43,18 +43,45 @@ export function createGatewayRuntime(cfg: AppConfig): GatewayRuntime {
   const opencode = new OpenCodeAdapter(cfg, telemetry);
   const grok = new GrokAdapter(cfg, telemetry);
 
+  const isSkippedOrDisabled = (id: 'agy' | 'claude' | 'codex' | 'grok' | 'opencode'): boolean => {
+    if (isBackendDisabled(cfg, id)) return true;
+    if (id === 'agy') return cfg.skipAgy;
+    if (id === 'claude') return cfg.skipClaude;
+    if (id === 'codex') return cfg.skipCodex;
+    if (id === 'grok') return cfg.skipGrok;
+    if (id === 'opencode') return cfg.skipOpencode;
+    return false;
+  };
+
   // P1-8: Single-flight quota refresh shared across HTTP & MCP with allSettled resilience
   let inFlightRefresh: Promise<void> | null = null;
   let lastRefreshAt = 0;
   const refreshQuotas = (): Promise<void> => {
     if (inFlightRefresh) return inFlightRefresh;
-    if (Date.now() - lastRefreshAt < 2_000) return Promise.resolve();
-    inFlightRefresh = Promise.allSettled([
-      codex.refreshMetadata(),
-      agy.refreshMetadata(),
-      opencode.refreshMetadata(),
-      grok.refreshMetadata(),
-    ])
+    reloadRuntimePolicy(cfg);
+    const entries: Array<
+      [
+        'agy' | 'claude' | 'codex' | 'grok' | 'opencode',
+        { getStatus: () => { installed: boolean }; probe: () => Promise<void>; refreshMetadata?: () => Promise<void> },
+      ]
+    > = [
+      ['agy', agy],
+      ['claude', claude],
+      ['codex', codex],
+      ['grok', grok],
+      ['opencode', opencode],
+    ];
+    const needsLazyProbe = entries.some(([id, adapter]) => !isSkippedOrDisabled(id) && !adapter.getStatus().installed);
+    if (!needsLazyProbe && Date.now() - lastRefreshAt < 2_000) return Promise.resolve();
+    const refreshOrProbe = (
+      id: 'agy' | 'claude' | 'codex' | 'grok' | 'opencode',
+      adapter: { getStatus: () => { installed: boolean }; probe: () => Promise<void>; refreshMetadata?: () => Promise<void> },
+    ): Promise<void> => {
+      if (isSkippedOrDisabled(id)) return Promise.resolve();
+      if (!adapter.getStatus().installed) return adapter.probe();
+      return adapter.refreshMetadata ? adapter.refreshMetadata() : Promise.resolve();
+    };
+    inFlightRefresh = Promise.allSettled(entries.map(([id, adapter]) => refreshOrProbe(id, adapter)))
       .then(() => {
         lastRefreshAt = Date.now();
         telemetry.notifyStatusChanged();
@@ -95,7 +122,13 @@ export function createGatewayRuntime(cfg: AppConfig): GatewayRuntime {
     grok,
     agents,
     probeAll: async () => {
-      await Promise.all([codex.probe(), claude.probe(), agy.probe(), opencode.probe(), grok.probe()]);
+      await Promise.all([
+        ...(isSkippedOrDisabled('agy') ? [] : [agy.probe()]),
+        ...(isSkippedOrDisabled('claude') ? [] : [claude.probe()]),
+        ...(isSkippedOrDisabled('codex') ? [] : [codex.probe()]),
+        ...(isSkippedOrDisabled('grok') ? [] : [grok.probe()]),
+        ...(isSkippedOrDisabled('opencode') ? [] : [opencode.probe()]),
+      ]);
     },
     shutdown: () => {
       if (!shutdownPromise) {

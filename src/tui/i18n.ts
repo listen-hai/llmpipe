@@ -25,6 +25,14 @@ export interface TuiStrings {
   noTraffic: (url: string) => string;
   requestDetail: string;
   modelsAccessTitle: string;
+  colProvider: string;
+  colModelApi: string;
+  colAgent: string;
+  colModels: string;
+  modelsDetailHeader: (backend: string, count: number) => string;
+  modelsMoreCount: (n: number) => string;
+  noModelsAvailable: string;
+  workspacesShort: string;
   backendAccessHeader: string;
   workspacesHeader: string;
   advertisedModelsHeader: (n: number) => string;
@@ -33,6 +41,9 @@ export interface TuiStrings {
   yoloLabel: string;
   enabled: string;
   disabled: string;
+  providerDisabled: string;
+  providersAllEnabled: string;
+  providersDisabledSummary: (disabled: string[]) => string;
   noneConfigured: string;
   workspaceTip: string;
   connectionTitle: string;
@@ -66,6 +77,7 @@ export interface TuiStrings {
   manageAutostartUnsupported: string;
   manageItems: {
     autostart: string;
+    providers: string;
     port: string;
     defaultModel: string;
     yolo: string;
@@ -78,6 +90,8 @@ export interface TuiStrings {
     uninstall: string;
   };
   managePrompts: {
+    providers: string;
+    providersHint: string;
     port: string;
     defaultModel: string;
     addWorkspace: string;
@@ -95,6 +109,7 @@ export interface TuiStrings {
     envOverrideWarn: (envName: string) => string;
     autostartEnabled: (startedNow: boolean) => string;
     autostartDisabled: string;
+    providerToggled: (name: string, enabled: boolean) => string;
     portSaved: (port: number) => string;
     invalidPort: string;
     modelSaved: (model: string) => string;
@@ -160,7 +175,15 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
     filterLabel: 'Filter',
     noTraffic: (u) => `No traffic yet. Send requests to ${u}/v1/chat/completions, /v1/responses, or /mcp`,
     requestDetail: 'REQUEST DETAIL',
-    modelsAccessTitle: 'BACKENDS, ACCESS & MODELS',
+    modelsAccessTitle: 'PROVIDERS & MODELS',
+    colProvider: 'PROVIDER',
+    colModelApi: 'MODEL API',
+    colAgent: 'AGENT',
+    colModels: 'MODELS',
+    modelsDetailHeader: (b, n) => `${b} — ${n} model${n === 1 ? '' : 's'}`,
+    modelsMoreCount: (n) => `... (+${n} more)`,
+    noModelsAvailable: 'No models available',
+    workspacesShort: 'Workspaces',
     backendAccessHeader: 'Backend Access',
     workspacesHeader: 'Allowed Agent Workspaces',
     advertisedModelsHeader: (n) => `OpenAI Model API Models (${n})`,
@@ -169,6 +192,9 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
     yoloLabel: 'YOLO',
     enabled: 'ENABLED',
     disabled: 'disabled',
+    providerDisabled: 'disabled',
+    providersAllEnabled: 'all 5 enabled',
+    providersDisabledSummary: (d) => `${d.length} disabled (${d.join(', ')})`,
     noneConfigured: '(none — add in [4] Manage or `llmpipe workspace add <dir>`)',
     workspaceTip: 'Hot-manage workspaces anytime: [4] Manage or `llmpipe workspace add <dir>`',
     connectionTitle: 'CONNECTION',
@@ -202,6 +228,7 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
     manageAutostartUnsupported: 'unsupported OS',
     manageItems: {
       autostart: 'Auto-start on login',
+      providers: 'Enable / Disable Providers',
       port: 'Listen Port',
       defaultModel: 'Default Model',
       yolo: 'Allow YOLO permission',
@@ -214,6 +241,8 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       uninstall: 'Uninstall llmpipe Completely',
     },
     managePrompts: {
+      providers: 'Enable or disable providers (hot-applied immediately):',
+      providersHint: '[↑↓] move   [Space / Enter / 1-5] toggle   [Esc] close',
       port: 'Enter new loopback port (1-65535)',
       defaultModel: 'Enter default Model API model (e.g. codex/gpt-6.2-sol or claude/sonnet)',
       addWorkspace: 'Enter workspace directory path (or * for any directory)',
@@ -232,6 +261,7 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       autostartEnabled: (now) =>
         now ? 'Autostart enabled & background service started' : 'Autostart registered (will start on login)',
       autostartDisabled: 'Autostart disabled & service file removed',
+      providerToggled: (name, on) => `Provider "${name}" ${on ? 'enabled' : 'disabled'} (hot-applied)`,
       portSaved: (p) => `Saved port ${p} — select "Restart Gateway" to apply`,
       invalidPort: 'Port must be an integer between 1 and 65535',
       modelSaved: (m) => `Saved default model "${m}" — restart gateway to apply`,
@@ -251,7 +281,7 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
     },
     footerMonitor: '[↑↓/wheel] select  [Enter/click] details  [f] filter  [r] refresh  [c] clear  [l] 中文  [1-4] tabs  [q] quit',
     footerConnect: '[y/click] copy URL  [t/click] copy token  [s] reveal  [l] 中文  [1-4] tabs  [q] quit',
-    footerModels: '[r] refresh  [l] 中文  [1-4] tabs  [q] quit',
+    footerModels: '[↑↓/click] select  [Space] toggle  [r] refresh  [l] 中文  [1-4] tabs  [q] quit',
     footerManage: '[↑↓/wheel] select  [Enter/click] run  [l] 中文  [1-4] tabs  [q] quit',
     toastRefreshing: 'Refreshing quotas & models...',
     toastRefreshed: 'Quotas & models refreshed',
@@ -295,7 +325,15 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
     filterLabel: '筛选',
     noTraffic: (u) => `暂无请求流量。可发送请求至 ${u}/v1/chat/completions、/v1/responses 或 /mcp`,
     requestDetail: '请求详情',
-    modelsAccessTitle: '后端接入能力、工作区与模型',
+    modelsAccessTitle: '后端与模型一览',
+    colProvider: '后端',
+    colModelApi: '模型接口',
+    colAgent: '代理',
+    colModels: '可用模型',
+    modelsDetailHeader: (b, n) => `${b} — 共 ${n} 个模型`,
+    modelsMoreCount: (n) => `...（还有 ${n} 个）`,
+    noModelsAvailable: '暂无可用模型',
+    workspacesShort: '工作区',
     backendAccessHeader: '各后端支持的访问方式',
     workspacesHeader: 'Coding Agent 允许工作区白名单',
     advertisedModelsHeader: (n) => `OpenAI Model API 可用模型 (${n})`,
@@ -304,6 +342,9 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
     yoloLabel: 'YOLO',
     enabled: '已开启',
     disabled: '未开启',
+    providerDisabled: '已禁用',
+    providersAllEnabled: '全部 5 个已启用',
+    providersDisabledSummary: (d) => `已禁用 ${d.length} 个 (${d.join(', ')})`,
     noneConfigured: '(未配置 — 可在 [4] 管理 或 `llmpipe workspace add <目录>` 添加)',
     workspaceTip: '运行期随时热管理白名单：[4] 管理 或 `llmpipe workspace add <目录>`',
     connectionTitle: '连接配置',
@@ -337,6 +378,7 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
     manageAutostartUnsupported: '当前系统不支持',
     manageItems: {
       autostart: '开机自启（后台常驻）',
+      providers: '开关后端 Provider',
       port: '修改监听端口',
       defaultModel: '修改默认模型',
       yolo: '允许 YOLO 权限模式',
@@ -349,6 +391,8 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       uninstall: '彻底卸载 llmpipe',
     },
     managePrompts: {
+      providers: '启用或禁用指定 Provider（修改后立即热生效）：',
+      providersHint: '[↑↓] 移动   [空格 / 回车 / 1-5] 切换开关   [Esc] 关闭',
       port: '输入新的本地监听端口 (1-65535)',
       defaultModel: '输入默认模型（例如 codex/gpt-6.2-sol 或 claude/sonnet）',
       addWorkspace: '输入允许访问的目录路径（或输入 * 允许任意目录）',
@@ -366,6 +410,7 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       envOverrideWarn: (e) => `已保存，但当前环境变量 ${e} 优先级更高`,
       autostartEnabled: (now) => (now ? '开机自启已开启并启动后台服务' : '已注册开机自启（下次登录自动生效）'),
       autostartDisabled: '已关闭开机自启并删除服务文件',
+      providerToggled: (name, on) => `Provider "${name}" 已${on ? '启用' : '禁用'}（立即热生效）`,
       portSaved: (p) => `端口已保存为 ${p} — 请选择「重启网关」生效`,
       invalidPort: '端口必须是 1 到 65535 之间的整数',
       modelSaved: (m) => `默认模型已保存为 "${m}" — 重启网关后生效`,
@@ -385,7 +430,7 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
     },
     footerMonitor: '[↑↓/滚轮] 选择  [回车/点击] 详情  [f] 筛选  [r] 刷新  [c] 清屏  [l] EN  [1-4] 切换  [q] 退出',
     footerConnect: '[y/点击] 复制地址  [t/点击] 复制Token  [s] 显隐  [l] EN  [1-4] 切换  [q] 退出',
-    footerModels: '[r] 刷新  [l] EN  [1-4] 切换  [q] 退出',
+    footerModels: '[↑↓/点击] 选择  [空格] 开关  [r] 刷新  [l] EN  [1-4] 切换  [q] 退出',
     footerManage: '[↑↓/滚轮] 选择  [回车/点击] 执行  [l] EN  [1-4] 切换  [q] 退出',
     toastRefreshing: '正在刷新配额与模型...',
     toastRefreshed: '配额与模型已刷新',

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { z } from 'zod';
+import { BACKEND_IDS, type BackendId } from './types.js';
 
 export const VERSION = '1.0.0';
 
@@ -12,6 +13,7 @@ export const UserConfigSchema = z.object({
   defaultModel: z.string().trim().min(1).optional(),
   allowedWorkspaces: z.array(z.string().trim().min(1)).optional(),
   allowYolo: z.boolean().optional(),
+  disabledBackends: z.array(z.enum(BACKEND_IDS)).optional(),
   mcpServerName: z.string().trim().min(1).max(16).optional(),
   claudeModeAEnabled: z.boolean().optional(),
 });
@@ -51,9 +53,25 @@ export interface AppConfig {
   skipGrok: boolean;
   allowedWorkspaces: string[];
   allowYolo: boolean;
+  disabledBackends: BackendId[];
   allowedWorkspacesFromEnv: boolean;
   allowYoloFromEnv: boolean;
+  disabledBackendsFromEnv: boolean;
   mcpServerName: string;
+}
+
+export function normalizeDisabledBackends(list: readonly string[]): BackendId[] {
+  const valid = new Set<string>(BACKEND_IDS);
+  const out = new Set<BackendId>();
+  for (const item of list) {
+    const lc = item.trim().toLowerCase();
+    if (valid.has(lc)) out.add(lc as BackendId);
+  }
+  return BACKEND_IDS.filter((b) => out.has(b));
+}
+
+export function isBackendDisabled(cfg: AppConfig, backend: BackendId): boolean {
+  return cfg.disabledBackends.includes(backend);
 }
 
 export function expandHome(raw: string, userHome = os.homedir()): string {
@@ -176,6 +194,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const allowYoloFromEnv = envYolo !== undefined;
   const allowYolo = allowYoloFromEnv ? envYolo : (saved.allowYolo ?? false);
 
+  const disabledBackendsFromEnv = env.LLMPIPE_DISABLED_BACKENDS !== undefined;
+  const disabledBackends = disabledBackendsFromEnv
+    ? normalizeDisabledBackends(env.LLMPIPE_DISABLED_BACKENDS!.split(','))
+    : normalizeDisabledBackends(saved.disabledBackends ?? []);
+
   const rawMcpName = (env.LLMPIPE_MCP_SERVER_NAME?.trim() || saved.mcpServerName || 'llmpipe').replace(
     /[^A-Za-z0-9_-]/g,
     '_',
@@ -218,30 +241,33 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     skipGrok: parseBoolOptional(env.LLMPIPE_SKIP_GROK) ?? false,
     allowedWorkspaces,
     allowYolo,
+    disabledBackends,
     allowedWorkspacesFromEnv,
     allowYoloFromEnv,
+    disabledBackendsFromEnv,
     mcpServerName,
   };
 }
 
-const configMtimeCache = new WeakMap<AppConfig, number>();
+const configStatCache = new WeakMap<AppConfig, string>();
 
 /**
- * Hot-reload runtime Mode B policy (`allowedWorkspaces`, `allowYolo`) from `~/.llmpipe/config.json`
- * when modified on disk (e.g. via `llmpipe workspace add`), without restarting the gateway.
+ * Hot-reload runtime policy (`allowedWorkspaces`, `allowYolo`, `disabledBackends`) from `~/.llmpipe/config.json`
+ * when modified on disk (e.g. via `llmpipe workspace` / `llmpipe provider`), without restarting the gateway.
  * Env overrides remain sticky; malformed edits fail-closed (keeping last known-good policy).
  */
 export function reloadRuntimePolicy(cfg: AppConfig): boolean {
-  if (cfg.allowedWorkspacesFromEnv && cfg.allowYoloFromEnv) return false;
+  if (cfg.allowedWorkspacesFromEnv && cfg.allowYoloFromEnv && cfg.disabledBackendsFromEnv) return false;
 
-  let mtimeMs = -1;
+  let statKey = 'missing';
   try {
-    mtimeMs = fs.statSync(cfg.configPath).mtimeMs;
+    const st = fs.statSync(cfg.configPath);
+    statKey = `${st.mtimeMs}:${st.ino}:${st.size}`;
   } catch {
-    mtimeMs = -1;
+    statKey = 'missing';
   }
-  const prevMtime = configMtimeCache.get(cfg);
-  if (prevMtime !== undefined && prevMtime === mtimeMs) return false;
+  const prevKey = configStatCache.get(cfg);
+  if (prevKey !== undefined && prevKey === statKey) return false;
 
   let loaded: { config: UserConfig; exists: boolean };
   try {
@@ -253,7 +279,7 @@ export function reloadRuntimePolicy(cfg: AppConfig): boolean {
     return false;
   }
 
-  configMtimeCache.set(cfg, mtimeMs);
+  configStatCache.set(cfg, statKey);
 
   let changed = false;
   cfg.hasConfigFile = loaded.exists;
@@ -272,6 +298,13 @@ export function reloadRuntimePolicy(cfg: AppConfig): boolean {
     const nextYolo = loaded.config.allowYolo ?? false;
     if (nextYolo !== cfg.allowYolo) {
       cfg.allowYolo = nextYolo;
+      changed = true;
+    }
+  }
+  if (!cfg.disabledBackendsFromEnv) {
+    const nextDisabled = normalizeDisabledBackends(loaded.config.disabledBackends ?? []);
+    if (JSON.stringify(nextDisabled) !== JSON.stringify(cfg.disabledBackends)) {
+      cfg.disabledBackends = nextDisabled;
       changed = true;
     }
   }

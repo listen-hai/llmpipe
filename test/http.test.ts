@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { loadConfig } from '../src/config.js';
+import { loadConfig, saveUserConfig } from '../src/config.js';
 import { createGatewayRuntime } from '../src/http/server.js';
 import { GatewayError, type ModelTurnEvent } from '../src/types.js';
 
@@ -221,6 +221,114 @@ describe('HTTP gateway security, CSRF, fallback, and admin routes', () => {
       expect(r2.headers.get('x-llmpipe-backend')).toBe('codex');
       expect(r2.headers.get('x-llmpipe-model')).toBe('gpt-6.2-sol');
       expect(codexSeenModels).toEqual(['gpt-6.2-sol', 'gpt-6.2-sol']);
+
+      await rt.shutdown();
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces disabledBackends hot-reload across Model API, Responses API, Coding Agent, /v1/models, and /status', async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'llmpipe-disable-test-'));
+    try {
+      saveUserConfig(tmpHome, {
+        allowedWorkspaces: [tmpHome],
+        disabledBackends: ['codex'],
+      });
+      const cfg = loadConfig({
+        HOME: os.homedir(),
+        LLMPIPE_HOME: tmpHome,
+        LLMPIPE_SKIP_CLAUDE: '1',
+        LLMPIPE_SKIP_CODEX: '1',
+        LLMPIPE_SKIP_AGY: '1',
+        LLMPIPE_SKIP_OPENCODE: '1',
+        LLMPIPE_SKIP_GROK: '1',
+      });
+      const rt = createGatewayRuntime(cfg);
+
+      // Stub models & runModelTurn on codex and claude
+      rt.codex.getModels = () => [
+        { id: 'codex/gpt-6.2-sol', backend: 'codex', rawModel: 'gpt-6.2-sol', ownedBy: 'openai', modes: ['model', 'agent'] },
+      ];
+      rt.claude.getModels = () => [
+        { id: 'claude/sonnet', backend: 'claude', rawModel: 'sonnet', ownedBy: 'anthropic', modes: ['model', 'agent'] },
+      ];
+      rt.codex.runModelTurn = async (_m, _req, onEvent: (ev: ModelTurnEvent) => void) => {
+        onEvent({ type: 'meta', sessionMode: 'live' });
+        onEvent({ type: 'text_delta', text: 'codex-ok' });
+        onEvent({ type: 'done', finishReason: 'stop' });
+        return { sessionMode: 'live' };
+      };
+
+      // 1. /v1/models hides disabled codex, keeps claude
+      const models1 = await rt.app.request('/v1/models', { headers: { host: '127.0.0.1:42069' } });
+      expect(models1.status).toBe(200);
+      const models1Json = (await models1.json()) as { data: Array<{ id: string }> };
+      expect(models1Json.data.map((m) => m.id)).toEqual(['claude/sonnet']);
+
+      // 2. /status reports codex disabled: true and disabled_backends: ['codex']
+      const st1 = await rt.app.request('/status', { headers: { host: '127.0.0.1:42069' } });
+      const st1Json = (await st1.json()) as {
+        disabled_backends: string[];
+        backends: { codex: { disabled?: boolean; modeAEnabled: boolean; modeBEnabled: boolean } };
+      };
+      expect(st1Json.disabled_backends).toEqual(['codex']);
+      expect(st1Json.backends.codex.disabled).toBe(true);
+      expect(st1Json.backends.codex.modeAEnabled).toBe(false);
+      expect(st1Json.backends.codex.modeBEnabled).toBe(false);
+
+      // 3. /v1/chat/completions rejects codex with 403 backend_disabled
+      const chatDenied = await rt.app.request('/v1/chat/completions', {
+        method: 'POST',
+        headers: { host: '127.0.0.1:42069', 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'codex/gpt-6.2-sol', messages: [{ role: 'user', content: 'hi' }] }),
+      });
+      expect(chatDenied.status).toBe(403);
+      const chatDeniedJson = (await chatDenied.json()) as { error: { code: string } };
+      expect(chatDeniedJson.error.code).toBe('backend_disabled');
+
+      // 4. /v1/responses rejects codex with 403 backend_disabled
+      const respDenied = await rt.app.request('/v1/responses', {
+        method: 'POST',
+        headers: { host: '127.0.0.1:42069', 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'codex/gpt-6.2-sol', input: 'hi' }),
+      });
+      expect(respDenied.status).toBe(403);
+      const respDeniedJson = (await respDenied.json()) as { error: { code: string } };
+      expect(respDeniedJson.error.code).toBe('backend_disabled');
+
+      // 5. /v1/agents/run rejects codex with 403 backend_disabled
+      const agentDenied = await rt.app.request('/v1/agents/run', {
+        method: 'POST',
+        headers: {
+          host: '127.0.0.1:42069',
+          'content-type': 'application/json',
+          authorization: `Bearer ${cfg.agentToken}`,
+        },
+        body: JSON.stringify({ backend: 'codex', cwd: tmpHome, prompt: 'hi' }),
+      });
+      expect(agentDenied.status).toBe(403);
+      const agentDeniedJson = (await agentDenied.json()) as { error: { code: string } };
+      expect(agentDeniedJson.error.code).toBe('backend_disabled');
+
+      // 6. Hot re-enable via config.json -> works immediately without restart
+      saveUserConfig(tmpHome, {
+        allowedWorkspaces: [tmpHome],
+        disabledBackends: [],
+      });
+
+      const models2 = await rt.app.request('/v1/models', { headers: { host: '127.0.0.1:42069' } });
+      const models2Json = (await models2.json()) as { data: Array<{ id: string }> };
+      expect(models2Json.data.map((m) => m.id)).toEqual(['claude/sonnet', 'codex/gpt-6.2-sol']);
+
+      const chatOk = await rt.app.request('/v1/chat/completions', {
+        method: 'POST',
+        headers: { host: '127.0.0.1:42069', 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'codex/gpt-6.2-sol', messages: [{ role: 'user', content: 'hi' }] }),
+      });
+      expect(chatOk.status).toBe(200);
+      const chatOkJson = (await chatOk.json()) as { choices: Array<{ message: { content: string } }> };
+      expect(chatOkJson.choices[0]?.message.content).toBe('codex-ok');
 
       await rt.shutdown();
     } finally {

@@ -10,11 +10,13 @@ export interface GatewayStatusSnapshot {
   default_model: string;
   allowed_workspaces: string[];
   allow_yolo: boolean;
+  disabled_backends?: BackendId[];
   mcp_tool_prefix: string;
   agent_auth_required: boolean;
   summary: TelemetrySummary;
   quotas: Record<BackendId, NormalizedBackendQuota>;
   backends: Record<BackendId, BackendStatus>;
+  backend_models?: Partial<Record<BackendId, string[]>>;
 }
 
 export interface AdvertisedModel {
@@ -55,10 +57,12 @@ export async function clearGatewayLogs(baseUrl: string, token?: string | null): 
 
 export interface StatusUpdatePayload {
   backends: Record<BackendId, BackendStatus>;
+  backend_models?: Partial<Record<BackendId, string[]>>;
   quotas: Record<BackendId, NormalizedBackendQuota>;
   summary: TelemetrySummary;
   allowed_workspaces?: string[];
   allow_yolo?: boolean;
+  disabled_backends?: BackendId[];
 }
 
 const ALL_BACKENDS: BackendId[] = [...BACKEND_IDS];
@@ -161,12 +165,18 @@ export function startEventStream(
             } else if (ev === 'quota' || ev === 'status') {
               handlers.onQuotaOrStatus({
                 backends: fillMissingBackends(payload.backends as Partial<Record<BackendId, BackendStatus>>),
+                ...(payload.backend_models && typeof payload.backend_models === 'object'
+                  ? { backend_models: payload.backend_models as Partial<Record<BackendId, string[]>> }
+                  : {}),
                 quotas: fillMissingQuotas(payload.quotas as Partial<Record<BackendId, NormalizedBackendQuota>>),
                 summary: payload.summary as TelemetrySummary,
                 ...(Array.isArray(payload.allowed_workspaces)
                   ? { allowed_workspaces: payload.allowed_workspaces as string[] }
                   : {}),
                 ...(typeof payload.allow_yolo === 'boolean' ? { allow_yolo: payload.allow_yolo } : {}),
+                ...(Array.isArray(payload.disabled_backends)
+                  ? { disabled_backends: payload.disabled_backends as BackendId[] }
+                  : {}),
               });
             }
           } catch {

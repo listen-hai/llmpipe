@@ -3,7 +3,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline/promises';
-import { expandHome, loadConfig, loadUserConfig, saveUserConfig, VERSION } from './config.js';
+import {
+  expandHome,
+  isBackendDisabled,
+  loadConfig,
+  loadUserConfig,
+  normalizeDisabledBackends,
+  saveUserConfig,
+  VERSION,
+} from './config.js';
 import { createGatewayRuntime, startGatewayServer } from './http/server.js';
 import {
   canonicalWorkspacePath,
@@ -16,7 +24,7 @@ import {
   performSelfUpdate,
   restartAutostartService,
 } from './runtime/service.js';
-import { BACKEND_IDS } from './types.js';
+import { BACKEND_IDS, type BackendId } from './types.js';
 
 function printHelp(): void {
   console.log(`llmpipe v${VERSION} — Local SDK & ACP Gateway
@@ -27,6 +35,7 @@ Usage:
   llmpipe autostart <on|off|status|restart>  Manage login auto-start (launchd / systemd --user)
   llmpipe update [--check]          Check or update llmpipe to latest main (safe on dirty repos)
   llmpipe init                      Interactive setup (writes ~/.llmpipe/config.json)
+  llmpipe provider ...              Hot-toggle providers (list | disable <name...> | enable <name...|all>)
   llmpipe workspace ...             Hot-manage Coding Agent workspaces (list | add <dir|*> | remove <dir|*> | clear)
   llmpipe status [--json]           Show gateway status, run mode, autostart, quotas & traffic summary
   llmpipe quotas                    Query normalized quotas & estimated spend across backends
@@ -41,6 +50,7 @@ Key Environment Variables (override ~/.llmpipe/config.json):
   LLMPIPE_LANG=en|zh                      TUI display language (auto-detected from LANG)
   LLMPIPE_TOKEN=<secret>                  Optional Bearer auth token for all endpoints
   LLMPIPE_MODEL=codex/gpt-6.2-sol         Default Model API model
+  LLMPIPE_DISABLED_BACKENDS=codex,grok    Comma-separated list of providers to disable
   LLMPIPE_ALLOWED_WORKSPACES=/path1,...   Allowlisted roots for Coding Agent (or "*" for any directory)
   LLMPIPE_ALLOW_YOLO=1                    Opt-in to enable Coding Agent permission_mode="yolo"
   LLMPIPE_MCP_SERVER_NAME=llmpipe         Internal MCP tool prefix for Claude Model API (default: llmpipe)
@@ -330,6 +340,95 @@ function runWorkspaceCommand(subArgs: string[]): void {
   throw new Error(`Unknown workspace action "${action}" (expected: list, add, remove, clear)`);
 }
 
+async function runProviderCommand(subArgs: string[]): Promise<void> {
+  const cfg = loadConfig();
+  const action = (subArgs[0] || 'list').toLowerCase();
+  const { config: existing } = loadUserConfig(cfg.home);
+  const savedDisabled = normalizeDisabledBackends(existing.disabledBackends ?? []);
+  const validSet = new Set<string>(BACKEND_IDS);
+
+  const printReloadNote = () => {
+    if (cfg.disabledBackendsFromEnv) {
+      console.log('Note: LLMPIPE_DISABLED_BACKENDS is currently set in env and overrides config.json.');
+    } else {
+      console.log('Takes effect immediately on running gateways (no restart needed).');
+    }
+  };
+
+  const notifyRunningGateway = async (refresh: boolean): Promise<void> => {
+    try {
+      const headers: Record<string, string> = {};
+      if (cfg.token) headers.authorization = `Bearer ${cfg.token}`;
+      const url = `http://${cfg.host}:${cfg.port}${refresh ? '/status/refresh' : '/status'}`;
+      await fetch(url, {
+        method: refresh ? 'POST' : 'GET',
+        headers,
+        signal: AbortSignal.timeout(refresh ? 3_500 : 1_500),
+      });
+    } catch {
+      // Gateway may not be running; config.json is already saved.
+    }
+  };
+
+  if (action === 'list' || action === 'ls') {
+    const activeDisabled = new Set(cfg.disabledBackends);
+    if (cfg.disabledBackendsFromEnv) {
+      console.log('Active provider status (overridden by LLMPIPE_DISABLED_BACKENDS env):');
+    } else {
+      console.log(`Providers (${cfg.configPath}):`);
+    }
+    for (const id of BACKEND_IDS) {
+      const off = activeDisabled.has(id);
+      console.log(`  ${off ? '⊘' : '✓'} ${id.padEnd(9)} ${off ? 'disabled' : 'enabled'}`);
+    }
+    return;
+  }
+
+  if (action === 'disable' || action === 'off') {
+    const rawTargets = subArgs.slice(1).map((s) => s.trim().toLowerCase()).filter(Boolean);
+    if (rawTargets.length === 0) {
+      throw new Error(`Usage: llmpipe provider disable <${BACKEND_IDS.join('|')}> [...]`);
+    }
+    for (const name of rawTargets) {
+      if (!validSet.has(name)) {
+        throw new Error(`Unknown provider "${name}" (valid: ${BACKEND_IDS.join(', ')})`);
+      }
+    }
+    const next = normalizeDisabledBackends([...savedDisabled, ...rawTargets]);
+    saveUserConfig(cfg.home, { ...existing, disabledBackends: next });
+    await notifyRunningGateway(false);
+    console.log(`✓ Disabled provider(s): ${rawTargets.join(', ')}`);
+    printReloadNote();
+    return;
+  }
+
+  if (action === 'enable' || action === 'on') {
+    const rawTargets = subArgs.slice(1).map((s) => s.trim().toLowerCase()).filter(Boolean);
+    if (rawTargets.length === 0) {
+      throw new Error(`Usage: llmpipe provider enable <${BACKEND_IDS.join('|')}|all> [...]`);
+    }
+    let next: BackendId[];
+    if (rawTargets.includes('all')) {
+      next = [];
+    } else {
+      for (const name of rawTargets) {
+        if (!validSet.has(name)) {
+          throw new Error(`Unknown provider "${name}" (valid: ${BACKEND_IDS.join(', ')}, or "all")`);
+        }
+      }
+      const removeSet = new Set(rawTargets);
+      next = savedDisabled.filter((b) => !removeSet.has(b));
+    }
+    saveUserConfig(cfg.home, { ...existing, disabledBackends: next });
+    await notifyRunningGateway(true);
+    console.log(`✓ Enabled provider(s): ${rawTargets.includes('all') ? 'all' : rawTargets.join(', ')}`);
+    printReloadNote();
+    return;
+  }
+
+  throw new Error(`Unknown provider action "${action}" (expected: list, disable, enable)`);
+}
+
 function formatUptimeSec(sec: number): string {
   const h = Math.floor(sec / 3600);
   const m = Math.floor((sec % 3600) / 60);
@@ -425,6 +524,7 @@ async function runStatusCommand(subArgs: string[]): Promise<void> {
         ? '<$0.01'
         : `~$${(summary.totalEstimatedCostUsd || 0).toFixed(2)}`;
     const ws = (gateway.allowed_workspaces as string[]) ?? [];
+    const disabledList = (gateway.disabled_backends as string[]) ?? [];
 
     console.log(`Gateway:    ● running — ${url} (up ${formatUptimeSec(summary.uptimeSec)})`);
     console.log(`Run mode:   ${modeDesc}${pidStr}`);
@@ -441,7 +541,7 @@ async function runStatusCommand(subArgs: string[]): Promise<void> {
     console.log(
       `Config:     default=${String(gateway.default_model)} · yolo=${gateway.allow_yolo ? 'ON' : 'off'} · workspaces=${
         ws.length > 0 ? ws.join(', ') : '(none)'
-      }`,
+      }${disabledList.length > 0 ? ` · disabled=${disabledList.join(',')}` : ''}`,
     );
     console.log(
       `Traffic:    ${summary.totalRequests} req (${summary.inFlightRequests} active, ${summary.errorRequests} err, ${hitRate}% live) · in:${formatCompactTokens(summary.totalPromptTokens)} out:${formatCompactTokens(summary.totalCompletionTokens)} · ${costStr} est.`,
@@ -449,7 +549,15 @@ async function runStatusCommand(subArgs: string[]): Promise<void> {
 
     const backends = gateway.backends as Record<
       string,
-      { installed: boolean; loggedIn: boolean; modeAEnabled: boolean; modeBEnabled: boolean; modelsCount: number; note?: string }
+      {
+        installed: boolean;
+        loggedIn: boolean;
+        disabled?: boolean;
+        modeAEnabled: boolean;
+        modeBEnabled: boolean;
+        modelsCount: number;
+        note?: string;
+      }
     >;
     const quotas = gateway.quotas as Record<
       string,
@@ -460,6 +568,10 @@ async function runStatusCommand(subArgs: string[]): Promise<void> {
     for (const name of BACKEND_IDS) {
       const b = backends[name];
       if (!b) continue;
+      if (b.disabled) {
+        console.log(`  ⊘ ${name.padEnd(8)}  disabled   disabled by config (re-enable: \`llmpipe provider enable ${name}\`)`);
+        continue;
+      }
       const dot = !b.installed ? '✕' : b.loggedIn ? '●' : '○';
       const access =
         b.modeAEnabled && b.modeBEnabled
@@ -501,7 +613,7 @@ async function runStatusCommand(subArgs: string[]): Promise<void> {
     console.log(
       `Config:     default=${cfg.defaultModel} · yolo=${cfg.allowYolo ? 'ON' : 'off'} · workspaces=${
         cfg.allowedWorkspaces.length > 0 ? cfg.allowedWorkspaces.join(', ') : '(none)'
-      }`,
+      }${cfg.disabledBackends.length > 0 ? ` · disabled=${cfg.disabledBackends.join(',')}` : ''}`,
     );
     console.log(`Data dir:   ${cfg.home}`);
     console.log('\nStart with `llmpipe serve --tui` (foreground) or `llmpipe autostart on` (background).\n');
@@ -547,6 +659,11 @@ async function main(): Promise<void> {
 
   if (cmd === 'workspace' || cmd === 'workspaces') {
     runWorkspaceCommand(args.slice(1));
+    return;
+  }
+
+  if (cmd === 'provider' || cmd === 'providers') {
+    await runProviderCommand(args.slice(1));
     return;
   }
 
@@ -649,8 +766,10 @@ async function main(): Promise<void> {
       active.runtime.grok.getStatus(),
       active.runtime.opencode.getStatus(),
     ]) {
-      const access =
-        st.modeAEnabled && st.modeBEnabled
+      const disabled = isBackendDisabled(cfg, st.backend);
+      const access = disabled
+        ? 'disabled'
+        : st.modeAEnabled && st.modeBEnabled
           ? 'api+agent'
           : st.modeBEnabled
             ? 'agent-only'

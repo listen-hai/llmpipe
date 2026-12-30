@@ -3,7 +3,9 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, render, Text, useApp, useInput, useWindowSize } from 'ink';
 import { expandHome, loadConfig, loadUserConfig, normalizeDisabledBackends, VERSION } from '../config.js';
 import { parseBackendModel } from '../routing.js';
+import { killAllTrackedChildren } from '../runtime/process.js';
 import {
+  BACKEND_CLI_SPECS,
   canonicalWorkspacePath,
   detectInstallMethod,
   disableAutostart,
@@ -14,6 +16,7 @@ import {
   restartAutostartService,
   rotateAgentToken,
   updateGatewaySettings,
+  upgradeBackendCli,
   type AutostartStatus,
 } from '../runtime/service.js';
 import type { NormalizedBackendQuota, NormalizedQuotaWindow, RequestLogEntry } from '../runtime/telemetry.js';
@@ -76,12 +79,14 @@ type ManageActionId =
   | 'clearWorkspaces'
   | 'rotateToken'
   | 'update'
+  | 'upgradeCli'
   | 'restart'
   | 'reset'
   | 'uninstall';
 
 type ActiveDialog =
   | { kind: 'providers'; cursor: number }
+  | { kind: 'upgrade-cli'; cursor: number }
   | { kind: 'input'; action: 'port' | 'defaultModel' | 'addWorkspace'; prompt: string; value: string }
   | {
       kind: 'confirm';
@@ -102,6 +107,7 @@ const MANAGE_ACTIONS: ManageActionId[] = [
   'clearWorkspaces',
   'rotateToken',
   'update',
+  'upgradeCli',
   'restart',
   'reset',
   'uninstall',
@@ -408,6 +414,9 @@ function GatewayDashboard({
   const [dialog, setDialog] = useState<ActiveDialog | null>(null);
   const [busyRestart, setBusyRestart] = useState(false);
   const [busyUpdate, setBusyUpdate] = useState(false);
+  const [busyCliUpgrade, setBusyCliUpgrade] = useState<BackendId | null>(null);
+  const [cliUpgradeNote, setCliUpgradeNote] = useState<{ text: string; isError: boolean } | null>(null);
+  const [cliVersionOverrides, setCliVersionOverrides] = useState<Partial<Record<BackendId, string>>>({});
   const [updateStatusNote, setUpdateStatusNote] = useState<{ text: string; isError: boolean } | null>(null);
   const installInfo = useMemo(() => detectInstallMethod(homeDir), [homeDir]);
 
@@ -646,8 +655,23 @@ function GatewayDashboard({
       return;
     }
     if (action === 'update') {
-      if (busyUpdate) return;
+      if (busyUpdate) {
+        showToast(t.manageMessages.updating);
+        return;
+      }
+      if (busyCliUpgrade) {
+        showToast(t.manageMessages.upgradingCli(busyCliUpgrade, BACKEND_CLI_SPECS[busyCliUpgrade].displayCommand));
+        return;
+      }
       setDialog({ kind: 'confirm', action: 'update', prompt: t.managePrompts.confirmUpdate });
+      return;
+    }
+    if (action === 'upgradeCli') {
+      if (busyUpdate) {
+        showToast(t.manageMessages.updating);
+        return;
+      }
+      setDialog({ kind: 'upgrade-cli', cursor: 0 });
       return;
     }
     if (action === 'restart') {
@@ -655,20 +679,32 @@ function GatewayDashboard({
         showToast(t.manageMessages.updating);
         return;
       }
+      if (busyCliUpgrade) {
+        showToast(t.manageMessages.upgradingCli(busyCliUpgrade, BACKEND_CLI_SPECS[busyCliUpgrade].displayCommand));
+        return;
+      }
       handleRestartGateway();
       return;
     }
     if (action === 'reset') {
-      if (busyUpdate) {
-        showToast(t.manageMessages.updating);
+      if (busyUpdate || busyCliUpgrade) {
+        showToast(
+          busyCliUpgrade
+            ? t.manageMessages.upgradingCli(busyCliUpgrade, BACKEND_CLI_SPECS[busyCliUpgrade].displayCommand)
+            : t.manageMessages.updating,
+        );
         return;
       }
       setDialog({ kind: 'confirm', action: 'reset', prompt: t.managePrompts.confirmReset });
       return;
     }
     if (action === 'uninstall') {
-      if (busyUpdate) {
-        showToast(t.manageMessages.updating);
+      if (busyUpdate || busyCliUpgrade) {
+        showToast(
+          busyCliUpgrade
+            ? t.manageMessages.upgradingCli(busyCliUpgrade, BACKEND_CLI_SPECS[busyCliUpgrade].displayCommand)
+            : t.manageMessages.updating,
+        );
         return;
       }
       setDialog({
@@ -867,14 +903,99 @@ function GatewayDashboard({
     }
   };
 
+  const runSingleCliUpgrade = (target: BackendId) => {
+    if (busyUpdate) {
+      showToast(t.manageMessages.updating);
+      return;
+    }
+    if (busyCliUpgrade) {
+      showToast(t.manageMessages.upgradingCli(busyCliUpgrade, BACKEND_CLI_SPECS[busyCliUpgrade].displayCommand));
+      return;
+    }
+    const spec = BACKEND_CLI_SPECS[target];
+    setBusyCliUpgrade(target);
+    const busyMsg = t.manageMessages.upgradingCli(target, spec.displayCommand);
+    setCliUpgradeNote({ text: busyMsg, isError: false });
+    showToast(busyMsg);
+    void (async () => {
+      try {
+        const localCfg = loadConfig();
+        const res = await upgradeBackendCli(target, localCfg);
+        if (res.currentVersion) {
+          setCliVersionOverrides((prev) => ({ ...prev, [target]: res.currentVersion! }));
+        }
+        const singleLine = (
+          res.status === 'upgraded'
+            ? `${res.message} — restart gateway to switch running daemons`
+            : res.message
+        )
+          .replace(/\s+/g, ' ')
+          .trim();
+        setCliUpgradeNote({ text: singleLine, isError: false });
+        showToast(singleLine);
+        if (res.status === 'upgraded') {
+          void triggerQuotaRefresh(baseUrl, token).catch(() => {});
+        }
+      } catch (err) {
+        const msg = (err instanceof Error ? err.message : String(err)).replace(/\s+/g, ' ').trim();
+        const formatted = t.manageMessages.upgradeCliFailed(target, msg);
+        setCliUpgradeNote({ text: formatted, isError: true });
+        showToast(formatted);
+      } finally {
+        setBusyCliUpgrade(null);
+      }
+    })();
+  };
+
   useInput((input, key) => {
     if (key.ctrl && input === 'c') {
+      if (busyCliUpgrade) {
+        killAllTrackedChildren();
+      }
       exit();
       return;
     }
 
     // Active dialog captures all keys exclusively
     if (dialog) {
+      if (dialog.kind === 'upgrade-cli') {
+        if (key.escape || input === 'q') {
+          if (busyCliUpgrade) {
+            showToast(t.manageMessages.upgradingCli(busyCliUpgrade, BACKEND_CLI_SPECS[busyCliUpgrade].displayCommand));
+            return;
+          }
+          setDialog(null);
+          return;
+        }
+        if (key.upArrow || input === 'k') {
+          setDialog((prev) =>
+            prev && prev.kind === 'upgrade-cli' ? { ...prev, cursor: Math.max(0, prev.cursor - 1) } : prev,
+          );
+          return;
+        }
+        if (key.downArrow || input === 'j') {
+          setDialog((prev) =>
+            prev && prev.kind === 'upgrade-cli'
+              ? { ...prev, cursor: Math.min(BACKENDS.length - 1, prev.cursor + 1) }
+              : prev,
+          );
+          return;
+        }
+        if (key.return) {
+          const target = BACKENDS[dialog.cursor];
+          if (target) runSingleCliUpgrade(target);
+          return;
+        }
+        if (/^[1-9]$/.test(input)) {
+          const idx = Number.parseInt(input, 10) - 1;
+          const target = BACKENDS[idx];
+          if (target) {
+            setDialog({ kind: 'upgrade-cli', cursor: idx });
+            runSingleCliUpgrade(target);
+          }
+        }
+        return;
+      }
       if (dialog.kind === 'providers') {
         if (key.escape || input === 'q') {
           setDialog(null);
@@ -949,6 +1070,10 @@ function GatewayDashboard({
     if (input === 'q') {
       if (busyUpdate) {
         showToast(t.manageMessages.updating);
+        return;
+      }
+      if (busyCliUpgrade) {
+        showToast(t.manageMessages.upgradingCli(busyCliUpgrade, BACKEND_CLI_SPECS[busyCliUpgrade].displayCommand));
         return;
       }
       exit();
@@ -1130,8 +1255,8 @@ function GatewayDashboard({
     }
 
     if (tab === 'manage') {
-      if (rows < 23) return;
-      // Manage box: row 4 border, row 5 title, row 6 subtitle, row 7 spacer, rows 8..19 items
+      if (rows < 24) return;
+      // Manage box: row 4 border, row 5 title, row 6 subtitle, row 7 spacer, rows 8..20 items
       const itemOffset = ev.row - 8;
       if (itemOffset >= 0 && itemOffset < MANAGE_ACTIONS.length) {
         setManageIdx(itemOffset);
@@ -1268,6 +1393,14 @@ function GatewayDashboard({
       color: busyUpdate ? 'yellow' : updateStatusNote?.isError ? 'red' : 'green',
     },
     {
+      id: 'upgradeCli',
+      label: t.manageItems.upgradeCli,
+      value: busyCliUpgrade
+        ? t.manageMessages.upgradingCli(busyCliUpgrade, BACKEND_CLI_SPECS[busyCliUpgrade].displayCommand)
+        : cliUpgradeNote?.text || BACKENDS.join(' · '),
+      color: busyCliUpgrade ? 'yellow' : cliUpgradeNote?.isError ? 'red' : 'cyan',
+    },
+    {
       id: 'restart',
       label: t.manageItems.restart,
       value: ownsServer ? t.embedded : autostart.installed ? autostart.label : 'manual',
@@ -1342,7 +1475,43 @@ function GatewayDashboard({
             {t.manageSubtitle}
           </Text>
           {dialog ? (
-            dialog.kind === 'providers' ? (
+            dialog.kind === 'upgrade-cli' ? (
+              <Box marginTop={1} flexDirection="column" borderStyle="round" borderColor="cyan" paddingX={1}>
+                <Text bold color="cyan">
+                  {t.managePrompts.upgradeCli}
+                </Text>
+                {BACKENDS.map((b, idx) => {
+                  const sel = idx === dialog.cursor;
+                  const st = snapshot?.backends[b];
+                  const ver = cliVersionOverrides[b] ?? st?.version ?? (st?.installed === false ? t.statusMissing : '-');
+                  const spec = BACKEND_CLI_SPECS[b];
+                  const isRunning = busyCliUpgrade === b;
+                  return (
+                    <Text key={b} wrap="truncate-end">
+                      <Text color={sel ? 'cyan' : undefined} bold={sel}>
+                        {sel ? '▸ ' : '  '}
+                        {idx + 1}.{' '}
+                      </Text>
+                      <Text bold={sel} color={isRunning ? 'yellow' : sel ? 'cyan' : undefined}>
+                        {b.padEnd(9)}
+                      </Text>
+                      <Text dimColor>{String(ver).slice(0, 26).padEnd(27)} </Text>
+                      <Text color={isRunning ? 'yellow' : 'green'}>
+                        {isRunning ? 'upgrading...' : spec.displayCommand}
+                      </Text>
+                    </Text>
+                  );
+                })}
+                {cliUpgradeNote ? (
+                  <Box marginTop={1}>
+                    <Text color={cliUpgradeNote.isError ? 'red' : 'green'} wrap="truncate-end">
+                      {cliUpgradeNote.text}
+                    </Text>
+                  </Box>
+                ) : null}
+                <Text dimColor>{t.managePrompts.upgradeCliHint}</Text>
+              </Box>
+            ) : dialog.kind === 'providers' ? (
               <Box marginTop={1} flexDirection="column" borderStyle="round" borderColor="cyan" paddingX={1}>
                 <Text bold color="cyan">
                   {t.managePrompts.providers}
@@ -1564,8 +1733,14 @@ function GatewayDashboard({
           const selectedSt = snapshot.backends[selectedBackend];
           const selectedList = getModelsForBackend(selectedBackend);
           const selectedTotal = selectedSt.disabled ? 0 : Math.max(selectedSt.modelsCount, selectedList.length);
+          const selectedBinLine =
+            rows >= 20 && (selectedSt.version || selectedSt.binPath)
+              ? `${selectedSt.version ?? (selectedSt.installed ? 'installed' : t.statusMissing)}${
+                  selectedSt.binPath ? ` · ${selectedSt.binPath}` : ''
+                }`
+              : null;
           const gridCols = columns >= 115 ? 3 : columns >= 76 ? 2 : 1;
-          const availDetailRows = Math.max(2, rows - 17);
+          const availDetailRows = Math.max(2, rows - (selectedBinLine ? 18 : 17));
           const fullCapacity = gridCols * availDetailRows;
           // P2-7: Reserve 1 row for `... (+N more)` whenever models overflow available rows
           const hasOverflow = selectedTotal > fullCapacity;
@@ -1696,6 +1871,14 @@ function GatewayDashboard({
                     </Text>
                   </Text>
                 </Box>
+
+                {selectedBinLine ? (
+                  <Box height={1} overflow="hidden" flexShrink={0}>
+                    <Text dimColor wrap="truncate-end">
+                      {t.cliPathLabel}: {selectedBinLine}
+                    </Text>
+                  </Box>
+                ) : null}
 
                 {selectedSt.disabled ? (
                   <Text dimColor>{t.providerDisabled}</Text>

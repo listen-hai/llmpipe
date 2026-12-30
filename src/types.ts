@@ -100,6 +100,7 @@ export interface BackendStatus {
   backend: BackendId;
   installed: boolean;
   disabled?: boolean;
+  binPath?: string | null;
   version: string | null;
   loggedIn: boolean;
   modeAEnabled: boolean;

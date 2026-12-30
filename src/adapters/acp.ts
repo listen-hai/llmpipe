@@ -232,17 +232,37 @@ export class AcpAdapter {
     return this.installed && !this.profile.skip;
   }
 
+  private resolveBin(): string | null {
+    if (this.profile.bin && fs.existsSync(this.profile.bin)) return this.profile.bin;
+    const fromCfg =
+      this.profile.backend === 'agy'
+        ? this.cfg.agyBin
+        : this.profile.backend === 'grok'
+          ? this.cfg.grokBin
+          : this.profile.backend === 'opencode'
+            ? this.cfg.opencodeBin
+            : null;
+    if (fromCfg && fs.existsSync(fromCfg)) {
+      this.profile.bin = fromCfg;
+      return fromCfg;
+    }
+    return this.profile.bin;
+  }
+
   private buildChildEnv(): NodeJS.ProcessEnv {
     return sanitizeChildEnv(process.env, this.profile.envOverrides?.());
   }
 
   async probe(): Promise<void> {
-    if (this.profile.skip || !this.profile.bin) {
+    const bin = this.resolveBin();
+    if (this.profile.skip || !bin) {
       this.installed = false;
+      this.loggedIn = false;
+      this.cliVersion = null;
       return;
     }
     try {
-      const { stdout } = await execFileAsync(this.profile.bin, this.profile.versionArgs ?? ['--version'], {
+      const { stdout } = await execFileAsync(bin, this.profile.versionArgs ?? ['--version'], {
         timeout: 10_000,
         env: this.buildChildEnv(),
       });
@@ -260,13 +280,15 @@ export class AcpAdapter {
       }
     } catch (err) {
       this.installed = false;
+      this.loggedIn = false;
       console.error(`[${this.profile.backend}] probe failed:`, err instanceof Error ? err.message : err);
     }
   }
 
   async refreshMetadata(): Promise<void> {
-    if (!this.isAvailable || !this.profile.bin || !this.profile.refreshMetadata) return;
-    const res = await this.profile.refreshMetadata(this.profile.bin);
+    const bin = this.resolveBin();
+    if (!this.isAvailable || !bin || !this.profile.refreshMetadata) return;
+    const res = await this.profile.refreshMetadata(bin);
     if (res.models && res.models.length > 0) {
       this.models = res.models;
     }
@@ -331,10 +353,11 @@ export class AcpAdapter {
   }
 
   private async spawnAcp(signal: AbortSignal, rpcTimeoutMs: number): Promise<void> {
-    if (!this.profile.bin) {
+    const bin = this.resolveBin();
+    if (!bin) {
       throw new GatewayError(501, 'backend_unavailable', `${this.profile.backend} binary is not installed`);
     }
-    const child = spawn(this.profile.bin, this.profile.acpArgs, {
+    const child = spawn(bin, this.profile.acpArgs, {
       cwd: this.cfg.emptyCwd,
       env: this.buildChildEnv(),
       stdio: ['pipe', 'pipe', 'pipe'],

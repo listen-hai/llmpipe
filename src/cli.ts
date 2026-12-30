@@ -20,9 +20,11 @@ import {
   enableAutostart,
   findRunningGatewayProcesses,
   getAutostartStatus,
+  listBackendCliVersions,
   performCleanUninstall,
   performSelfUpdate,
   restartAutostartService,
+  upgradeBackendCli,
 } from './runtime/service.js';
 import { parseBackendModel } from './routing.js';
 import { BACKEND_IDS, type BackendId } from './types.js';
@@ -36,7 +38,7 @@ Usage:
   llmpipe autostart <on|off|status|restart>  Manage login auto-start (launchd / systemd --user)
   llmpipe update [--check]          Check or update llmpipe to latest main (safe on dirty repos)
   llmpipe init                      Interactive setup (writes ~/.llmpipe/config.json)
-  llmpipe provider ...              Hot-toggle providers (list | disable <name...> | enable <name...|all>)
+  llmpipe provider ...              Manage providers (list | disable <name...> | enable <name...|all> | versions [--check] | upgrade <name>)
   llmpipe workspace ...             Hot-manage Coding Agent workspaces (list | add <dir|*> | remove <dir|*> | clear)
   llmpipe status [--json]           Show gateway status, run mode, autostart, quotas & traffic summary
   llmpipe quotas                    Query normalized quotas & estimated spend across backends
@@ -457,7 +459,82 @@ async function runProviderCommand(subArgs: string[]): Promise<void> {
     return;
   }
 
-  throw new Error(`Unknown provider action "${action}" (expected: list, disable, enable)`);
+  if (action === 'versions' || action === 'version' || action === 'v') {
+    const rest = subArgs.slice(1);
+    for (const arg of rest) {
+      if (arg !== '--check' && arg !== '--json') {
+        throw new Error(`Unknown argument "${arg}" for \`llmpipe provider versions\` (expected: --check, --json)`);
+      }
+    }
+    const checkLatest = rest.includes('--check');
+    const asJson = rest.includes('--json');
+    const list = await listBackendCliVersions(cfg, { checkLatest });
+    if (asJson) {
+      console.log(JSON.stringify(list, null, 2));
+      return;
+    }
+    const disabledSet = new Set(cfg.disabledBackends);
+    console.log('\nBackend CLI Versions:');
+    for (const item of list) {
+      const isOff = disabledSet.has(item.backend);
+      const dot = isOff ? '⊘' : item.installed ? '✓' : '✕';
+      const ver = !item.installed ? 'not installed' : item.currentVersion || 'unknown';
+      const updateTag = !checkLatest
+        ? ''
+        : item.checkStatus === 'ok'
+          ? item.updateAvailable === true
+            ? `  [update available${item.latestVersion ? `: ${item.latestVersion}` : ''}]`
+            : item.updateAvailable === false
+              ? '  [up to date]'
+              : ''
+          : item.checkStatus === 'failed'
+            ? '  [check failed]'
+            : item.installed
+              ? '  [no --check; run upgrade]'
+              : '';
+      const offTag = isOff ? '  (disabled)' : '';
+      const pathPart = item.binPath
+        ? item.resolvedPath && item.resolvedPath !== item.binPath
+          ? `${item.binPath} -> ${item.resolvedPath}`
+          : item.binPath
+        : '-';
+      console.log(`  ${dot} ${item.backend.padEnd(9)} ${ver.padEnd(28)} ${item.upgradeCommand.padEnd(17)}${updateTag}${offTag}`);
+      if (item.binPath) {
+        console.log(`      bin: ${pathPart}`);
+      }
+    }
+    console.log('\nUpgrade one provider via its official CLI updater:\n  llmpipe provider upgrade <name>\n');
+    return;
+  }
+
+  if (action === 'upgrade' || action === 'update') {
+    const rest = subArgs.slice(1);
+    const badFlag = rest.find((a) => a.startsWith('-'));
+    if (badFlag) {
+      throw new Error(
+        `Unknown option "${badFlag}" for \`llmpipe provider upgrade\` (to check versions without upgrading, run \`llmpipe provider versions --check\`)`,
+      );
+    }
+    const rawTargets = rest.map((s) => s.trim().toLowerCase()).filter(Boolean);
+    if (rawTargets.length !== 1 || rawTargets[0] === 'all') {
+      throw new Error(
+        `Select one provider at a time: llmpipe provider upgrade <${BACKEND_IDS.join('|')}>`,
+      );
+    }
+    const target = rawTargets[0]!;
+    if (!validSet.has(target)) {
+      throw new Error(`Unknown provider "${target}" (valid: ${BACKEND_IDS.join(', ')})`);
+    }
+    const res = await upgradeBackendCli(target as BackendId, cfg, { log: console.log });
+    const icon = res.status === 'unchanged' ? '-' : '✓';
+    console.log(`${icon} ${res.message}`);
+    if (res.status === 'upgraded') {
+      console.log('Tip: restart running gateway (`llmpipe autostart restart`) to switch persistent daemons.');
+    }
+    return;
+  }
+
+  throw new Error(`Unknown provider action "${action}" (expected: list, disable, enable, versions, upgrade)`);
 }
 
 function formatUptimeSec(sec: number): string {

@@ -1,3 +1,4 @@
+import os from 'node:os';
 import type { Hono } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
@@ -8,6 +9,7 @@ import type { GrokAdapter } from '../adapters/grok.js';
 import type { OpenCodeAdapter } from '../adapters/opencode.js';
 import { isBackendDisabled, VERSION, type AppConfig } from '../config.js';
 import type { AgentDelegationService } from '../mcp/server.js';
+import { getBackendBinPath } from '../runtime/service.js';
 import type { TelemetryHub } from '../runtime/telemetry.js';
 import { GatewayError, type BackendId, type BackendStatus } from '../types.js';
 
@@ -43,16 +45,24 @@ const AgentCancelBodySchema = z.object({
 export function registerAdminRoutes(app: Hono, deps: AdminDeps): void {
   app.get('/healthz', (c) => c.text('ok'));
 
+  const formatDisplayBinPath = (id: BackendId): string | null => {
+    const raw = getBackendBinPath(deps.cfg, id);
+    if (!raw) return null;
+    const home = os.homedir();
+    return home && raw.startsWith(`${home}/`) ? `~${raw.slice(home.length)}` : raw;
+  };
+
   const maskIfDisabled = (id: BackendId, st: BackendStatus): BackendStatus =>
     isBackendDisabled(deps.cfg, id)
       ? {
           ...st,
+          binPath: formatDisplayBinPath(id),
           disabled: true,
           modeAEnabled: false,
           modeBEnabled: false,
           note: 'disabled by user config',
         }
-      : { ...st, disabled: false };
+      : { ...st, binPath: formatDisplayBinPath(id), disabled: false };
 
   const getEffectiveBackends = (): Record<BackendId, BackendStatus> => ({
     agy: maskIfDisabled('agy', deps.agy.getStatus()),

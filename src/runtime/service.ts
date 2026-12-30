@@ -1,11 +1,11 @@
 import crypto from 'node:crypto';
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
+import { promisify, stripVTControlCharacters } from 'node:util';
 import {
   expandHome,
   loadUserConfig,
@@ -14,6 +14,8 @@ import {
   type AppConfig,
   type UserConfig,
 } from '../config.js';
+import { BACKEND_IDS, type BackendId } from '../types.js';
+import { killProcessGroup, sanitizeChildEnv, trackChildProcess } from './process.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -970,6 +972,517 @@ export async function performSelfUpdate(
         : opts?.ownsServer
           ? `Updated ${versionSpan} — quit & re-run \`llmpipe serve --tui\` to load new build${restartFailedNote}`
           : `Updated ${versionSpan} — restart llmpipe to load new build${restartFailedNote}`,
+    };
+  } finally {
+    releaseLock();
+  }
+}
+
+export interface BackendCliSpec {
+  backend: BackendId;
+  versionArgs: string[];
+  upgradeArgs: string[];
+  checkArgs?: string[];
+  displayCommand: string;
+}
+
+export const BACKEND_CLI_SPECS: Record<BackendId, BackendCliSpec> = {
+  agy: {
+    backend: 'agy',
+    versionArgs: ['--version'],
+    upgradeArgs: ['update'],
+    displayCommand: 'agy update',
+  },
+  claude: {
+    backend: 'claude',
+    versionArgs: ['--version'],
+    upgradeArgs: ['update'],
+    displayCommand: 'claude update',
+  },
+  codex: {
+    backend: 'codex',
+    versionArgs: ['--version'],
+    upgradeArgs: ['update'],
+    displayCommand: 'codex update',
+  },
+  grok: {
+    backend: 'grok',
+    versionArgs: ['--version'],
+    upgradeArgs: ['update'],
+    checkArgs: ['update', '--check', '--json'],
+    displayCommand: 'grok update',
+  },
+  opencode: {
+    backend: 'opencode',
+    versionArgs: ['--version'],
+    upgradeArgs: ['upgrade'],
+    displayCommand: 'opencode upgrade',
+  },
+};
+
+export interface BackendCliVersionInfo {
+  backend: BackendId;
+  installed: boolean;
+  binPath: string | null;
+  resolvedPath: string | null;
+  currentVersion: string | null;
+  latestVersion: string | null;
+  updateAvailable: boolean | null;
+  checkStatus?: 'ok' | 'unsupported' | 'failed';
+  upgradeCommand: string;
+}
+
+export interface BackendCliUpgradeResult {
+  backend: BackendId;
+  status: 'upgraded' | 'up-to-date' | 'unchanged';
+  binPath: string;
+  resolvedPath: string;
+  previousVersion: string | null;
+  currentVersion: string | null;
+  upgradeCommand: string;
+  outputSummary: string | null;
+  message: string;
+}
+
+type CliExecFn = (
+  file: string,
+  args: string[],
+  opts: { cwd: string; timeout: number; env: NodeJS.ProcessEnv },
+) => Promise<{ stdout: string; stderr: string }>;
+
+export function getBackendBinPath(
+  cfg: Pick<AppConfig, 'agyBin' | 'claudeBin' | 'codexBin' | 'grokBin' | 'opencodeBin'>,
+  backend: BackendId,
+): string | null {
+  if (backend === 'agy') return cfg.agyBin;
+  if (backend === 'claude') return cfg.claudeBin;
+  if (backend === 'codex') return cfg.codexBin;
+  if (backend === 'grok') return cfg.grokBin;
+  if (backend === 'opencode') return cfg.opencodeBin;
+  return null;
+}
+
+function buildBackendCliEnv(
+  cfg: Pick<AppConfig, 'codexHome' | 'claudeConfigDir'>,
+  backend: BackendId,
+  binPath?: string | null,
+): NodeJS.ProcessEnv {
+  const extra: Record<string, string | undefined> = {};
+  if (backend === 'codex') extra.CODEX_HOME = cfg.codexHome;
+  if (backend === 'claude' && cfg.claudeConfigDir) extra.CLAUDE_CONFIG_DIR = cfg.claudeConfigDir;
+  if (binPath) {
+    const binDir = path.dirname(binPath);
+    const curPath = process.env.PATH || '';
+    const parts = [binDir, ...curPath.split(path.delimiter).filter((p) => p && p !== binDir)];
+    extra.PATH = parts.join(path.delimiter);
+  }
+  return sanitizeChildEnv(process.env, extra);
+}
+
+function stripControlChars(raw: string): string {
+  return stripVTControlCharacters(raw).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '');
+}
+
+const SEMVER_RE = /\b\d+\.\d+\.\d+(?:[-+][\w.-]+)?\b/;
+
+function parseFirstVersionLine(raw: string): string | null {
+  const lines = stripControlChars(raw)
+    .split(/\r\n|\r|\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return null;
+  const semverLine = lines.find((l) => SEMVER_RE.test(l));
+  return (semverLine ?? lines[0]!).slice(0, 80);
+}
+
+function extractSemverToken(versionLine: string | null): string | null {
+  if (!versionLine) return null;
+  const m = SEMVER_RE.exec(versionLine);
+  return m ? m[0] : versionLine;
+}
+
+function extractCompactOutputSummary(stdout: string, stderr: string): string | null {
+  const pickLast = (s: string): string | null => {
+    const lines = stripControlChars(s)
+      .split(/\r\n|\r|\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    return lines.length > 0 ? lines[lines.length - 1]!.slice(0, 140) : null;
+  };
+  return pickLast(stdout) ?? pickLast(stderr);
+}
+
+function parseCheckUpdateJson(raw: string): { latestVersion: string | null; updateAvailable: boolean | null } | null {
+  const cleaned = stripControlChars(raw).trim();
+  const candidates = [cleaned];
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    candidates.push(cleaned.slice(firstBrace, lastBrace + 1));
+  }
+  for (const text of candidates) {
+    try {
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+      const latest =
+        typeof parsed.latestVersion === 'string'
+          ? parsed.latestVersion
+          : typeof parsed.latest === 'string'
+            ? parsed.latest
+            : typeof parsed.availableVersion === 'string'
+              ? parsed.availableVersion
+              : null;
+      const avail =
+        typeof parsed.updateAvailable === 'boolean'
+          ? parsed.updateAvailable
+          : typeof parsed.hasUpdate === 'boolean'
+            ? parsed.hasUpdate
+            : typeof parsed.outdated === 'boolean'
+              ? parsed.outdated
+              : null;
+      return { latestVersion: latest, updateAvailable: avail };
+    } catch {
+      // try next candidate
+    }
+  }
+  return null;
+}
+
+/**
+ * Spawn a CLI subprocess with closed stdin (`ignore`) and its own process group (`detached: true`)
+ * so interactive prompts never hang and timeouts/Ctrl+C cleanly terminate the entire process tree.
+ */
+function runDetachedCliProcess(
+  file: string,
+  args: string[],
+  opts: { cwd: string; timeout: number; env: NodeJS.ProcessEnv; maxBytes?: number },
+): Promise<{ stdout: string; stderr: string }> {
+  const maxBytes = opts.maxBytes ?? 4 * 1024 * 1024;
+  return new Promise((resolve, reject) => {
+    const child = spawn(file, args, {
+      cwd: opts.cwd,
+      env: opts.env,
+      detached: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    trackChildProcess(child);
+
+    let stdout = '';
+    let stderr = '';
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let timedOut = false;
+    let settled = false;
+
+    const appendChunk = (chunk: Buffer, target: 'out' | 'err') => {
+      if (target === 'out') {
+        if (stdoutBytes >= maxBytes) return;
+        const slice = chunk.subarray(0, maxBytes - stdoutBytes);
+        stdoutBytes += slice.length;
+        stdout += slice.toString('utf8');
+      } else {
+        if (stderrBytes >= maxBytes) return;
+        const slice = chunk.subarray(0, maxBytes - stderrBytes);
+        stderrBytes += slice.length;
+        stderr += slice.toString('utf8');
+      }
+    };
+
+    child.stdout?.on('data', (c: Buffer) => appendChunk(c, 'out'));
+    child.stderr?.on('data', (c: Buffer) => appendChunk(c, 'err'));
+
+    let killTimer: NodeJS.Timeout | null = null;
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      if (child.pid) {
+        killProcessGroup(child.pid, 'SIGTERM');
+        killTimer = setTimeout(() => {
+          if (child.pid) killProcessGroup(child.pid, 'SIGKILL');
+        }, 3_000);
+        killTimer.unref();
+      }
+    }, opts.timeout);
+    timeoutTimer.unref();
+
+    const finish = (err: Error | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutTimer);
+      if (killTimer) clearTimeout(killTimer);
+      if (err) reject(err);
+      else resolve({ stdout, stderr });
+    };
+
+    child.once('error', (err) => finish(err));
+    child.once('close', (code, sig) => {
+      if (timedOut) {
+        const secs = Math.round(opts.timeout / 1000);
+        finish(new Error(`timed out after ${secs}s; installation may be incomplete`));
+        return;
+      }
+      if (code === 0) {
+        finish(null);
+        return;
+      }
+      const err = new Error(
+        extractCompactOutputSummary(stderr, stdout) ||
+          `exited with ${code !== null ? `code ${code}` : `signal ${sig ?? 'unknown'}`}`,
+      ) as Error & { stdout?: string; stderr?: string; code?: number | null };
+      err.stdout = stdout;
+      err.stderr = stderr;
+      err.code = code;
+      finish(err);
+    });
+  });
+}
+
+function acquireBackendUpgradeLock(homeDir: string, backend: BackendId): () => void {
+  fs.mkdirSync(homeDir, { recursive: true, mode: 0o700 });
+  const lockPath = path.join(homeDir, `upgrade-${backend}.lock`);
+  const nonce = crypto.randomBytes(8).toString('hex');
+  const payload = JSON.stringify({ pid: process.pid, nonce });
+
+  const tryCreate = () => {
+    const fd = fs.openSync(lockPath, 'wx', 0o600);
+    try {
+      fs.writeFileSync(fd, `${payload}\n`);
+    } finally {
+      fs.closeSync(fd);
+    }
+  };
+
+  try {
+    tryCreate();
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
+    let stale = false;
+    try {
+      const stat = fs.statSync(lockPath);
+      const raw = fs.readFileSync(lockPath, 'utf8').trim();
+      // Fresh empty lock (<5s) may still be mid-write by another process: treat as occupied
+      if (!raw) {
+        stale = Date.now() - stat.mtimeMs > 5_000;
+      } else {
+        let pid = Number.NaN;
+        try {
+          const parsed = JSON.parse(raw) as { pid?: number };
+          pid = typeof parsed.pid === 'number' ? parsed.pid : Number.NaN;
+        } catch {
+          pid = Number.parseInt(raw, 10);
+        }
+        if (!Number.isFinite(pid) || pid <= 0) {
+          stale = true;
+        } else {
+          try {
+            process.kill(pid, 0);
+          } catch (killErr) {
+            if ((killErr as NodeJS.ErrnoException)?.code === 'ESRCH') stale = true;
+          }
+        }
+      }
+    } catch {
+      stale = false;
+    }
+    if (!stale) {
+      throw new Error(`An upgrade for "${backend}" is already in progress (lock: ${lockPath}).`);
+    }
+    // Reclaim stale lock safely: unlink and re-attempt exclusive creation (never clobber a concurrent winner)
+    try {
+      fs.rmSync(lockPath, { force: true });
+      tryCreate();
+    } catch {
+      throw new Error(`An upgrade for "${backend}" is already in progress (lock: ${lockPath}).`);
+    }
+  }
+
+  return () => {
+    try {
+      const cur = fs.readFileSync(lockPath, 'utf8').trim();
+      if (cur === payload) {
+        fs.rmSync(lockPath, { force: true });
+      }
+    } catch {
+      // already gone
+    }
+  };
+}
+
+/**
+ * Inspect installed version & resolved binary path for one backend CLI (Orca-style read-only check).
+ */
+export async function inspectBackendCliVersion(
+  backend: BackendId,
+  cfg: Pick<AppConfig, 'emptyCwd' | 'codexHome' | 'claudeConfigDir' | 'agyBin' | 'claudeBin' | 'codexBin' | 'grokBin' | 'opencodeBin'>,
+  opts?: { checkLatest?: boolean; execOverride?: CliExecFn },
+): Promise<BackendCliVersionInfo> {
+  const spec = BACKEND_CLI_SPECS[backend];
+  const binPath = getBackendBinPath(cfg, backend);
+  if (!binPath) {
+    return {
+      backend,
+      installed: false,
+      binPath: null,
+      resolvedPath: null,
+      currentVersion: null,
+      latestVersion: null,
+      updateAvailable: null,
+      ...(opts?.checkLatest ? { checkStatus: 'unsupported' as const } : {}),
+      upgradeCommand: spec.displayCommand,
+    };
+  }
+  let resolvedPath = binPath;
+  try {
+    resolvedPath = fs.realpathSync(binPath);
+  } catch {
+    resolvedPath = binPath;
+  }
+
+  const execFn: CliExecFn =
+    opts?.execOverride ??
+    ((file, args, execOpts) => runDetachedCliProcess(file, args, { ...execOpts, maxBytes: 1024 * 1024 }));
+
+  const env = buildBackendCliEnv(cfg, backend, binPath);
+  const cwd = fs.existsSync(cfg.emptyCwd) ? cfg.emptyCwd : os.tmpdir();
+  let currentVersion: string | null = null;
+  try {
+    const out = await execFn(binPath, spec.versionArgs, { cwd, timeout: 10_000, env });
+    currentVersion = parseFirstVersionLine(out.stdout) ?? parseFirstVersionLine(out.stderr);
+  } catch {
+    currentVersion = null;
+  }
+
+  let latestVersion: string | null = null;
+  let updateAvailable: boolean | null = null;
+  let checkStatus: 'ok' | 'unsupported' | 'failed' | undefined;
+  if (opts?.checkLatest) {
+    if (!spec.checkArgs) {
+      checkStatus = 'unsupported';
+    } else {
+      try {
+        const checkOut = await execFn(binPath, spec.checkArgs, { cwd, timeout: 15_000, env });
+        const parsed = parseCheckUpdateJson(checkOut.stdout);
+        if (parsed) {
+          latestVersion = parsed.latestVersion;
+          updateAvailable = parsed.updateAvailable;
+          checkStatus = 'ok';
+        } else {
+          checkStatus = 'failed';
+        }
+      } catch (err) {
+        const errStdout = typeof (err as { stdout?: unknown })?.stdout === 'string' ? (err as { stdout: string }).stdout : '';
+        const parsed = errStdout ? parseCheckUpdateJson(errStdout) : null;
+        if (parsed) {
+          latestVersion = parsed.latestVersion;
+          updateAvailable = parsed.updateAvailable;
+          checkStatus = 'ok';
+        } else {
+          checkStatus = 'failed';
+        }
+      }
+    }
+  }
+
+  return {
+    backend,
+    installed: true,
+    binPath,
+    resolvedPath,
+    currentVersion,
+    latestVersion,
+    updateAvailable,
+    ...(checkStatus ? { checkStatus } : {}),
+    upgradeCommand: spec.displayCommand,
+  };
+}
+
+export async function listBackendCliVersions(
+  cfg: Pick<AppConfig, 'emptyCwd' | 'codexHome' | 'claudeConfigDir' | 'agyBin' | 'claudeBin' | 'codexBin' | 'grokBin' | 'opencodeBin'>,
+  opts?: { checkLatest?: boolean; execOverride?: CliExecFn },
+): Promise<BackendCliVersionInfo[]> {
+  return Promise.all(BACKEND_IDS.map((b) => inspectBackendCliVersion(b, cfg, opts)));
+}
+
+/**
+ * Upgrade ONE selected backend CLI strictly via its official native update subcommand
+ * (`agy update`, `claude update`, `codex update`, `grok update`, `opencode upgrade`).
+ * Never guesses package managers or mutates binaries directly.
+ */
+export async function upgradeBackendCli(
+  backend: BackendId,
+  cfg: Pick<AppConfig, 'home' | 'emptyCwd' | 'codexHome' | 'claudeConfigDir' | 'agyBin' | 'claudeBin' | 'codexBin' | 'grokBin' | 'opencodeBin'>,
+  opts?: { execOverride?: CliExecFn; log?: (msg: string) => void },
+): Promise<BackendCliUpgradeResult> {
+  const spec = BACKEND_CLI_SPECS[backend];
+  const binPath = getBackendBinPath(cfg, backend);
+  if (!binPath) {
+    throw new Error(`Provider "${backend}" CLI is not installed on PATH.`);
+  }
+
+  const execFn: CliExecFn =
+    opts?.execOverride ??
+    ((file, args, execOpts) => runDetachedCliProcess(file, args, { ...execOpts, maxBytes: 4 * 1024 * 1024 }));
+
+  const releaseLock = acquireBackendUpgradeLock(cfg.home, backend);
+  try {
+    const before = await inspectBackendCliVersion(backend, cfg, { execOverride: execFn });
+    const env = buildBackendCliEnv(cfg, backend, binPath);
+    const cwd = fs.existsSync(cfg.emptyCwd) ? cfg.emptyCwd : os.tmpdir();
+    opts?.log?.(`Running \`${spec.displayCommand}\` (${binPath})...`);
+
+    let stdout = '';
+    let stderr = '';
+    try {
+      const res = await execFn(binPath, spec.upgradeArgs, { cwd, timeout: 180_000, env });
+      stdout = res.stdout;
+      stderr = res.stderr;
+    } catch (err) {
+      throw new Error(`\`${spec.displayCommand}\` failed: ${formatSingleLineError(err)}`);
+    }
+
+    const after = await inspectBackendCliVersion(backend, cfg, { execOverride: execFn });
+    const outputSummary = extractCompactOutputSummary(stdout, stderr);
+    const prev = before.currentVersion;
+    const curr = after.currentVersion;
+
+    if (prev && !curr) {
+      throw new Error(
+        `\`${spec.displayCommand}\` exited 0, but \`${backend} --version\` failed afterward (previous: ${prev}).`,
+      );
+    }
+
+    const prevSemver = extractSemverToken(prev);
+    const currSemver = extractSemverToken(curr);
+    const versionChanged = Boolean(currSemver && prevSemver && currSemver !== prevSemver);
+    const explicitlyUpToDate =
+      !outputSummary || /already\s+(?:up[- ]to[- ]date|latest)|no\s+updates?\s+available|up\s+to\s+date/i.test(outputSummary);
+
+    let status: 'upgraded' | 'up-to-date' | 'unchanged';
+    let message: string;
+    if (versionChanged) {
+      status = 'upgraded';
+      message = `${backend}: ${prev} → ${curr}`;
+    } else if (curr && explicitlyUpToDate) {
+      status = 'up-to-date';
+      message = outputSummary
+        ? `${backend}: ${curr} (${outputSummary})`
+        : `${backend}: already up to date (${curr})`;
+    } else {
+      status = 'unchanged';
+      message = curr
+        ? `${backend}: unchanged (${curr}${outputSummary ? ` — ${outputSummary}` : ''})`
+        : `${backend}: completed \`${spec.displayCommand}\`${outputSummary ? ` (${outputSummary})` : ''}`;
+    }
+
+    return {
+      backend,
+      status,
+      binPath,
+      resolvedPath: after.resolvedPath ?? binPath,
+      previousVersion: prev,
+      currentVersion: curr,
+      upgradeCommand: spec.displayCommand,
+      outputSummary,
+      message,
     };
   } finally {
     releaseLock();

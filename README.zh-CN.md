@@ -74,8 +74,10 @@ llmpipe workspace add ~/Workspace/my-repo
 llmpipe provider disable codex
 llmpipe provider enable codex
 
-# 4. 随时一键检查并更新到最新 main
+# 4. 随时更新 llmpipe 自身，或单选升级某个后端 CLI（走官方原生更新命令）
 llmpipe update
+llmpipe provider versions --check
+llmpipe provider upgrade codex
 
 # 5. 也可以自定义端口后台跑网关，另开终端（或 SSH 上去）随时 attach 监控台
 llmpipe serve --port 42069
@@ -88,7 +90,7 @@ llmpipe tui
 - **`[1] 监控`**：实时 5 小时 & 周配额进度条 + 实时滚动请求流，汇总展示 Token 用量与**估算等值 API 花费**（点击或 `↑↓`/滚轮 + `Enter` 展开详情抽屉、点击或 `[f]` 筛选、`[r]` 刷新、`[c]` 清屏）。
 - **`[2] 模型`**：各后端支持的访问方式（`API+Agent` vs `仅Agent`）、允许的工作区白名单、YOLO 状态与 OpenAI 模型接口可用列表。
 - **`[3] 接入`**：极简连接信息（OpenAI Base URL / MCP URL / Token）+ 接口与访问方式对照表（点击或 `[y]` 复制地址、`[t]` 复制 Token、`[s]` 显隐）。
-- **`[4] 管理`**：纯本地控制中心（不暴露任何 HTTP 接口）—— 一键开关开机自启、实时启用/禁用指定后端 Provider、修改端口/默认模型/YOLO/工作区、重置 Token、一键更新、重启网关、重置默认配置、二次确认彻底卸载。
+- **`[4] 管理`**：纯本地控制中心（不暴露任何 HTTP 接口）—— 一键开关开机自启、实时启用/禁用指定后端 Provider、单选通过官方命令升级后端 CLI、修改端口/默认模型/YOLO/工作区、重置 Token、一键更新、重启网关、重置默认配置、二次确认彻底卸载。
 
 ---
 

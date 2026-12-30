@@ -130,8 +130,33 @@ function whichBinary(name: string, override?: string, userHome = os.homedir()): 
   } catch {
     // fallback below
   }
-  const localCandidate = path.join(userHome, '.local', 'bin', name);
-  return fs.existsSync(localCandidate) ? localCandidate : null;
+  const extraCandidates = [
+    ...(name === 'opencode' ? [path.join(userHome, '.opencode', 'bin', 'opencode')] : []),
+    path.join(userHome, '.local', 'bin', name),
+    path.join('/opt/homebrew/bin', name),
+    path.join('/usr/local/bin', name),
+  ];
+  for (const candidate of extraCandidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+/**
+ * Re-discover backend CLI binaries that were missing at startup (or removed from disk)
+ * without clobbering existing valid paths or explicit env overrides.
+ */
+export function refreshDiscoveredBins(cfg: AppConfig, env: NodeJS.ProcessEnv = process.env): void {
+  const userHome = env.HOME || os.homedir();
+  const refreshOne = (current: string | null, name: string, override?: string): string | null => {
+    if (current && fs.existsSync(current)) return current;
+    return whichBinary(name, override, userHome);
+  };
+  if (!cfg.skipAgy) cfg.agyBin = refreshOne(cfg.agyBin, 'agy', env.LLMPIPE_AGY_BIN);
+  if (!cfg.skipClaude) cfg.claudeBin = refreshOne(cfg.claudeBin, 'claude', env.LLMPIPE_CLAUDE_BIN);
+  if (!cfg.skipCodex) cfg.codexBin = refreshOne(cfg.codexBin, 'codex', env.LLMPIPE_CODEX_BIN);
+  if (!cfg.skipGrok) cfg.grokBin = refreshOne(cfg.grokBin, 'grok', env.LLMPIPE_GROK_BIN);
+  if (!cfg.skipOpencode) cfg.opencodeBin = refreshOne(cfg.opencodeBin, 'opencode', env.LLMPIPE_OPENCODE_BIN);
 }
 
 export function isSameDir(a: string, b: string): boolean {

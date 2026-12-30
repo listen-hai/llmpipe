@@ -35,6 +35,7 @@ export interface TuiStrings {
   modelsMoreCount: (n: number) => string;
   noModelsAvailable: string;
   workspacesShort: string;
+  cliPathLabel: string;
   defaultModel: string;
   yoloLabel: string;
   enabled: string;
@@ -81,6 +82,7 @@ export interface TuiStrings {
     clearWorkspaces: string;
     rotateToken: string;
     update: string;
+    upgradeCli: string;
     restart: string;
     reset: string;
     uninstall: string;
@@ -88,6 +90,8 @@ export interface TuiStrings {
   managePrompts: {
     providers: string;
     providersHint: string;
+    upgradeCli: string;
+    upgradeCliHint: string;
     port: string;
     defaultModel: string;
     addWorkspace: string;
@@ -117,6 +121,8 @@ export interface TuiStrings {
     tokenRotated: string;
     updating: string;
     updateFailed: (msg: string) => string;
+    upgradingCli: (name: string, cmd: string) => string;
+    upgradeCliFailed: (name: string, msg: string) => string;
     restarting: string;
     restarted: (url: string) => string;
     restartUnmanaged: string;
@@ -183,6 +189,7 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
     modelsMoreCount: (n) => `... (+${n} more)`,
     noModelsAvailable: 'No models available',
     workspacesShort: 'Workspaces',
+    cliPathLabel: 'CLI',
     defaultModel: 'Default Model',
     yoloLabel: 'YOLO',
     enabled: 'ENABLED',
@@ -229,6 +236,7 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       clearWorkspaces: 'Clear Allowed Workspaces',
       rotateToken: 'Rotate Agent Bearer Token',
       update: 'Check & Update llmpipe',
+      upgradeCli: 'Upgrade Backend CLI',
       restart: 'Restart Gateway',
       reset: 'Reset Config to Defaults',
       uninstall: 'Uninstall llmpipe Completely',
@@ -236,6 +244,8 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
     managePrompts: {
       providers: 'Enable or disable providers (hot-applied immediately):',
       providersHint: '[↑↓] move   [Space / Enter / 1-5] toggle   [Esc] close',
+      upgradeCli: 'Select a provider CLI to upgrade via its official updater:',
+      upgradeCliHint: '[↑↓] move   [Enter / 1-5] upgrade selected   [Esc] close',
       port: 'Enter new loopback port (1-65535)',
       defaultModel: 'Enter default Model API model (e.g. codex/gpt-6.2-sol or claude/sonnet)',
       addWorkspace: 'Enter workspace directory path (or * for any directory)',
@@ -267,6 +277,8 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       tokenRotated: 'Rotated Agent token — select "Restart Gateway" to apply',
       updating: 'Checking & updating llmpipe...',
       updateFailed: (m) => `Update failed: ${m}`,
+      upgradingCli: (name, cmd) => `Upgrading ${name} via \`${cmd}\`...`,
+      upgradeCliFailed: (name, msg) => `${name} upgrade failed: ${msg}`,
       restarting: 'Restarting gateway...',
       restarted: (u) => `Gateway restarted on ${u}`,
       restartUnmanaged: 'External gateway is not service-managed — enable Autostart or run `llmpipe serve --tui`',
@@ -331,6 +343,7 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
     modelsMoreCount: (n) => `...（还有 ${n} 个）`,
     noModelsAvailable: '暂无可用模型',
     workspacesShort: '工作区',
+    cliPathLabel: '路径',
     defaultModel: '默认模型',
     yoloLabel: 'YOLO',
     enabled: '已开启',
@@ -377,6 +390,7 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       clearWorkspaces: '清空工作区白名单',
       rotateToken: '重置 Agent Token',
       update: '检查并更新 llmpipe',
+      upgradeCli: '升级后端 CLI（单选）',
       restart: '重启网关',
       reset: '重置配置（恢复默认）',
       uninstall: '彻底卸载 llmpipe',
@@ -384,6 +398,8 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
     managePrompts: {
       providers: '启用或禁用指定 Provider（修改后立即热生效）：',
       providersHint: '[↑↓] 移动   [空格 / 回车 / 1-5] 切换开关   [Esc] 关闭',
+      upgradeCli: '选择单个后端 CLI，调用其官方原生命令升级：',
+      upgradeCliHint: '[↑↓] 移动   [回车 / 1-5] 升级选中项   [Esc] 关闭',
       port: '输入新的本地监听端口 (1-65535)',
       defaultModel: '输入默认模型（例如 codex/gpt-6.2-sol 或 claude/sonnet）',
       addWorkspace: '输入允许访问的目录路径（或输入 * 允许任意目录）',
@@ -414,6 +430,8 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       tokenRotated: 'Agent Token 已重新生成 — 请选择「重启网关」生效',
       updating: '正在检查并更新 llmpipe...',
       updateFailed: (m) => `更新失败: ${m}`,
+      upgradingCli: (name, cmd) => `正在通过 \`${cmd}\` 升级 ${name}...`,
+      upgradeCliFailed: (name, msg) => `${name} 升级失败: ${msg}`,
       restarting: '正在重启网关...',
       restarted: (u) => `网关已在 ${u} 重启完成`,
       restartUnmanaged: '当前连接的网关不是托管服务 — 请开启「开机自启」或改用 `llmpipe serve --tui`',

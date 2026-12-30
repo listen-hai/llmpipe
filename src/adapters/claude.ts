@@ -373,6 +373,8 @@ export class ClaudeAdapter {
   async probe(): Promise<void> {
     if (this.cfg.skipClaude || !this.cfg.claudeBin) {
       this.installed = false;
+      this.loggedInDetected = false;
+      this.cliVersion = null;
       return;
     }
     try {
@@ -381,21 +383,28 @@ export class ClaudeAdapter {
       this.cliVersion = stdout.trim();
       this.installed = true;
 
+      let detected = false;
       const authRes = await execFileAsync(this.cfg.claudeBin, ['auth', 'status'], { timeout: 10_000, env }).catch(
         () => null,
       );
       if (authRes?.stdout) {
         try {
           const parsed = JSON.parse(authRes.stdout) as { loggedIn?: boolean };
-          if (parsed.loggedIn === true) this.loggedInDetected = true;
+          if (parsed.loggedIn === true) detected = true;
         } catch {
-          if (/loggedIn.*true/i.test(authRes.stdout)) this.loggedInDetected = true;
+          if (/loggedIn.*true/i.test(authRes.stdout)) detected = true;
         }
       }
+      this.loggedInDetected = detected;
     } catch (err) {
       this.installed = false;
+      this.loggedInDetected = false;
       console.error('[claude] probe failed:', err instanceof Error ? err.message : err);
     }
+  }
+
+  async refreshMetadata(): Promise<void> {
+    await this.probe();
   }
 
   private buildModeAEnv(): NodeJS.ProcessEnv {
@@ -418,7 +427,7 @@ export class ClaudeAdapter {
   }
 
   getModels(): ModelInfo[] {
-    if (!this.isAvailable) return [];
+    if (!this.isAvailable || !this.isLoggedIn()) return [];
     return DEFAULT_CLAUDE_MODELS.map((m) => ({
       ...m,
       modes: this.cfg.claudeModeAEnabled ? ['model', 'agent'] : ['agent'],

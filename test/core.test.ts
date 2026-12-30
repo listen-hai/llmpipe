@@ -26,11 +26,13 @@ import {
   buildLaunchdPlist,
   buildSystemdUnit,
   detectInstallMethod,
+  inspectBackendCliVersion,
   isLlmpipeOwnedAppDir,
   performSelfUpdate,
   resetGatewayConfig,
   rotateAgentToken,
   updateGatewaySettings,
+  upgradeBackendCli,
 } from '../src/runtime/service.js';
 import {
   normalizeAgyQuota,
@@ -899,6 +901,121 @@ describe('adapter helpers', () => {
           { checkOnly: false, cliScriptPath: path.join(appDir, 'dist', 'cli.js') },
         ),
       ).rejects.toThrow(/Uncommitted changes/);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('inspects backend CLI versions and upgrades a single provider via its official native command', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'llmpipe-cli-upg-'));
+    const homeDir = path.join(tmpRoot, 'home');
+    const fakeBin = path.join(tmpRoot, 'fake-codex');
+    const fakeGrok = path.join(tmpRoot, 'fake-grok');
+    fs.mkdirSync(homeDir, { recursive: true });
+    fs.writeFileSync(fakeBin, '#!/bin/sh\n', { mode: 0o755 });
+    fs.writeFileSync(fakeGrok, '#!/bin/sh\n', { mode: 0o755 });
+    try {
+      const cfgStub = {
+        home: homeDir,
+        emptyCwd: tmpRoot,
+        codexHome: path.join(tmpRoot, '.codex'),
+        claudeConfigDir: null,
+        agyBin: null,
+        claudeBin: null,
+        codexBin: fakeBin,
+        grokBin: fakeGrok,
+        opencodeBin: null,
+      };
+
+      // Missing CLI reports installed=false and upgrade rejects cleanly
+      const missing = await inspectBackendCliVersion('agy', cfgStub);
+      expect(missing.installed).toBe(false);
+      await expect(upgradeBackendCli('agy', cfgStub)).rejects.toThrow(/not installed/);
+
+      // Grok --check parses JSON update status
+      const grokInfo = await inspectBackendCliVersion('grok', cfgStub, {
+        checkLatest: true,
+        execOverride: async (_file, args) => {
+          if (args[0] === '--version') return { stdout: 'grok 2.0.31\n', stderr: '' };
+          if (args[0] === 'update' && args.includes('--check')) {
+            return { stdout: JSON.stringify({ updateAvailable: true, latestVersion: '2.0.32' }), stderr: '' };
+          }
+          return { stdout: '', stderr: '' };
+        },
+      });
+      expect(grokInfo.installed).toBe(true);
+      expect(grokInfo.currentVersion).toBe('grok 2.0.31');
+      expect(grokInfo.updateAvailable).toBe(true);
+      expect(grokInfo.latestVersion).toBe('2.0.32');
+
+      // Single-provider upgrade captures before -> after version diff using native `update` arg
+      let codexVer = 'codex-cli 0.180.0';
+      const seenCalls: string[][] = [];
+      const res1 = await upgradeBackendCli('codex', cfgStub, {
+        execOverride: async (_file, args) => {
+          seenCalls.push(args);
+          if (args[0] === '--version') return { stdout: `${codexVer}\n`, stderr: '' };
+          if (args[0] === 'update') {
+            codexVer = 'codex-cli 0.181.0';
+            return { stdout: 'Updated codex-cli to 0.181.0\n', stderr: '' };
+          }
+          return { stdout: '', stderr: '' };
+        },
+      });
+      expect(seenCalls).toEqual([['--version'], ['update'], ['--version']]);
+      expect(res1.status).toBe('upgraded');
+      expect(res1.previousVersion).toBe('codex-cli 0.180.0');
+      expect(res1.currentVersion).toBe('codex-cli 0.181.0');
+      expect(res1.message).toContain('0.180.0 → codex-cli 0.181.0');
+
+      // Re-running when already up to date reports status='up-to-date' (stdout wins over stderr warnings!)
+      const res2 = await upgradeBackendCli('codex', cfgStub, {
+        execOverride: async (_file, args) => {
+          if (args[0] === '--version') return { stdout: `${codexVer}\n`, stderr: '' };
+          return { stdout: 'Already up to date\n', stderr: 'npm notice New minor version of npm available\n' };
+        },
+      });
+      expect(res2.status).toBe('up-to-date');
+      expect(res2.outputSummary).toBe('Already up to date');
+
+      // Package-manager notice with unchanged version reports status='unchanged' (not falsely 'up-to-date')
+      const res3 = await upgradeBackendCli('codex', cfgStub, {
+        execOverride: async (_file, args) => {
+          if (args[0] === '--version') return { stdout: `${codexVer}\n`, stderr: '' };
+          return { stdout: 'Installed via Homebrew; run `brew upgrade codex`\n', stderr: '' };
+        },
+      });
+      expect(res3.status).toBe('unchanged');
+      expect(res3.outputSummary).toContain('brew upgrade');
+
+      // Post-upgrade broken binary (`--version` fails after exit 0) MUST throw instead of reporting up-to-date!
+      let verCall = 0;
+      await expect(
+        upgradeBackendCli('codex', cfgStub, {
+          execOverride: async (_file, args) => {
+            if (args[0] === '--version') {
+              verCall += 1;
+              if (verCall === 1) return { stdout: `${codexVer}\n`, stderr: '' };
+              throw new Error('ENOENT');
+            }
+            return { stdout: 'ok\n', stderr: '' };
+          },
+        }),
+      ).rejects.toThrow(/failed afterward/);
+
+      // Non-zero check exit that still prints JSON on stdout is parsed cleanly
+      const grokNonZero = await inspectBackendCliVersion('grok', cfgStub, {
+        checkLatest: true,
+        execOverride: async (_file, args) => {
+          if (args[0] === '--version') return { stdout: 'grok 2.0.31\n', stderr: '' };
+          const err = new Error('exit 1') as Error & { stdout?: string };
+          err.stdout = JSON.stringify({ updateAvailable: true, latestVersion: '2.0.99' });
+          throw err;
+        },
+      });
+      expect(grokNonZero.checkStatus).toBe('ok');
+      expect(grokNonZero.updateAvailable).toBe(true);
+      expect(grokNonZero.latestVersion).toBe('2.0.99');
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

@@ -451,4 +451,70 @@ describe('HTTP gateway security, CSRF, fallback, and admin routes', () => {
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }
   });
+
+  it('POST /status/refresh re-probes providers installed or logged in after startup', async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'llmpipe-post-login-'));
+    try {
+      const cfg = loadConfig({
+        HOME: os.homedir(),
+        LLMPIPE_HOME: tmpHome,
+        LLMPIPE_SKIP_CLAUDE: '1',
+        LLMPIPE_SKIP_AGY: '1',
+        LLMPIPE_SKIP_OPENCODE: '1',
+        LLMPIPE_SKIP_GROK: '1',
+      });
+      // Pretend codex was missing / logged out at startup
+      cfg.codexBin = null;
+      const rt = createGatewayRuntime(cfg);
+
+      let installed = false;
+      let loggedIn = false;
+      let probeCount = 0;
+      rt.codex.getStatus = () => ({
+        backend: 'codex',
+        installed,
+        version: installed ? 'codex-cli 0.180.0' : null,
+        loggedIn,
+        modeAEnabled: installed && loggedIn,
+        modeBEnabled: installed && loggedIn,
+        running: 0,
+        suspended: 0,
+        modelsCount: installed && loggedIn ? 1 : 0,
+        quota: null,
+      });
+      rt.codex.probe = async () => {
+        probeCount += 1;
+        if (probeCount >= 2) {
+          installed = true;
+          loggedIn = true;
+        }
+      };
+
+      // Startup probeAll sees missing/unauthenticated codex
+      await rt.probeAll();
+      expect(probeCount).toBe(1);
+      expect(rt.codex.getStatus().installed).toBe(false);
+
+      // User later installs & logs in, then triggers POST /status/refresh -> re-probes and becomes available!
+      const res = await rt.app.request('/status/refresh', {
+        method: 'POST',
+        headers: { host: '127.0.0.1:42069' },
+      });
+      expect(res.status).toBe(200);
+      expect(probeCount).toBe(2);
+      const body = (await res.json()) as {
+        backends: { codex: { installed: boolean; loggedIn: boolean; modeAEnabled: boolean; modeBEnabled: boolean } };
+      };
+      expect(body.backends.codex).toMatchObject({
+        installed: true,
+        loggedIn: true,
+        modeAEnabled: true,
+        modeBEnabled: true,
+      });
+
+      await rt.shutdown();
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
 });

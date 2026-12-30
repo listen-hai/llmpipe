@@ -5,7 +5,13 @@ import { ClaudeAdapter } from '../adapters/claude.js';
 import { CodexAdapter } from '../adapters/codex.js';
 import { GrokAdapter } from '../adapters/grok.js';
 import { OpenCodeAdapter } from '../adapters/opencode.js';
-import { ensureDirectories, isBackendDisabled, reloadRuntimePolicy, type AppConfig } from '../config.js';
+import {
+  ensureDirectories,
+  isBackendDisabled,
+  refreshDiscoveredBins,
+  reloadRuntimePolicy,
+  type AppConfig,
+} from '../config.js';
 import { NativeLedger } from '../ledger.js';
 import { AgentDelegationService, handleMcpHttpRequest } from '../mcp/server.js';
 import { killAllTrackedChildren } from '../runtime/process.js';
@@ -117,7 +123,8 @@ export function createGatewayRuntime(cfg: AppConfig): GatewayRuntime {
     return changed;
   };
 
-  // P1-8: Single-flight quota refresh shared across HTTP & MCP with allSettled resilience
+  // P1-8: Single-flight quota refresh shared across HTTP & MCP with allSettled resilience.
+  // Also re-discovers binaries installed after startup and re-probes backends that were missing or logged out.
   const refreshQuotas = (): Promise<void> => {
     syncPolicy();
     const unprobedEnabled = adapterEntries.filter(([id]) => !isSkippedOrDisabled(id) && !probedBackends.has(id));
@@ -127,9 +134,12 @@ export function createGatewayRuntime(cfg: AppConfig): GatewayRuntime {
     }
     if (unprobedEnabled.length === 0 && Date.now() - lastRefreshAt < 2_000) return Promise.resolve();
 
+    refreshDiscoveredBins(cfg);
+
     const refreshOrProbe = (id: BackendId, adapter: ProbeableAdapter): Promise<void> => {
       if (isSkippedOrDisabled(id)) return Promise.resolve();
-      if (!probedBackends.has(id)) return probeOnce(id, adapter);
+      const st = adapter.getStatus();
+      if (!probedBackends.has(id) || !st.installed || !st.loggedIn) return probeOnce(id, adapter);
       return adapter.refreshMetadata ? adapter.refreshMetadata() : Promise.resolve();
     };
     inFlightRefresh = Promise.allSettled(adapterEntries.map(([id, adapter]) => refreshOrProbe(id, adapter)))

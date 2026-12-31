@@ -443,6 +443,120 @@ export async function restartAutostartService(host = '127.0.0.1', port = 42069):
   return false;
 }
 
+export interface StopGatewayResult {
+  stopped: boolean;
+  stoppedService: boolean;
+  stoppedPids: number[];
+  autostartStillEnabled: boolean;
+  portStillInUse: boolean;
+  message: string;
+}
+
+async function waitForPortClosed(host: string, port: number, timeoutMs = 3_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!(await isLocalPortListening(host, port, 200))) return true;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  return !(await isLocalPortListening(host, port, 200));
+}
+
+function isAutostartServiceLoaded(platform: 'darwin' | 'linux' | 'other'): boolean {
+  if (platform === 'darwin') {
+    const res = spawnSync('launchctl', ['print', `gui/${getUid()}/${LAUNCHD_LABEL}`], {
+      stdio: 'ignore',
+      timeout: 3_000,
+    });
+    return res.status === 0;
+  }
+  if (platform === 'linux') {
+    const res = spawnSync('systemctl', ['--user', 'show', '-p', 'ActiveState', '--value', SYSTEMD_UNIT], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3_000,
+    });
+    if (res.status !== 0) return false;
+    const state = (res.stdout || '').trim().toLowerCase();
+    return state !== '' && state !== 'inactive' && state !== 'failed';
+  }
+  return false;
+}
+
+/**
+ * Stop a running llmpipe gateway cleanly (autostart service and/or manual `llmpipe serve` process),
+ * without deleting login autostart configuration (`llmpipe autostart off` removes the service file).
+ */
+export async function stopGatewayService(
+  cfg: Pick<AppConfig, 'home' | 'host' | 'port'>,
+  userHome: string = process.env.HOME || os.homedir(),
+): Promise<StopGatewayResult> {
+  const localBin = path.join(userHome, '.local', 'bin', 'llmpipe');
+  const auto = getAutostartStatus(process.platform, userHome);
+  let stoppedService = false;
+  let serviceStillLoaded = false;
+
+  // R16 P1-1: Check loaded state (not just `running`) so KeepAlive jobs in throttle/restart are also booted out
+  if (auto.installed && isAutostartServiceLoaded(auto.platform)) {
+    if (auto.platform === 'darwin') {
+      const domain = `gui/${getUid()}`;
+      spawnSync('launchctl', ['bootout', `${domain}/${LAUNCHD_LABEL}`], {
+        stdio: 'ignore',
+        timeout: 8_000,
+      });
+    } else if (auto.platform === 'linux') {
+      spawnSync('systemctl', ['--user', 'stop', SYSTEMD_UNIT], {
+        stdio: 'ignore',
+        timeout: 8_000,
+      });
+    }
+    // Verify service actually unloaded so launchd KeepAlive cannot respawn after we return success
+    const unloadDeadline = Date.now() + 4_000;
+    while (Date.now() < unloadDeadline) {
+      if (!isAutostartServiceLoaded(auto.platform)) break;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    serviceStillLoaded = isAutostartServiceLoaded(auto.platform);
+    stoppedService = !serviceStillLoaded;
+  }
+
+  if (stoppedService) {
+    await waitForPortClosed(cfg.host, cfg.port, 1_500);
+  }
+
+  const stoppedPids = serviceStillLoaded ? [] : stopRunningGatewayProcesses(cfg.home, localBin);
+  const closed =
+    stoppedService || stoppedPids.length > 0
+      ? await waitForPortClosed(cfg.host, cfg.port, 3_000)
+      : !(await isLocalPortListening(cfg.host, cfg.port, 200));
+  const portStillInUse = !closed || serviceStillLoaded;
+  const stopped = (stoppedService || stoppedPids.length > 0) && !serviceStillLoaded;
+
+  let message: string;
+  if (serviceStillLoaded) {
+    message = `Background service (${auto.label}) is still loaded after stop attempt — run \`llmpipe autostart off\` or check launchctl/systemctl`;
+  } else if (stopped && !portStillInUse) {
+    const parts: string[] = [];
+    if (stoppedService) parts.push(`background service (${auto.label})`);
+    if (stoppedPids.length > 0) parts.push(`process pid ${stoppedPids.join(', ')}`);
+    message = `Stopped llmpipe ${parts.join(' & ')}`;
+  } else if (stopped && portStillInUse) {
+    message = `Signaled llmpipe to stop, but http://${cfg.host}:${cfg.port} is still listening (check \`llmpipe status\`)`;
+  } else if (portStillInUse) {
+    message = `Port ${cfg.port} is in use by another process that does not match this llmpipe installation`;
+  } else {
+    message = `llmpipe gateway is not running (nothing listening on http://${cfg.host}:${cfg.port})`;
+  }
+
+  return {
+    stopped,
+    stoppedService,
+    stoppedPids,
+    autostartStillEnabled: auto.installed,
+    portStillInUse,
+    message,
+  };
+}
+
 export function rotateAgentToken(homeDir: string): string {
   const generated = crypto.randomBytes(24).toString('hex');
   writeAtomicFile(path.join(homeDir, 'agent-token'), generated + '\n', 0o600);

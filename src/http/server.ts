@@ -228,15 +228,21 @@ export async function startGatewayServer(
   const runtime = createGatewayRuntime(cfg);
   await runtime.probeAll();
 
-  const server = await new Promise<ServerType>((resolve, reject) => {
-    const s = serve({
-      fetch: runtime.app.fetch,
-      hostname: cfg.host,
-      port: cfg.port,
+  let server: ServerType;
+  try {
+    server = await new Promise<ServerType>((resolve, reject) => {
+      const s = serve({
+        fetch: runtime.app.fetch,
+        hostname: cfg.host,
+        port: cfg.port,
+      });
+      s.once('listening', () => resolve(s));
+      s.once('error', (err) => reject(err));
     });
-    s.once('listening', () => resolve(s));
-    s.once('error', (err) => reject(err));
-  });
+  } catch (err) {
+    await runtime.shutdown().catch(() => {});
+    throw err;
+  }
 
   if (opts?.registerSignalHandlers !== false) {
     const onSignal = async (sig: string) => {

@@ -65,8 +65,11 @@ pnpm link --global
 # 1. Start the gateway with the interactive live Ink TUI (Model API works immediately with zero config)
 llmpipe serve --tui
 
-# 2. Optional: enable login auto-start (macOS launchd / Linux systemd --user)
+# 2. Optional: enable login auto-start, or stop/restart the background gateway anytime
 llmpipe autostart on
+llmpipe status
+llmpipe stop
+llmpipe restart
 
 # 3. Optional: interactive setup, workspace management, or hot-toggling providers (no restart needed)
 llmpipe init

@@ -65,8 +65,11 @@ pnpm link --global
 # 1. 前台启动网关并直接进入实时 Ink TUI（模型接口零配置即用，自动复用本机登录态）
 llmpipe serve --tui
 
-# 2. 可选：注册开机自启后台常驻（macOS launchd / Linux systemd --user）
+# 2. 可选：注册开机自启后台常驻，或随时查看状态 / 停止 / 重启
 llmpipe autostart on
+llmpipe status
+llmpipe stop
+llmpipe restart
 
 # 3. 可选：交互式初始化、热增删工作区白名单或热开关指定 Provider（均无需重启网关）
 llmpipe init

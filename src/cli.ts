@@ -25,6 +25,7 @@ import {
   performCleanUninstall,
   performSelfUpdate,
   restartAutostartService,
+  stopGatewayService,
   upgradeBackendCli,
 } from './runtime/service.js';
 import { parseBackendModel } from './routing.js';
@@ -34,8 +35,10 @@ function printHelp(): void {
   console.log(`llmpipe v${VERSION} — Local SDK & ACP Gateway
 
 Usage:
-  llmpipe serve [--tui] [--port N]  Start local HTTP/MCP gateway on 127.0.0.1:<port> (default 42069)
+  llmpipe serve [--tui] [--port N]  Start local HTTP/MCP gateway on 127.0.0.1:<port> (auto-attaches TUI if already running)
   llmpipe tui [--url U]             Attach interactive Ink TUI monitor & manager to a running gateway
+  llmpipe stop                      Stop running background/autostart gateway cleanly
+  llmpipe restart                   Restart background autostart gateway service
   llmpipe autostart <on|off|status|restart>  Manage login auto-start (launchd / systemd --user)
   llmpipe update [--check]          Check or update llmpipe to latest main (safe on dirty repos)
   llmpipe init                      Interactive setup (writes ~/.llmpipe/config.json)
@@ -751,6 +754,57 @@ async function runStatusCommand(subArgs: string[]): Promise<void> {
   }
 }
 
+type GatewayProbeResult =
+  | { kind: 'llmpipe'; version: string }
+  | { kind: 'auth-required' }
+  | { kind: 'other' }
+  | { kind: 'unreachable' };
+
+async function probeExistingGateway(baseUrl: string, token?: string | null): Promise<GatewayProbeResult> {
+  // R16 P2: Probe unauthenticated `/healthz` FIRST so we never send Bearer tokens to an unknown process
+  try {
+    const hz = await fetch(`${baseUrl}/healthz`, { signal: AbortSignal.timeout(1_500) });
+    if (!hz.ok) {
+      return hz.status === 401 || hz.status === 403 ? { kind: 'auth-required' } : { kind: 'other' };
+    }
+    const text = (await hz.text()).trim();
+    if (text !== 'ok') return { kind: 'other' };
+  } catch {
+    return { kind: 'unreachable' };
+  }
+
+  try {
+    const headers: Record<string, string> = {};
+    if (token) headers.authorization = `Bearer ${token}`;
+    const res = await fetch(`${baseUrl}/status`, { headers, signal: AbortSignal.timeout(1_500) });
+    if (res.status === 401 || res.status === 403) return { kind: 'auth-required' };
+    if (!res.ok) return { kind: 'other' };
+    const data = (await res.json()) as { version?: unknown; backends?: unknown };
+    if (typeof data?.version === 'string' && Boolean(data?.backends && typeof data.backends === 'object')) {
+      return { kind: 'llmpipe', version: data.version };
+    }
+    return { kind: 'other' };
+  } catch {
+    return { kind: 'other' };
+  }
+}
+
+async function runAttachedTui(cfg: ReturnType<typeof loadConfig>, baseUrl: string): Promise<void> {
+  const { runTuiApp } = await import('./tui/app.js');
+  const exitResult = await runTuiApp({
+    baseUrl,
+    homeDir: cfg.home,
+    token: cfg.token,
+    agentToken: cfg.agentToken,
+    ownsServer: false,
+  });
+  if (exitResult.requestUninstall) {
+    console.log('\nllmpipe — Clean Uninstall');
+    await performCleanUninstall(console.log);
+    console.log('\n✓ llmpipe has been cleanly removed.\n');
+  }
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const first = args[0];
@@ -777,6 +831,41 @@ async function main(): Promise<void> {
 
   if (cmd === 'autostart') {
     await runAutostartCommand(args.slice(1));
+    return;
+  }
+
+  if (cmd === 'stop') {
+    if (args.length > 1) {
+      throw new Error(`Unexpected argument "${args[1]}" for \`llmpipe stop\` (stops the local llmpipe gateway)`);
+    }
+    const cfg = loadConfig();
+    const res = await stopGatewayService(cfg);
+    console.log(`${res.stopped && !res.portStillInUse ? '✓' : '-'} ${res.message}`);
+    if (res.stopped && res.autostartStillEnabled) {
+      console.log('Note: login auto-start is still enabled; run `llmpipe autostart off` to disable on login, or `llmpipe restart` to start it again.');
+    }
+    if (res.portStillInUse) process.exit(1);
+    return;
+  }
+
+  if (cmd === 'restart') {
+    if (args.length > 1) {
+      throw new Error(`Unexpected argument "${args[1]}" for \`llmpipe restart\` (restarts the autostart gateway service)`);
+    }
+    const cfg = loadConfig();
+    const auto = getAutostartStatus();
+    if (!auto.installed) {
+      throw new Error(
+        'Autostart service is not enabled. If running manually, use `llmpipe stop` then `llmpipe serve` (or enable background service with `llmpipe autostart on`).',
+      );
+    }
+    const ok = await restartAutostartService(cfg.host, cfg.port);
+    if (!ok) {
+      throw new Error(
+        'Could not restart background service (another process may be holding the port). Run `llmpipe status` or `llmpipe stop`.',
+      );
+    }
+    console.log(`✓ Restarted background llmpipe service (http://${cfg.host}:${cfg.port})`);
     return;
   }
 
@@ -815,7 +904,59 @@ async function main(): Promise<void> {
     const portFlag = getFlagValue(args, '--port');
     const envWithPort = portFlag ? { ...process.env, LLMPIPE_PORT: portFlag } : process.env;
     let cfg = loadConfig(envWithPort);
-    let active = await startGatewayServer(cfg, { registerSignalHandlers: !withTui });
+    const baseUrl = `http://${cfg.host}:${cfg.port}`;
+
+    // Seamless UX: if an llmpipe gateway is already running on this port, `serve --tui` auto-attaches!
+    if (withTui) {
+      const preProbe = await probeExistingGateway(baseUrl, cfg.token);
+      if (preProbe.kind === 'llmpipe') {
+        if (preProbe.version !== VERSION) {
+          console.error(
+            `[llmpipe] Attaching TUI to running gateway v${preProbe.version} on ${baseUrl} (CLI is v${VERSION}; run \`llmpipe restart\` to switch to v${VERSION}).`,
+          );
+        }
+        await runAttachedTui(cfg, baseUrl);
+        return;
+      }
+      if (preProbe.kind === 'auth-required') {
+        throw new Error(
+          `Service on ${baseUrl} requires authentication (if this is llmpipe with a different LLMPIPE_TOKEN, set matching LLMPIPE_TOKEN or run \`llmpipe stop\`).`,
+        );
+      }
+    }
+
+    let active: Awaited<ReturnType<typeof startGatewayServer>>;
+    try {
+      active = await startGatewayServer(cfg, { registerSignalHandlers: !withTui });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'EADDRINUSE') {
+        let probe: GatewayProbeResult = { kind: 'unreachable' };
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (attempt > 0) await new Promise((r) => setTimeout(r, 300));
+          probe = await probeExistingGateway(baseUrl, cfg.token);
+          if (probe.kind !== 'unreachable') break;
+        }
+        if (probe.kind === 'llmpipe' && withTui) {
+          await runAttachedTui(cfg, baseUrl);
+          return;
+        }
+        if (probe.kind === 'llmpipe') {
+          throw new Error(
+            `llmpipe gateway v${probe.version} is already running on ${baseUrl} (run \`llmpipe tui\` to attach, \`llmpipe status\`, or \`llmpipe stop\`).`,
+          );
+        }
+        if (probe.kind === 'auth-required') {
+          throw new Error(
+            `Service on ${baseUrl} requires authentication (check LLMPIPE_TOKEN, run \`llmpipe status\`, or \`llmpipe stop\`).`,
+          );
+        }
+        throw new Error(
+          `Port ${cfg.port} is already in use by another process (use \`llmpipe serve --port <N>\` to choose another port).`,
+        );
+      }
+      throw err;
+    }
 
     if (withTui) {
       let exitResult: { requestUninstall?: boolean } = {};
@@ -926,19 +1067,7 @@ async function main(): Promise<void> {
     const cfg = loadConfig();
     const customUrl = getFlagValue(args, '--url');
     const baseUrl = (customUrl || `http://${cfg.host}:${cfg.port}`).replace(/\/+$/, '');
-    const { runTuiApp } = await import('./tui/app.js');
-    const exitResult = await runTuiApp({
-      baseUrl,
-      homeDir: cfg.home,
-      token: cfg.token,
-      agentToken: cfg.agentToken,
-      ownsServer: false,
-    });
-    if (exitResult.requestUninstall) {
-      console.log('\nllmpipe — Clean Uninstall');
-      await performCleanUninstall(console.log);
-      console.log('\n✓ llmpipe has been cleanly removed.\n');
-    }
+    await runAttachedTui(cfg, baseUrl);
     return;
   }
 

@@ -3,7 +3,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, render, Text, useApp, useInput, useWindowSize } from 'ink';
 import { expandHome, loadConfig, loadUserConfig, normalizeDisabledBackends, VERSION } from '../config.js';
 import { parseBackendModel } from '../routing.js';
-import { killAllTrackedChildren } from '../runtime/process.js';
+import { acquireSignalOwnership, killAllTrackedChildren } from '../runtime/process.js';
 import {
   BACKEND_CLI_SPECS,
   canonicalWorkspacePath,
@@ -447,6 +447,7 @@ function GatewayDashboard({
   const [busyUpdate, setBusyUpdate] = useState(false);
   const [busyCliUpgrade, setBusyCliUpgrade] = useState<BackendId | null>(null);
   const [cliUpgradeNote, setCliUpgradeNote] = useState<{ text: string; isError: boolean } | null>(null);
+  const [cliPendingRestartNote, setCliPendingRestartNote] = useState<string | null>(null);
   const [cliVersionOverrides, setCliVersionOverrides] = useState<Partial<Record<BackendId, string>>>({});
   const [cliCheckResults, setCliCheckResults] = useState<Partial<Record<BackendId, BackendCliVersionInfo>>>({});
   const [cliChecking, setCliChecking] = useState(false);
@@ -463,6 +464,7 @@ function GatewayDashboard({
     const cur = snapshot?.summary.startedAt ?? null;
     if (cur && prevGatewayStartedAtRef.current && cur !== prevGatewayStartedAtRef.current) {
       setCliUpgradeNote(null);
+      setCliPendingRestartNote(null);
       setUpdateStatusNote(null);
       setCliVersionOverrides({});
     }
@@ -656,6 +658,7 @@ function GatewayDashboard({
           setSavedCfgVersion((v) => v + 1);
           setRestartEpoch((e) => e + 1);
           setCliUpgradeNote(null);
+          setCliPendingRestartNote(null);
           setUpdateStatusNote(null);
           setCliVersionOverrides({});
           setAutostart(getAutostartStatus());
@@ -672,6 +675,7 @@ function GatewayDashboard({
           setAgentToken(reloaded.agentToken);
           setRestartEpoch((e) => e + 1);
           setCliUpgradeNote(null);
+          setCliPendingRestartNote(null);
           setUpdateStatusNote(null);
           setCliVersionOverrides({});
           showToast(t.manageMessages.restarted(nextUrl));
@@ -1156,6 +1160,9 @@ function GatewayDashboard({
           .replace(/\s+/g, ' ')
           .trim();
         setCliUpgradeNote({ text: singleLine, isError: false });
+        if (res.status === 'upgraded') {
+          setCliPendingRestartNote(singleLine);
+        }
         showToast(singleLine);
         if (res.status === 'upgraded') {
           void triggerQuotaRefresh(baseUrl, token).catch(() => {});
@@ -1344,6 +1351,7 @@ function GatewayDashboard({
             showToast(t.manageMessages.upgradingCli(busyCliUpgrade, BACKEND_CLI_SPECS[busyCliUpgrade].displayCommand));
             return;
           }
+          setCliUpgradeNote(null);
           setDialog(null);
           return;
         }
@@ -1779,8 +1787,8 @@ function GatewayDashboard({
       label: t.manageItems.upgradeCli,
       value: busyCliUpgrade
         ? t.manageMessages.upgradingCli(busyCliUpgrade, BACKEND_CLI_SPECS[busyCliUpgrade].displayCommand)
-        : cliUpgradeNote?.text || (detectedBackends.length > 0 ? detectedBackends.join(' · ') : '-'),
-      color: busyCliUpgrade ? 'yellow' : cliUpgradeNote?.isError ? 'red' : 'cyan',
+        : cliPendingRestartNote || (detectedBackends.length > 0 ? detectedBackends.join(' · ') : '-'),
+      color: busyCliUpgrade ? 'yellow' : cliPendingRestartNote ? 'yellow' : 'cyan',
     },
     port: { id: 'port', label: t.manageItems.port, value: String(currentPort), color: 'cyan' },
     yolo: {
@@ -2796,6 +2804,7 @@ export async function runTuiApp(options: TuiLaunchOptions): Promise<TuiExitResul
   );
   mouseStdin.enable();
 
+  const releaseSignalOwnership = acquireSignalOwnership();
   const onSignal = () => {
     mouseStdin.disable();
     instance.unmount();
@@ -2809,6 +2818,7 @@ export async function runTuiApp(options: TuiLaunchOptions): Promise<TuiExitResul
     process.off('SIGTERM', onSignal);
     process.off('SIGINT', onSignal);
     process.off('SIGHUP', onSignal);
+    releaseSignalOwnership();
     mouseStdin.dispose();
     instance.cleanup();
   }

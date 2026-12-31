@@ -15,6 +15,7 @@ import {
 import { NativeLedger } from '../ledger.js';
 import { AgentDelegationService, handleMcpHttpRequest } from '../mcp/server.js';
 import { killAllTrackedChildren } from '../runtime/process.js';
+import { acquireSignalOwnership } from '../runtime/process.js';
 import { TelemetryHub } from '../runtime/telemetry.js';
 import { TurnRunner } from '../runtime/turnRunner.js';
 import { securityMiddleware } from '../security.js';
@@ -245,6 +246,7 @@ export async function startGatewayServer(
   }
 
   if (opts?.registerSignalHandlers !== false) {
+    acquireSignalOwnership();
     const onSignal = async (sig: string) => {
       console.log(`\n[llmpipe] received ${sig}, shutting down...`);
       server.close();

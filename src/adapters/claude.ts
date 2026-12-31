@@ -238,7 +238,14 @@ export function extractClaudeResultError(msg: Record<string, unknown>, fallback:
   return fallback;
 }
 
-export function extractClaudeAgentUsage(msg: Record<string, unknown>): NormalizedUsage | undefined {
+export interface ClaudeCumulativeTotals {
+  prompt: number;
+  cached: number;
+  completion: number;
+  reasoning: number;
+}
+
+export function sumClaudeModelUsageTotals(msg: Record<string, unknown>): ClaudeCumulativeTotals | null {
   const modelUsage = msg.modelUsage as
     | Record<
         string,
@@ -251,42 +258,79 @@ export function extractClaudeAgentUsage(msg: Record<string, unknown>): Normalize
         }
       >
     | undefined;
-  if (modelUsage && typeof modelUsage === 'object' && !Array.isArray(modelUsage)) {
-    const entries = Object.values(modelUsage);
-    if (entries.length > 0) {
-      let input = 0;
-      let cacheRead = 0;
-      let cacheCreate = 0;
-      let output = 0;
-      let thinking = 0;
-      for (const m of entries) {
-        if (!m || typeof m !== 'object') continue;
-        input += Number(m.inputTokens || 0);
-        cacheRead += Number(m.cacheReadInputTokens || 0);
-        cacheCreate += Number(m.cacheCreationInputTokens || 0);
-        output += Number(m.outputTokens || 0);
-        thinking += Number(m.thinkingTokens || 0);
-      }
-      const promptTokens = input + cacheRead + cacheCreate;
-      return {
-        prompt_tokens: promptTokens,
-        completion_tokens: output,
-        total_tokens: promptTokens + output,
-        ...(cacheRead > 0 ? { prompt_tokens_details: { cached_tokens: cacheRead } } : {}),
-        ...(thinking > 0 ? { completion_tokens_details: { reasoning_tokens: thinking } } : {}),
+  if (!modelUsage || typeof modelUsage !== 'object' || Array.isArray(modelUsage)) return null;
+  const entries = Object.values(modelUsage);
+  if (entries.length === 0) return null;
+  let input = 0;
+  let cached = 0;
+  let cacheCreate = 0;
+  let completion = 0;
+  let reasoning = 0;
+  for (const m of entries) {
+    if (!m || typeof m !== 'object') continue;
+    input += Number(m.inputTokens || 0);
+    cached += Number(m.cacheReadInputTokens || 0);
+    cacheCreate += Number(m.cacheCreationInputTokens || 0);
+    completion += Number(m.outputTokens || 0);
+    reasoning += Number(m.thinkingTokens || 0);
+  }
+  return {
+    prompt: input + cached + cacheCreate,
+    cached,
+    completion,
+    reasoning,
+  };
+}
+
+function formatNormalizedUsageFromTotals(t: ClaudeCumulativeTotals): NormalizedUsage {
+  return {
+    prompt_tokens: t.prompt,
+    completion_tokens: t.completion,
+    total_tokens: t.prompt + t.completion,
+    ...(t.cached > 0 ? { prompt_tokens_details: { cached_tokens: t.cached } } : {}),
+    ...(t.reasoning > 0 ? { completion_tokens_details: { reasoning_tokens: t.reasoning } } : {}),
+  };
+}
+
+/**
+ * Extract per-turn Claude Agent usage without double-counting resumed sessions (R19 P2-1):
+ * - Fresh session: reports full `modelUsage` totals and returns `nextTotals` as baseline.
+ * - Resumed session with baseline: subtracts prior cumulative totals from `modelUsage`.
+ * - Resumed session without baseline (e.g. after gateway restart): falls back to per-turn `msg.usage`
+ *   while still capturing `nextTotals` for subsequent turns.
+ */
+export function extractClaudeAgentUsage(
+  msg: Record<string, unknown>,
+  opts?: { isResume?: boolean; previousTotals?: ClaudeCumulativeTotals },
+): { usage?: NormalizedUsage; nextTotals: ClaudeCumulativeTotals | null } {
+  const nextTotals = sumClaudeModelUsageTotals(msg);
+  if (nextTotals) {
+    if (!opts?.isResume) {
+      return { usage: formatNormalizedUsageFromTotals(nextTotals), nextTotals };
+    }
+    if (opts.previousTotals) {
+      const delta: ClaudeCumulativeTotals = {
+        prompt: Math.max(0, nextTotals.prompt - opts.previousTotals.prompt),
+        cached: Math.max(0, nextTotals.cached - opts.previousTotals.cached),
+        completion: Math.max(0, nextTotals.completion - opts.previousTotals.completion),
+        reasoning: Math.max(0, nextTotals.reasoning - opts.previousTotals.reasoning),
       };
+      return { usage: formatNormalizedUsageFromTotals(delta), nextTotals };
     }
   }
   const u = msg.usage as Record<string, number> | undefined;
-  if (!u) return undefined;
+  if (!u) return { usage: undefined, nextTotals };
   const cacheRead = Number(u.cache_read_input_tokens || 0);
   const p = Number(u.input_tokens || 0) + cacheRead + Number(u.cache_creation_input_tokens || 0);
   const c = Number(u.output_tokens || 0);
   return {
-    prompt_tokens: p,
-    completion_tokens: c,
-    total_tokens: p + c,
-    ...(cacheRead > 0 ? { prompt_tokens_details: { cached_tokens: cacheRead } } : {}),
+    usage: {
+      prompt_tokens: p,
+      completion_tokens: c,
+      total_tokens: p + c,
+      ...(cacheRead > 0 ? { prompt_tokens_details: { cached_tokens: cacheRead } } : {}),
+    },
+    nextTotals,
   };
 }
 
@@ -436,6 +480,7 @@ export class ClaudeAdapter {
   // P1-5: Per-session mutex & cwd map for Mode B
   private readonly busyAgentSessions = new Set<string>();
   private readonly knownAgentCwds = new Map<string, string>();
+  private readonly lastAgentModelTotals = new Map<string, ClaudeCumulativeTotals>();
   private readonly activeAgentControllers = new Map<string, { abort: AbortController; pid: number | null }>();
 
   constructor(cfg: AppConfig, ledger: NativeLedger, telemetry?: TelemetryHub) {
@@ -1320,7 +1365,15 @@ export class ClaudeAdapter {
             throw new GatewayError(502, 'agent_failed', extractClaudeResultError(msg, 'claude agent failed'));
           }
           stopReason = String(msg.subtype || 'success');
-          usage = extractClaudeAgentUsage(msg);
+          const previousTotals = sessionId ? this.lastAgentModelTotals.get(sessionId) : undefined;
+          const extracted = extractClaudeAgentUsage(msg, {
+            isResume: Boolean(input.sessionId),
+            previousTotals,
+          });
+          usage = extracted.usage;
+          if (sessionId && extracted.nextTotals) {
+            this.lastAgentModelTotals.set(sessionId, extracted.nextTotals);
+          }
         }
       }
 

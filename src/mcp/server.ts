@@ -55,7 +55,13 @@ export function normalizeAgentModelForBackend(backend: BackendId, rawModel?: str
     const prefix = trimmed.slice(0, slashIdx).toLowerCase();
     if (prefix === backend) {
       const stripped = trimmed.slice(slashIdx + 1).trim();
-      return stripped || undefined;
+      if (!stripped) return undefined;
+      // R19 P1: OpenCode has its own built-in `opencode/*` provider (e.g. `opencode/big-pickle`),
+      // so only strip a leading `opencode/` wrapper when the remainder still has a provider/model slash.
+      if (backend === 'opencode' && !stripped.includes('/')) {
+        return trimmed;
+      }
+      return stripped;
     }
     if ((BACKEND_IDS as readonly string[]).includes(prefix)) {
       throw new GatewayError(

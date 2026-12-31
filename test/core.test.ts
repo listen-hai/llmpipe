@@ -26,7 +26,7 @@ import {
 } from '../src/ledger.js';
 import { parseBackendModel, resolveBackendTarget } from '../src/routing.js';
 import { estimateUsageCostUsd } from '../src/runtime/pricing.js';
-import { sanitizeChildEnv } from '../src/runtime/process.js';
+import { acquireSignalOwnership, hasActiveSignalOwner, sanitizeChildEnv } from '../src/runtime/process.js';
 import { RunningSemaphore } from '../src/runtime/semaphore.js';
 import {
   buildLaunchdPlist,
@@ -989,6 +989,15 @@ describe('adapter helpers', () => {
       expect(res2.status).toBe('up-to-date');
       expect(res2.outputSummary).toBe('Already up to date');
 
+      // Agy / vendor wording ("You are already on the latest version." / "up-to-date") also reports 'up-to-date'
+      const resAgyUpToDate = await upgradeBackendCli('codex', cfgStub, {
+        execOverride: async (_file, args) => {
+          if (args[0] === '--version') return { stdout: `${codexVer}\n`, stderr: '' };
+          return { stdout: '✓ You are already on the latest version.\n', stderr: '' };
+        },
+      });
+      expect(resAgyUpToDate.status).toBe('up-to-date');
+
       // Package-manager notice with unchanged version reports status='unchanged' (not falsely 'up-to-date')
       const res3 = await upgradeBackendCli('codex', cfgStub, {
         execOverride: async (_file, args) => {
@@ -1352,12 +1361,15 @@ describe('adapter helpers', () => {
   });
 
   it('covers Round 18 audit regressions (agent model prefix, Claude parts/errors/usage, replay spend, CLI subcommand)', () => {
-    // P1-1: Coding Agent model prefix normalization
+    // P1-1 + R19 P1: Coding Agent model prefix normalization (preserves opencode/* built-in provider models)
     expect(normalizeAgentModelForBackend('codex', 'codex/gpt-6.2-sol')).toBe('gpt-6.2-sol');
     expect(normalizeAgentModelForBackend('claude', 'claude/sonnet')).toBe('sonnet');
+    expect(normalizeAgentModelForBackend('opencode', 'opencode/big-pickle')).toBe('opencode/big-pickle');
+    expect(normalizeAgentModelForBackend('opencode', 'opencode/opencode/big-pickle')).toBe('opencode/big-pickle');
     expect(normalizeAgentModelForBackend('opencode', 'opencode/anthropic/claude-sonnet-4')).toBe('anthropic/claude-sonnet-4');
     expect(normalizeAgentModelForBackend('opencode', 'anthropic/claude-sonnet-4')).toBe('anthropic/claude-sonnet-4');
     expect(normalizeAgentModelForBackend('codex', 'codex/')).toBeUndefined();
+    expect(normalizeAgentModelForBackend('opencode', 'opencode/')).toBeUndefined();
     expect(() => normalizeAgentModelForBackend('codex', 'claude/sonnet')).toThrow(/does not match/);
 
     // P2-4: Claude Model API accepts input_file PDF and rejects unsupported content part types
@@ -1389,8 +1401,9 @@ describe('adapter helpers', () => {
       'explicit error',
     );
 
-    // P2-3: Claude agent usage prefers modelUsage with cached_tokens + reasoning_tokens
-    const fromModelUsage = extractClaudeAgentUsage({
+    // P2-3 + R19 P2-1: Claude agent usage prefers modelUsage with cached_tokens + reasoning_tokens,
+    // emits deltas on resumed sessions, and falls back to per-turn msg.usage when resuming without baseline
+    const turn1 = extractClaudeAgentUsage({
       modelUsage: {
         'claude-sonnet': {
           inputTokens: 100,
@@ -1407,13 +1420,66 @@ describe('adapter helpers', () => {
         },
       },
     });
-    expect(fromModelUsage).toEqual({
+    expect(turn1.usage).toEqual({
       prompt_tokens: 570,
       completion_tokens: 90,
       total_tokens: 660,
       prompt_tokens_details: { cached_tokens: 400 },
       completion_tokens_details: { reasoning_tokens: 30 },
     });
+
+    const turn2Delta = extractClaudeAgentUsage(
+      {
+        modelUsage: {
+          'claude-sonnet': {
+            inputTokens: 140,
+            cacheReadInputTokens: 900,
+            cacheCreationInputTokens: 50,
+            outputTokens: 130,
+            thinkingTokens: 45,
+          },
+          'claude-haiku': {
+            inputTokens: 20,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            outputTokens: 10,
+          },
+        },
+      },
+      { isResume: true, previousTotals: turn1.nextTotals! },
+    );
+    expect(turn2Delta.usage).toEqual({
+      prompt_tokens: 540,
+      completion_tokens: 50,
+      total_tokens: 590,
+      prompt_tokens_details: { cached_tokens: 500 },
+      completion_tokens_details: { reasoning_tokens: 15 },
+    });
+
+    const coldResume = extractClaudeAgentUsage(
+      {
+        modelUsage: {
+          'claude-sonnet': { inputTokens: 5000, cacheReadInputTokens: 10000, cacheCreationInputTokens: 0, outputTokens: 2000 },
+        },
+        usage: { input_tokens: 60, cache_read_input_tokens: 240, cache_creation_input_tokens: 0, output_tokens: 40 },
+      },
+      { isResume: true },
+    );
+    expect(coldResume.usage).toEqual({
+      prompt_tokens: 300,
+      completion_tokens: 40,
+      total_tokens: 340,
+      prompt_tokens_details: { cached_tokens: 240 },
+    });
+    expect(coldResume.nextTotals?.prompt).toBe(15000);
+
+    // R19 P2-2: Explicit signal ownership ref-counting
+    expect(hasActiveSignalOwner()).toBe(false);
+    const releaseSig = acquireSignalOwnership();
+    expect(hasActiveSignalOwner()).toBe(true);
+    releaseSig();
+    releaseSig(); // idempotent
+    expect(hasActiveSignalOwner()).toBe(false);
 
     // P2-2: Idempotent cache replays never double-count tokens or spend
     const hub = new TelemetryHub();

@@ -323,7 +323,7 @@ install_from_source() {
     exit 1
   fi
   if [ -d "$APP_DIR/.git" ]; then
-    if [ -n "$(git -C "$APP_DIR" status --porcelain 2>/dev/null)" ]; then
+    if [ -n "$(git -C "$APP_DIR" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
       echo "Error: $APP_DIR has uncommitted changes; commit/stash them or remove $APP_DIR before reinstalling." >&2
       exit 1
     fi
@@ -342,7 +342,7 @@ install_from_source() {
     pnpm install --frozen-lockfile
     pnpm run build
   else
-    npm install
+    npm install --no-package-lock
     npm run build
   fi
 

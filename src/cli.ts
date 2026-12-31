@@ -13,7 +13,7 @@ import {
   VERSION,
 } from './config.js';
 import { createGatewayRuntime, startGatewayServer } from './http/server.js';
-import { killAllTrackedChildren } from './runtime/process.js';
+import { hasActiveSignalOwner, killAllTrackedChildren } from './runtime/process.js';
 import {
   canonicalWorkspacePath,
   detectInstallMethod,
@@ -1151,13 +1151,13 @@ async function main(): Promise<void> {
   process.exit(1);
 }
 
-// R18 P2-7: Clean up detached child process groups on Ctrl+C / SIGTERM when no command-specific handler owns the signal
+// R18 P2-7 / R19 P2-2: Clean up detached child process groups on Ctrl+C / SIGTERM when no command owns the signal
 for (const [sig, code] of [
   ['SIGINT', 130],
   ['SIGTERM', 143],
 ] as const) {
   process.on(sig, () => {
-    if (process.listenerCount(sig) > 1) return;
+    if (hasActiveSignalOwner()) return;
     killAllTrackedChildren();
     process.exit(code);
   });

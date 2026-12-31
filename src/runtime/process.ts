@@ -2,6 +2,26 @@ import type { ChildProcess } from 'node:child_process';
 
 const trackedPids = new Set<number>();
 let shutdownInstalled = false;
+let activeSignalOwners = 0;
+
+/**
+ * Explicitly claim SIGINT/SIGTERM ownership (e.g. long-running HTTP server or active Ink TUI).
+ * Prevents default CLI cleanup handlers from racing active commands while avoiding brittle
+ * `process.listenerCount` checks (Ink's `signal-exit` leaves a listener after unmount).
+ */
+export function acquireSignalOwnership(): () => void {
+  activeSignalOwners += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeSignalOwners = Math.max(0, activeSignalOwners - 1);
+  };
+}
+
+export function hasActiveSignalOwner(): boolean {
+  return activeSignalOwners > 0;
+}
 
 /**
  * Strip gateway secrets, provider API keys, and cloud routing overrides by default (P1-12).

@@ -2235,7 +2235,10 @@ export async function upgradeBackendCli(
     const currSemver = extractSemverToken(curr);
     const versionChanged = Boolean(currSemver && prevSemver && currSemver !== prevSemver);
     const explicitlyUpToDate =
-      !outputSummary || /already\s+(?:up[- ]to[- ]date|latest)|no\s+updates?\s+available|up\s+to\s+date/i.test(outputSummary);
+      !outputSummary ||
+      /already\s+(?:up[- ]to[- ]date|installed|(?:(?:on|at|using|running)\s+(?:the\s+)?)?latest)|no\s+updates?\s+available|\bup[- ]to[- ]date\b/i.test(
+        outputSummary,
+      );
 
     let status: 'upgraded' | 'up-to-date' | 'unchanged';
     let message: string;

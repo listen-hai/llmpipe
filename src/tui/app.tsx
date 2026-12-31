@@ -452,9 +452,20 @@ function GatewayDashboard({
   const cliBackendEpochRef = useRef<Partial<Record<BackendId, number>>>({});
   const cliCheckAbortRef = useRef<AbortController | null>(null);
   const cliRecheckAbortsRef = useRef<Partial<Record<BackendId, AbortController>>>({});
+  const prevGatewayStartedAtRef = useRef<string | null>(null);
   const isMountedRef = useRef(true);
   const [updateStatusNote, setUpdateStatusNote] = useState<{ text: string; isError: boolean } | null>(null);
   const installInfo = useMemo(() => detectInstallMethod(homeDir), [homeDir]);
+
+  useEffect(() => {
+    const cur = snapshot?.summary.startedAt ?? null;
+    if (cur && prevGatewayStartedAtRef.current && cur !== prevGatewayStartedAtRef.current) {
+      setCliUpgradeNote(null);
+      setUpdateStatusNote(null);
+      setCliVersionOverrides({});
+    }
+    if (cur) prevGatewayStartedAtRef.current = cur;
+  }, [snapshot?.summary.startedAt]);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -642,6 +653,9 @@ function GatewayDashboard({
           setAgentToken(next.agentToken);
           setSavedCfgVersion((v) => v + 1);
           setRestartEpoch((e) => e + 1);
+          setCliUpgradeNote(null);
+          setUpdateStatusNote(null);
+          setCliVersionOverrides({});
           setAutostart(getAutostartStatus());
           showToast(t.manageMessages.restarted(next.baseUrl));
           return;
@@ -655,6 +669,9 @@ function GatewayDashboard({
           setToken(reloaded.token);
           setAgentToken(reloaded.agentToken);
           setRestartEpoch((e) => e + 1);
+          setCliUpgradeNote(null);
+          setUpdateStatusNote(null);
+          setCliVersionOverrides({});
           showToast(t.manageMessages.restarted(nextUrl));
         } else {
           showToast(t.manageMessages.restartUnmanaged);
@@ -1127,7 +1144,11 @@ function GatewayDashboard({
         }
         const singleLine = (
           res.status === 'upgraded'
-            ? `${res.message} — restart gateway to switch running daemons`
+            ? t.manageMessages.upgradeCliRestartHint(
+                target,
+                formatCliVersion(res.previousVersion),
+                formatCliVersion(res.currentVersion),
+              )
             : res.message
         )
           .replace(/\s+/g, ' ')
@@ -2185,7 +2206,7 @@ function GatewayDashboard({
                       const sel = idx === manageIdx;
                       return (
                         <Box key={row.id} flexDirection="row" height={1} flexShrink={0} overflow="hidden">
-                          <Box width={30} flexShrink={0}>
+                          <Box width={33} paddingRight={2} flexShrink={0}>
                             <Text color={sel ? 'cyan' : undefined} bold={sel} wrap="truncate-end">
                               {sel ? '▸ ' : '  '}
                               {row.label}
@@ -2218,7 +2239,7 @@ function GatewayDashboard({
                         const sel = idx === manageIdx;
                         return (
                           <Box key={row.id} flexDirection="row" height={1} flexShrink={0} overflow="hidden">
-                            <Box width={30} flexShrink={0}>
+                            <Box width={33} paddingRight={2} flexShrink={0}>
                               <Text color={sel ? 'cyan' : undefined} bold={sel} wrap="truncate-end">
                                 {sel ? '▸ ' : '  '}
                                 {row.label}

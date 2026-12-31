@@ -138,6 +138,7 @@ export interface TuiStrings {
     updating: string;
     updateFailed: (msg: string) => string;
     upgradingCli: (name: string, cmd: string) => string;
+    upgradeCliRestartHint: (name: string, prev: string, curr: string) => string;
     upgradeCliFailed: (name: string, msg: string) => string;
     restarting: string;
     restarted: (url: string) => string;
@@ -304,6 +305,7 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       updating: 'Checking & updating llmpipe...',
       updateFailed: (m) => `Update failed: ${m}`,
       upgradingCli: (name, cmd) => `Upgrading ${name} via \`${cmd}\`...`,
+      upgradeCliRestartHint: (name, prev, curr) => `${name}: ${prev} → ${curr} — restart gateway to apply`,
       upgradeCliFailed: (name, msg) => `${name} upgrade failed: ${msg}`,
       restarting: 'Restarting gateway...',
       restarted: (u) => `Gateway restarted on ${u}`,
@@ -473,6 +475,7 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       updating: '正在检查并更新 llmpipe...',
       updateFailed: (m) => `更新失败: ${m}`,
       upgradingCli: (name, cmd) => `正在通过 \`${cmd}\` 升级 ${name}...`,
+      upgradeCliRestartHint: (name, prev, curr) => `${name}: ${prev} → ${curr} — 请重启网关生效`,
       upgradeCliFailed: (name, msg) => `${name} 升级失败: ${msg}`,
       restarting: '正在重启网关...',
       restarted: (u) => `网关已在 ${u} 重启完成`,

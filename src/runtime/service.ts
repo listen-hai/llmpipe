@@ -1460,11 +1460,17 @@ export async function performSelfUpdate(
   }
 }
 
+export type UpstreamLatestSource =
+  | { kind: 'text-url'; url: string }
+  | { kind: 'npm'; packageName: string; distTag?: string }
+  | { kind: 'github-release'; repoSlug: string };
+
 export interface BackendCliSpec {
   backend: BackendId;
   versionArgs: string[];
   upgradeArgs: string[];
   checkArgs?: string[];
+  upstreamSources?: UpstreamLatestSource[];
   displayCommand: string;
 }
 
@@ -1479,12 +1485,23 @@ export const BACKEND_CLI_SPECS: Record<BackendId, BackendCliSpec> = {
     backend: 'claude',
     versionArgs: ['--version'],
     upgradeArgs: ['update'],
+    upstreamSources: [
+      {
+        kind: 'text-url',
+        url: 'https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/latest',
+      },
+      { kind: 'npm', packageName: '@anthropic-ai/claude-code' },
+    ],
     displayCommand: 'claude update',
   },
   codex: {
     backend: 'codex',
     versionArgs: ['--version'],
     upgradeArgs: ['update'],
+    upstreamSources: [
+      { kind: 'npm', packageName: '@openai/codex' },
+      { kind: 'github-release', repoSlug: 'openai/codex' },
+    ],
     displayCommand: 'codex update',
   },
   grok: {
@@ -1498,6 +1515,7 @@ export const BACKEND_CLI_SPECS: Record<BackendId, BackendCliSpec> = {
     backend: 'opencode',
     versionArgs: ['--version'],
     upgradeArgs: ['upgrade'],
+    upstreamSources: [{ kind: 'github-release', repoSlug: 'anomalyco/opencode' }],
     displayCommand: 'opencode upgrade',
   },
 };
@@ -1529,7 +1547,7 @@ export interface BackendCliUpgradeResult {
 type CliExecFn = (
   file: string,
   args: string[],
-  opts: { cwd: string; timeout: number; env: NodeJS.ProcessEnv },
+  opts: { cwd: string; timeout: number; env: NodeJS.ProcessEnv; signal?: AbortSignal },
 ) => Promise<{ stdout: string; stderr: string }>;
 
 export function getBackendBinPath(
@@ -1565,7 +1583,8 @@ function stripControlChars(raw: string): string {
   return stripVTControlCharacters(raw).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '');
 }
 
-const SEMVER_RE = /\b\d+\.\d+\.\d+(?:[-+][\w.-]+)?\b/;
+const SEMVER_RE =
+  /(?:^|[^\w.])[vV]?(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?![\w-]|\.\w)/;
 
 function parseFirstVersionLine(raw: string): string | null {
   const lines = stripControlChars(raw)
@@ -1577,10 +1596,173 @@ function parseFirstVersionLine(raw: string): string | null {
   return (semverLine ?? lines[0]!).slice(0, 80);
 }
 
+/** Extract clean semver (without leading `v`) from CLI version strings like `opencode v2.6.7` or `grok 2.0.31 (6601fc1d2)`. */
+export function extractStrictSemver(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const m = SEMVER_RE.exec(stripControlChars(raw));
+  return m?.[1] ?? null;
+}
+
+/** Format a CLI version string cleanly for UI/CLI display (prefers pure semver; falls back to trimmed raw string). */
+export function formatCliVersion(raw: string | null | undefined): string {
+  if (!raw) return '-';
+  const cleaned = stripControlChars(raw).trim();
+  if (!cleaned) return '-';
+  return extractStrictSemver(cleaned) ?? cleaned;
+}
+
 function extractSemverToken(versionLine: string | null): string | null {
   if (!versionLine) return null;
-  const m = SEMVER_RE.exec(versionLine);
-  return m ? m[0] : versionLine;
+  return extractStrictSemver(versionLine) ?? versionLine;
+}
+
+const UPSTREAM_CHECK_TIMEOUT_MS = 6_000;
+const MAX_TEXT_VERSION_BYTES = 256;
+const MAX_JSON_VERSION_BYTES = 512 * 1024;
+
+function buildFetchSignal(signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(UPSTREAM_CHECK_TIMEOUT_MS);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
+async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string | null> {
+  if (!res.body) {
+    const text = await res.text();
+    return Buffer.byteLength(text, 'utf8') <= maxBytes ? text : null;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength))).toString('utf8');
+}
+
+function resolveClaudeUpdateChannel(claudeConfigDir: string | null | undefined): 'latest' | 'stable' {
+  try {
+    const baseDir = claudeConfigDir || path.join(os.homedir(), '.claude');
+    const settingsPath = path.join(baseDir, 'settings.json');
+    if (!fs.existsSync(settingsPath)) return 'latest';
+    const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as { autoUpdatesChannel?: unknown };
+    return parsed?.autoUpdatesChannel === 'stable' ? 'stable' : 'latest';
+  } catch {
+    return 'latest';
+  }
+}
+
+function resolveUpstreamSources(
+  backend: BackendId,
+  spec: BackendCliSpec,
+  cfg: Pick<AppConfig, 'claudeConfigDir'>,
+): UpstreamLatestSource[] | undefined {
+  if (backend === 'claude') {
+    const channel = resolveClaudeUpdateChannel(cfg.claudeConfigDir);
+    return [
+      {
+        kind: 'text-url',
+        url: `https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/${channel}`,
+      },
+      { kind: 'npm', packageName: '@anthropic-ai/claude-code', distTag: channel },
+    ];
+  }
+  return spec.upstreamSources;
+}
+
+async function fetchLatestFromUpstreamSource(
+  source: UpstreamLatestSource,
+  fetchFn: typeof fetch,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  if (signal?.aborted) return null;
+  if (source.kind === 'text-url') {
+    const res = await fetchFn(source.url, { signal: buildFetchSignal(signal) });
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return null;
+    }
+    const raw = await readBoundedResponseText(res, MAX_TEXT_VERSION_BYTES);
+    if (!raw) return null;
+    const firstLine = raw.trim().split(/\r?\n/)[0]?.trim() ?? '';
+    return extractStrictSemver(firstLine);
+  }
+  if (source.kind === 'npm') {
+    const tag = source.distTag || 'latest';
+    const res = await fetchFn(`https://registry.npmjs.org/${source.packageName}/${tag}`, {
+      headers: { accept: 'application/json', 'user-agent': `llmpipe/${VERSION}` },
+      signal: buildFetchSignal(signal),
+    });
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return null;
+    }
+    const raw = await readBoundedResponseText(res, MAX_JSON_VERSION_BYTES);
+    if (!raw) return null;
+    const data = JSON.parse(raw) as { version?: unknown };
+    return typeof data?.version === 'string' ? extractStrictSemver(data.version) : null;
+  }
+  if (source.kind === 'github-release') {
+    // Primary: zero-rate-limit HTTP 302 redirect on /releases/latest
+    try {
+      const webRes = await fetchFn(`https://github.com/${source.repoSlug}/releases/latest`, {
+        redirect: 'manual',
+        signal: buildFetchSignal(signal),
+      });
+      const location = webRes.headers.get('location') || '';
+      await webRes.body?.cancel().catch(() => {});
+      const tagMatch = /\/releases\/tag\/([^/?#]+)$/.exec(location);
+      if (tagMatch?.[1]) {
+        const semver = extractStrictSemver(decodeURIComponent(tagMatch[1]));
+        if (semver) return semver;
+      }
+    } catch {
+      if (signal?.aborted) return null;
+      // fall through to GitHub REST API
+    }
+    if (signal?.aborted) return null;
+    const apiRes = await fetchFn(`https://api.github.com/repos/${source.repoSlug}/releases/latest`, {
+      headers: { accept: 'application/vnd.github+json', 'user-agent': `llmpipe/${VERSION}` },
+      signal: buildFetchSignal(signal),
+    });
+    if (!apiRes.ok) {
+      await apiRes.body?.cancel().catch(() => {});
+      return null;
+    }
+    const raw = await readBoundedResponseText(apiRes, MAX_JSON_VERSION_BYTES);
+    if (!raw) return null;
+    const data = JSON.parse(raw) as { tag_name?: unknown };
+    return typeof data?.tag_name === 'string' ? extractStrictSemver(data.tag_name) : null;
+  }
+  return null;
+}
+
+async function fetchUpstreamLatestCliVersion(
+  sources: UpstreamLatestSource[],
+  fetchFn: typeof fetch,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  for (const src of sources) {
+    if (signal?.aborted) return null;
+    try {
+      const ver = await fetchLatestFromUpstreamSource(src, fetchFn, signal);
+      if (ver) return ver;
+    } catch {
+      // try next fallback source
+    }
+  }
+  return null;
 }
 
 function extractCompactOutputSummary(stdout: string, stderr: string): string | null {
@@ -1606,7 +1788,7 @@ function parseCheckUpdateJson(raw: string): { latestVersion: string | null; upda
     try {
       const parsed = JSON.parse(text) as Record<string, unknown>;
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
-      const latest =
+      const rawLatest =
         typeof parsed.latestVersion === 'string'
           ? parsed.latestVersion
           : typeof parsed.latest === 'string'
@@ -1614,6 +1796,8 @@ function parseCheckUpdateJson(raw: string): { latestVersion: string | null; upda
             : typeof parsed.availableVersion === 'string'
               ? parsed.availableVersion
               : null;
+      // R17 P2-10: Sanitize after JSON.parse so escaped `\u001b` cannot survive into terminal output
+      const latest = rawLatest ? stripControlChars(rawLatest).trim().slice(0, 64) || null : null;
       const avail =
         typeof parsed.updateAvailable === 'boolean'
           ? parsed.updateAvailable
@@ -1637,10 +1821,14 @@ function parseCheckUpdateJson(raw: string): { latestVersion: string | null; upda
 function runDetachedCliProcess(
   file: string,
   args: string[],
-  opts: { cwd: string; timeout: number; env: NodeJS.ProcessEnv; maxBytes?: number },
+  opts: { cwd: string; timeout: number; env: NodeJS.ProcessEnv; maxBytes?: number; signal?: AbortSignal },
 ): Promise<{ stdout: string; stderr: string }> {
   const maxBytes = opts.maxBytes ?? 4 * 1024 * 1024;
   return new Promise((resolve, reject) => {
+    if (opts.signal?.aborted) {
+      reject(new Error('aborted'));
+      return;
+    }
     const child = spawn(file, args, {
       cwd: opts.cwd,
       env: opts.env,
@@ -1674,23 +1862,33 @@ function runDetachedCliProcess(
     child.stderr?.on('data', (c: Buffer) => appendChunk(c, 'err'));
 
     let killTimer: NodeJS.Timeout | null = null;
-    const timeoutTimer = setTimeout(() => {
-      timedOut = true;
+    const terminateChild = (graceMs: number) => {
       if (child.pid) {
         killProcessGroup(child.pid, 'SIGTERM');
         killTimer = setTimeout(() => {
           if (child.pid) killProcessGroup(child.pid, 'SIGKILL');
-        }, 3_000);
+        }, graceMs);
         killTimer.unref();
       }
+    };
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      terminateChild(3_000);
     }, opts.timeout);
     timeoutTimer.unref();
+
+    const onAbort = () => {
+      terminateChild(1_000);
+      finish(new Error('aborted'));
+    };
+    opts.signal?.addEventListener('abort', onAbort, { once: true });
 
     const finish = (err: Error | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timeoutTimer);
       if (killTimer) clearTimeout(killTimer);
+      opts.signal?.removeEventListener('abort', onAbort);
       if (err) reject(err);
       else resolve({ stdout, stderr });
     };
@@ -1795,7 +1993,7 @@ function acquireBackendUpgradeLock(homeDir: string, backend: BackendId): () => v
 export async function inspectBackendCliVersion(
   backend: BackendId,
   cfg: Pick<AppConfig, 'emptyCwd' | 'codexHome' | 'claudeConfigDir' | 'agyBin' | 'claudeBin' | 'codexBin' | 'grokBin' | 'opencodeBin'>,
-  opts?: { checkLatest?: boolean; execOverride?: CliExecFn },
+  opts?: { checkLatest?: boolean; execOverride?: CliExecFn; fetchOverride?: typeof fetch; signal?: AbortSignal },
 ): Promise<BackendCliVersionInfo> {
   const spec = BACKEND_CLI_SPECS[backend];
   const binPath = getBackendBinPath(cfg, backend);
@@ -1822,12 +2020,13 @@ export async function inspectBackendCliVersion(
   const execFn: CliExecFn =
     opts?.execOverride ??
     ((file, args, execOpts) => runDetachedCliProcess(file, args, { ...execOpts, maxBytes: 1024 * 1024 }));
+  const fetchFn: typeof fetch = opts?.fetchOverride ?? fetch;
 
   const env = buildBackendCliEnv(cfg, backend, binPath);
   const cwd = fs.existsSync(cfg.emptyCwd) ? cfg.emptyCwd : os.tmpdir();
   let currentVersion: string | null = null;
   try {
-    const out = await execFn(binPath, spec.versionArgs, { cwd, timeout: 10_000, env });
+    const out = await execFn(binPath, spec.versionArgs, { cwd, timeout: 10_000, env, signal: opts?.signal });
     currentVersion = parseFirstVersionLine(out.stdout) ?? parseFirstVersionLine(out.stderr);
   } catch {
     currentVersion = null;
@@ -1837,30 +2036,45 @@ export async function inspectBackendCliVersion(
   let updateAvailable: boolean | null = null;
   let checkStatus: 'ok' | 'unsupported' | 'failed' | undefined;
   if (opts?.checkLatest) {
-    if (!spec.checkArgs) {
-      checkStatus = 'unsupported';
-    } else {
+    const currentSemver = extractStrictSemver(currentVersion);
+    const upstreamSources = resolveUpstreamSources(backend, spec, cfg);
+    if (opts.signal?.aborted) {
+      checkStatus = 'failed';
+    } else if (spec.checkArgs) {
+      let parsed: { latestVersion: string | null; updateAvailable: boolean | null } | null = null;
       try {
-        const checkOut = await execFn(binPath, spec.checkArgs, { cwd, timeout: 15_000, env });
-        const parsed = parseCheckUpdateJson(checkOut.stdout);
-        if (parsed) {
-          latestVersion = parsed.latestVersion;
-          updateAvailable = parsed.updateAvailable;
-          checkStatus = 'ok';
-        } else {
-          checkStatus = 'failed';
-        }
+        const checkOut = await execFn(binPath, spec.checkArgs, { cwd, timeout: 15_000, env, signal: opts?.signal });
+        parsed = parseCheckUpdateJson(checkOut.stdout);
       } catch (err) {
-        const errStdout = typeof (err as { stdout?: unknown })?.stdout === 'string' ? (err as { stdout: string }).stdout : '';
-        const parsed = errStdout ? parseCheckUpdateJson(errStdout) : null;
-        if (parsed) {
-          latestVersion = parsed.latestVersion;
-          updateAvailable = parsed.updateAvailable;
-          checkStatus = 'ok';
-        } else {
-          checkStatus = 'failed';
-        }
+        const errStdout =
+          typeof (err as { stdout?: unknown })?.stdout === 'string' ? (err as { stdout: string }).stdout : '';
+        parsed = errStdout ? parseCheckUpdateJson(errStdout) : null;
       }
+      if (parsed) {
+        const normalizedLatest = extractStrictSemver(parsed.latestVersion) ?? parsed.latestVersion;
+        latestVersion = normalizedLatest;
+        if (parsed.updateAvailable !== null) {
+          updateAvailable = parsed.updateAvailable;
+        } else if (currentSemver && normalizedLatest && extractStrictSemver(normalizedLatest)) {
+          updateAvailable = compareSemver(normalizedLatest, currentSemver) > 0;
+        } else {
+          updateAvailable = null;
+        }
+        checkStatus = 'ok';
+      } else {
+        checkStatus = 'failed';
+      }
+    } else if (upstreamSources && upstreamSources.length > 0) {
+      const latest = await fetchUpstreamLatestCliVersion(upstreamSources, fetchFn, opts?.signal);
+      if (latest) {
+        latestVersion = latest;
+        updateAvailable = currentSemver ? compareSemver(latest, currentSemver) > 0 : null;
+        checkStatus = 'ok';
+      } else {
+        checkStatus = 'failed';
+      }
+    } else {
+      checkStatus = 'unsupported';
     }
   }
 
@@ -1879,9 +2093,10 @@ export async function inspectBackendCliVersion(
 
 export async function listBackendCliVersions(
   cfg: Pick<AppConfig, 'emptyCwd' | 'codexHome' | 'claudeConfigDir' | 'agyBin' | 'claudeBin' | 'codexBin' | 'grokBin' | 'opencodeBin'>,
-  opts?: { checkLatest?: boolean; execOverride?: CliExecFn },
+  opts?: { checkLatest?: boolean; execOverride?: CliExecFn; fetchOverride?: typeof fetch; backends?: BackendId[]; signal?: AbortSignal },
 ): Promise<BackendCliVersionInfo[]> {
-  return Promise.all(BACKEND_IDS.map((b) => inspectBackendCliVersion(b, cfg, opts)));
+  const targets = opts?.backends ?? BACKEND_IDS;
+  return Promise.all(targets.map((b) => inspectBackendCliVersion(b, cfg, opts)));
 }
 
 /**

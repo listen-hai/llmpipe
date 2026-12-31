@@ -27,6 +27,8 @@ import {
   buildSystemdUnit,
   compareSemver,
   detectInstallMethod,
+  extractStrictSemver,
+  formatCliVersion,
   inspectBackendCliVersion,
   isLlmpipeOwnedAppDir,
   parseSha256Sums,
@@ -1018,6 +1020,213 @@ describe('adapter helpers', () => {
       expect(grokNonZero.checkStatus).toBe('ok');
       expect(grokNonZero.updateAvailable).toBe(true);
       expect(grokNonZero.latestVersion).toBe('2.0.99');
+
+      // Clean semver extraction handles v-prefixed, suffix-decorated, punctuation, and GitHub tag formats
+      expect(extractStrictSemver('1.6.6')).toBe('1.6.6');
+      expect(extractStrictSemver('V1.2.3')).toBe('1.2.3');
+      expect(extractStrictSemver('Version 1.2.3.')).toBe('1.2.3');
+      expect(extractStrictSemver('1.2.3-beta.')).toBe('1.2.3-beta');
+      expect(extractStrictSemver('2.1.358 (Claude Code)')).toBe('2.1.358');
+      expect(extractStrictSemver('codex-cli 0.180.0')).toBe('0.180.0');
+      expect(extractStrictSemver('grok 2.0.31 (6601fc1d2)')).toBe('2.0.31');
+      expect(extractStrictSemver('opencode v2.6.7')).toBe('2.6.7');
+      expect(extractStrictSemver('rust-v0.180.0')).toBe('0.180.0');
+      expect(extractStrictSemver('0.181.0-alpha.10')).toBe('0.181.0-alpha.10');
+      expect(extractStrictSemver('1.2.3.4')).toBeNull();
+      expect(formatCliVersion('grok 2.0.31 (6601fc1d2)')).toBe('2.0.31');
+      expect(formatCliVersion('opencode v2.6.7')).toBe('2.6.7');
+      expect(formatCliVersion(null)).toBe('-');
+
+      // Upstream latest-version checks across text-url, npm, github-release (302 + API fallback), and unsupported
+      const claudeCfgDir = path.join(tmpRoot, '.claude-stable');
+      fs.mkdirSync(claudeCfgDir, { recursive: true });
+      const fullCfgStub = {
+        ...cfgStub,
+        agyBin: fakeBin,
+        claudeBin: fakeBin,
+        opencodeBin: fakeBin,
+      };
+      const makeResp = (status: number, body: string, headers: Record<string, string> = {}) =>
+        new Response(body, { status, headers });
+
+      // agy has no upstream check source and makes zero network requests
+      let agyFetchCalled = false;
+      const agyCheck = await inspectBackendCliVersion('agy', fullCfgStub, {
+        checkLatest: true,
+        execOverride: async () => ({ stdout: '1.6.6\n', stderr: '' }),
+        fetchOverride: (async () => {
+          agyFetchCalled = true;
+          return makeResp(200, '9.9.9');
+        }) as unknown as typeof fetch,
+      });
+      expect(agyFetchCalled).toBe(false);
+      expect(agyCheck.checkStatus).toBe('unsupported');
+      expect(agyCheck.updateAvailable).toBeNull();
+
+      // claude falls back from GCS 503 to npm registry
+      const claudeCheck = await inspectBackendCliVersion('claude', fullCfgStub, {
+        checkLatest: true,
+        execOverride: async () => ({ stdout: '2.1.358 (Claude Code)\n', stderr: '' }),
+        fetchOverride: (async (url: string | URL) => {
+          const u = String(url);
+          if (u.includes('storage.googleapis.com')) return makeResp(503, 'unavailable');
+          if (u.includes('registry.npmjs.org/@anthropic-ai/claude-code/latest')) {
+            return makeResp(200, JSON.stringify({ version: '2.1.360' }));
+          }
+          return makeResp(404, '');
+        }) as unknown as typeof fetch,
+      });
+      expect(claudeCheck.checkStatus).toBe('ok');
+      expect(claudeCheck.latestVersion).toBe('2.1.360');
+      expect(claudeCheck.updateAvailable).toBe(true);
+
+      // R17 P2-5: claude stable channel respects settings.json autoUpdatesChannel="stable"
+      fs.writeFileSync(path.join(claudeCfgDir, 'settings.json'), JSON.stringify({ autoUpdatesChannel: 'stable' }));
+      const stableUrls: string[] = [];
+      const claudeStable = await inspectBackendCliVersion(
+        'claude',
+        { ...fullCfgStub, claudeConfigDir: claudeCfgDir },
+        {
+          checkLatest: true,
+          execOverride: async () => ({ stdout: '2.1.352 (Claude Code)\n', stderr: '' }),
+          fetchOverride: (async (url: string | URL) => {
+            const u = String(url);
+            stableUrls.push(u);
+            if (u.endsWith('/claude-code-releases/stable')) return makeResp(200, '2.1.352\n');
+            return makeResp(404, '');
+          }) as unknown as typeof fetch,
+        },
+      );
+      expect(stableUrls[0]).toContain('/claude-code-releases/stable');
+      expect(claudeStable.checkStatus).toBe('ok');
+      expect(claudeStable.latestVersion).toBe('2.1.352');
+      expect(claudeStable.updateAvailable).toBe(false);
+
+      // codex npm up-to-date + fallback to GitHub 302 redirect (rust-v tag) + prerelease comparison
+      const codexUpToDate = await inspectBackendCliVersion('codex', fullCfgStub, {
+        checkLatest: true,
+        execOverride: async () => ({ stdout: 'codex-cli 0.180.0\n', stderr: '' }),
+        fetchOverride: (async () => makeResp(200, JSON.stringify({ version: '0.180.0' }))) as unknown as typeof fetch,
+      });
+      expect(codexUpToDate.checkStatus).toBe('ok');
+      expect(codexUpToDate.latestVersion).toBe('0.180.0');
+      expect(codexUpToDate.updateAvailable).toBe(false);
+
+      const codexAhead = await inspectBackendCliVersion('codex', fullCfgStub, {
+        checkLatest: true,
+        execOverride: async () => ({ stdout: 'codex-cli 0.181.0-alpha.10\n', stderr: '' }),
+        fetchOverride: (async () =>
+          makeResp(200, JSON.stringify({ version: '0.181.0-alpha.2' }))) as unknown as typeof fetch,
+      });
+      expect(codexAhead.checkStatus).toBe('ok');
+      expect(codexAhead.updateAvailable).toBe(false);
+
+      const codexGhFallback = await inspectBackendCliVersion('codex', fullCfgStub, {
+        checkLatest: true,
+        execOverride: async () => ({ stdout: 'codex-cli 0.180.0\n', stderr: '' }),
+        fetchOverride: (async (url: string | URL) => {
+          const u = String(url);
+          if (u.includes('registry.npmjs.org')) return makeResp(500, 'err');
+          if (u.includes('github.com/openai/codex/releases/latest')) {
+            return makeResp(302, '', { location: 'https://github.com/openai/codex/releases/tag/rust-v0.181.0' });
+          }
+          return makeResp(404, '');
+        }) as unknown as typeof fetch,
+      });
+      expect(codexGhFallback.checkStatus).toBe('ok');
+      expect(codexGhFallback.latestVersion).toBe('0.181.0');
+      expect(codexGhFallback.updateAvailable).toBe(true);
+
+      // opencode GitHub 302 redirect + GitHub REST API fallback when 302 fails + unparseable local version
+      const opencodeCheck = await inspectBackendCliVersion('opencode', fullCfgStub, {
+        checkLatest: true,
+        execOverride: async () => ({ stdout: 'opencode v2.6.7\n', stderr: '' }),
+        fetchOverride: (async (url: string | URL) => {
+          if (String(url).includes('github.com/anomalyco/opencode/releases/latest')) {
+            return makeResp(302, '', { location: 'https://github.com/anomalyco/opencode/releases/tag/v2.7.0' });
+          }
+          return makeResp(404, '');
+        }) as unknown as typeof fetch,
+      });
+      expect(opencodeCheck.checkStatus).toBe('ok');
+      expect(opencodeCheck.latestVersion).toBe('2.7.0');
+      expect(opencodeCheck.updateAvailable).toBe(true);
+
+      const opencodeApiFallback = await inspectBackendCliVersion('opencode', fullCfgStub, {
+        checkLatest: true,
+        execOverride: async () => ({ stdout: 'opencode dev-snapshot\n', stderr: '' }),
+        fetchOverride: (async (url: string | URL) => {
+          const u = String(url);
+          if (u.includes('github.com/anomalyco/opencode/releases/latest')) return makeResp(502, 'bad gateway');
+          if (u.includes('api.github.com/repos/anomalyco/opencode/releases/latest')) {
+            return makeResp(200, JSON.stringify({ tag_name: 'v2.7.1' }));
+          }
+          return makeResp(404, '');
+        }) as unknown as typeof fetch,
+      });
+      expect(opencodeApiFallback.checkStatus).toBe('ok');
+      expect(opencodeApiFallback.latestVersion).toBe('2.7.1');
+      expect(opencodeApiFallback.updateAvailable).toBeNull();
+
+      // R17 P2-9: Oversized text response (>256B) and invalid JSON fail safely
+      const oversizedCheck = await inspectBackendCliVersion('claude', fullCfgStub, {
+        checkLatest: true,
+        execOverride: async () => ({ stdout: '2.1.358\n', stderr: '' }),
+        fetchOverride: (async (url: string | URL) => {
+          if (String(url).includes('storage.googleapis.com')) return makeResp(200, '2.1.999\n' + 'x'.repeat(512));
+          return makeResp(200, '{invalid json');
+        }) as unknown as typeof fetch,
+      });
+      expect(oversizedCheck.checkStatus).toBe('failed');
+      expect(oversizedCheck.latestVersion).toBeNull();
+
+      // R17 P2-10: Escaped ANSI control chars inside grok JSON are stripped post-parse, and version-only / bool-only work
+      const grokEscapedAnsi = await inspectBackendCliVersion('grok', fullCfgStub, {
+        checkLatest: true,
+        execOverride: async (_file, args) => {
+          if (args[0] === '--version') return { stdout: 'grok 2.0.31\n', stderr: '' };
+          return { stdout: '{"latestVersion":"\\u001b[31mweird-channel\\u001b[0m","updateAvailable":true}', stderr: '' };
+        },
+      });
+      expect(grokEscapedAnsi.checkStatus).toBe('ok');
+      expect(grokEscapedAnsi.latestVersion).toBe('weird-channel');
+      expect(grokEscapedAnsi.latestVersion).not.toContain('\x1b');
+
+      const grokVersionOnly = await inspectBackendCliVersion('grok', fullCfgStub, {
+        checkLatest: true,
+        execOverride: async (_file, args) => {
+          if (args[0] === '--version') return { stdout: 'grok 2.0.31\n', stderr: '' };
+          return { stdout: '{"latestVersion":"v2.0.35"}', stderr: '' };
+        },
+      });
+      expect(grokVersionOnly.checkStatus).toBe('ok');
+      expect(grokVersionOnly.latestVersion).toBe('2.0.35');
+      expect(grokVersionOnly.updateAvailable).toBe(true);
+
+      // R17 P2-3: Aborted signal short-circuits version checks cleanly
+      const abortCtrl = new AbortController();
+      abortCtrl.abort();
+      const abortedCheck = await inspectBackendCliVersion('opencode', fullCfgStub, {
+        checkLatest: true,
+        signal: abortCtrl.signal,
+        execOverride: async () => ({ stdout: 'opencode v2.6.7\n', stderr: '' }),
+        fetchOverride: (async () => {
+          throw new Error('should not fetch when aborted');
+        }) as unknown as typeof fetch,
+      });
+      expect(abortedCheck.checkStatus).toBe('failed');
+
+      // Network failure across all sources sets checkStatus='failed' cleanly
+      const opencodeFailed = await inspectBackendCliVersion('opencode', fullCfgStub, {
+        checkLatest: true,
+        execOverride: async () => ({ stdout: 'opencode v2.6.7\n', stderr: '' }),
+        fetchOverride: (async () => {
+          throw new Error('offline');
+        }) as unknown as typeof fetch,
+      });
+      expect(opencodeFailed.checkStatus).toBe('failed');
+      expect(opencodeFailed.latestVersion).toBeNull();
+      expect(opencodeFailed.updateAvailable).toBeNull();
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

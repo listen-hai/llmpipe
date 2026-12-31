@@ -97,6 +97,12 @@ export interface TuiStrings {
     providersHint: string;
     upgradeCli: string;
     upgradeCliHint: string;
+    cliStatusChecking: string;
+    cliStatusLatest: string;
+    cliStatusUpdate: (latest: string) => string;
+    cliStatusRunToCheck: string;
+    cliStatusCheckFailed: string;
+    cliStatusUpgrading: string;
     port: string;
     defaultModel: string;
     workspaces: string;
@@ -254,7 +260,13 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       providers: 'Enable or disable providers (hot-applied immediately):',
       providersHint: '[↑↓] move   [Space / Enter / 1-5] toggle   [Esc] close',
       upgradeCli: 'Select a provider CLI to upgrade via its official updater:',
-      upgradeCliHint: '[↑↓] move   [Enter / 1-5] upgrade selected   [Esc] close',
+      upgradeCliHint: '[↑↓] move   [Enter / 1-5] upgrade   [c] check latest   [Esc] close',
+      cliStatusChecking: 'checking...',
+      cliStatusLatest: '✓ latest',
+      cliStatusUpdate: (v) => `↑ ${v}`,
+      cliStatusRunToCheck: '— no check; upgrades',
+      cliStatusCheckFailed: '? check failed',
+      cliStatusUpgrading: 'upgrading...',
       port: 'Enter new loopback port (1-65535)',
       defaultModel: 'Enter default Model API model (e.g. codex/gpt-6.2-sol or claude/sonnet)',
       workspaces: 'Allowed Coding Agent Workspaces (hot-applied):',
@@ -418,7 +430,13 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       providers: '启用或禁用指定 Provider（修改后立即热生效）：',
       providersHint: '[↑↓] 移动   [空格 / 回车 / 1-5] 切换开关   [Esc] 关闭',
       upgradeCli: '选择单个后端 CLI，调用其官方原生命令升级：',
-      upgradeCliHint: '[↑↓] 移动   [回车 / 1-5] 升级选中项   [Esc] 关闭',
+      upgradeCliHint: '[↑↓] 移动   [回车 / 1-5] 升级选中项   [c] 检查新版   [Esc] 关闭',
+      cliStatusChecking: '检查中...',
+      cliStatusLatest: '✓ 最新',
+      cliStatusUpdate: (v) => `↑ ${v} 可更新`,
+      cliStatusRunToCheck: '— 无检查；直接升级',
+      cliStatusCheckFailed: '? 检查失败',
+      cliStatusUpgrading: '升级中...',
       port: '输入新的本地监听端口 (1-65535)',
       defaultModel: '输入默认模型（例如 codex/gpt-6.2-sol 或 claude/sonnet）',
       workspaces: 'Coding Agent 允许工作区白名单（立即热生效）：',

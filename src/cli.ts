@@ -19,6 +19,7 @@ import {
   disableAutostart,
   enableAutostart,
   findRunningGatewayProcesses,
+  formatCliVersion,
   getAutostartStatus,
   getBackendBinPath,
   listBackendCliVersions,
@@ -493,7 +494,7 @@ async function runProviderCommand(subArgs: string[]): Promise<void> {
     for (const item of list) {
       const isOff = disabledSet.has(item.backend);
       const dot = isOff ? '⊘' : item.installed ? '✓' : '✕';
-      const ver = !item.installed ? 'not installed' : item.currentVersion || 'unknown';
+      const ver = !item.installed ? 'not installed' : item.currentVersion ? formatCliVersion(item.currentVersion) : 'unknown';
       const updateTag = !checkLatest
         ? ''
         : item.checkStatus === 'ok'
@@ -501,11 +502,13 @@ async function runProviderCommand(subArgs: string[]): Promise<void> {
             ? `  [update available${item.latestVersion ? `: ${item.latestVersion}` : ''}]`
             : item.updateAvailable === false
               ? '  [up to date]'
-              : ''
+              : item.latestVersion
+                ? `  [latest: ${item.latestVersion}]`
+                : ''
           : item.checkStatus === 'failed'
             ? '  [check failed]'
             : item.installed
-              ? '  [no --check; run upgrade]'
+              ? `  [no check; run \`${item.upgradeCommand}\` to upgrade]`
               : '';
       const offTag = isOff ? '  (disabled)' : '';
       const pathPart = item.binPath
@@ -513,7 +516,7 @@ async function runProviderCommand(subArgs: string[]): Promise<void> {
           ? `${item.binPath} -> ${item.resolvedPath}`
           : item.binPath
         : '-';
-      console.log(`  ${dot} ${item.backend.padEnd(9)} ${ver.padEnd(28)} ${item.upgradeCommand.padEnd(17)}${updateTag}${offTag}`);
+      console.log(`  ${dot} ${item.backend.padEnd(9)} ${ver.padEnd(15)} ${item.upgradeCommand.padEnd(17)}${updateTag}${offTag}`);
       if (item.binPath) {
         console.log(`      bin: ${pathPart}`);
       }

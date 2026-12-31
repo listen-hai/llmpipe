@@ -1,6 +1,6 @@
 {
   "name": "llmpipe",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Local SDK & ACP gateway for personal Codex, Claude Code, Antigravity, and OpenCode logins",
   "license": "MIT",
   "type": "module",

@@ -7,11 +7,15 @@ import { killAllTrackedChildren } from '../runtime/process.js';
 import {
   BACKEND_CLI_SPECS,
   canonicalWorkspacePath,
+  compareSemver,
   detectInstallMethod,
   disableAutostart,
   enableAutostart,
+  extractStrictSemver,
+  formatCliVersion,
   getAutostartStatus,
   getBackendBinPath,
+  inspectBackendCliVersion,
   performSelfUpdate,
   resetGatewayConfig,
   restartAutostartService,
@@ -19,6 +23,7 @@ import {
   updateGatewaySettings,
   upgradeBackendCli,
   type AutostartStatus,
+  type BackendCliVersionInfo,
 } from '../runtime/service.js';
 import type { NormalizedBackendQuota, NormalizedQuotaWindow, RequestLogEntry } from '../runtime/telemetry.js';
 import { BACKEND_IDS, type BackendId } from '../types.js';
@@ -441,8 +446,27 @@ function GatewayDashboard({
   const [busyCliUpgrade, setBusyCliUpgrade] = useState<BackendId | null>(null);
   const [cliUpgradeNote, setCliUpgradeNote] = useState<{ text: string; isError: boolean } | null>(null);
   const [cliVersionOverrides, setCliVersionOverrides] = useState<Partial<Record<BackendId, string>>>({});
+  const [cliCheckResults, setCliCheckResults] = useState<Partial<Record<BackendId, BackendCliVersionInfo>>>({});
+  const [cliChecking, setCliChecking] = useState(false);
+  const cliCheckRunIdRef = useRef(0);
+  const cliBackendEpochRef = useRef<Partial<Record<BackendId, number>>>({});
+  const cliCheckAbortRef = useRef<AbortController | null>(null);
+  const cliRecheckAbortsRef = useRef<Partial<Record<BackendId, AbortController>>>({});
+  const isMountedRef = useRef(true);
   const [updateStatusNote, setUpdateStatusNote] = useState<{ text: string; isError: boolean } | null>(null);
   const installInfo = useMemo(() => detectInstallMethod(homeDir), [homeDir]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      cliCheckAbortRef.current?.abort();
+      for (const ctrl of Object.values(cliRecheckAbortsRef.current)) {
+        ctrl?.abort();
+      }
+      cliRecheckAbortsRef.current = {};
+    };
+  }, []);
 
   const t = TUI_STRINGS[lang];
   const endpointTable = useMemo(() => buildEndpointTable(t), [t]);
@@ -727,6 +751,7 @@ function GatewayDashboard({
         return;
       }
       setDialog({ kind: 'upgrade-cli', cursor: 0 });
+      runCliVersionCheck(detectedBackends);
       return;
     }
     if (action === 'restart') {
@@ -920,6 +945,139 @@ function GatewayDashboard({
     }
   };
 
+  const recheckSingleCliVersion = (target: BackendId, epoch: number) => {
+    cliRecheckAbortsRef.current[target]?.abort();
+    const ctrl = new AbortController();
+    cliRecheckAbortsRef.current[target] = ctrl;
+    void (async () => {
+      try {
+        const localCfg = loadConfig();
+        const info = await inspectBackendCliVersion(target, localCfg, { checkLatest: true, signal: ctrl.signal });
+        if (!isMountedRef.current || ctrl.signal.aborted || (cliBackendEpochRef.current[target] ?? 0) !== epoch) {
+          return;
+        }
+        setCliCheckResults((prev) => ({ ...prev, [target]: info }));
+        if (info.currentVersion) {
+          setCliVersionOverrides((prev) => ({ ...prev, [target]: info.currentVersion! }));
+        }
+      } catch {
+        if (!isMountedRef.current || ctrl.signal.aborted || (cliBackendEpochRef.current[target] ?? 0) !== epoch) {
+          return;
+        }
+        setCliCheckResults((prev) => ({
+          ...prev,
+          [target]: {
+            backend: target,
+            installed: true,
+            binPath: null,
+            resolvedPath: null,
+            currentVersion: prev[target]?.currentVersion ?? null,
+            latestVersion: null,
+            updateAvailable: null,
+            checkStatus: 'failed',
+            upgradeCommand: BACKEND_CLI_SPECS[target].displayCommand,
+          },
+        }));
+      } finally {
+        if (cliRecheckAbortsRef.current[target] === ctrl) {
+          delete cliRecheckAbortsRef.current[target];
+        }
+      }
+    })();
+  };
+
+  const runCliVersionCheck = (targets: BackendId[], opts?: { clearExisting?: boolean }) => {
+    const checkTargets = targets.filter((b) => b !== busyCliUpgrade);
+    if (checkTargets.length === 0) return;
+    cliCheckAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    cliCheckAbortRef.current = ctrl;
+    const runId = ++cliCheckRunIdRef.current;
+    if (opts?.clearExisting) {
+      setCliCheckResults((prev) => {
+        const next = { ...prev };
+        for (const b of checkTargets) delete next[b];
+        return next;
+      });
+    }
+    setCliChecking(true);
+    void (async () => {
+      try {
+        const localCfg = loadConfig();
+        await Promise.all(
+          checkTargets.map(async (b) => {
+            const startEpoch = cliBackendEpochRef.current[b] ?? 0;
+            try {
+              const info = await inspectBackendCliVersion(b, localCfg, { checkLatest: true, signal: ctrl.signal });
+              if (
+                !isMountedRef.current ||
+                ctrl.signal.aborted ||
+                cliCheckRunIdRef.current !== runId ||
+                (cliBackendEpochRef.current[b] ?? 0) !== startEpoch
+              ) {
+                return;
+              }
+              setCliCheckResults((prev) => ({ ...prev, [b]: info }));
+              if (info.currentVersion) {
+                setCliVersionOverrides((prev) => ({ ...prev, [b]: info.currentVersion! }));
+              }
+            } catch {
+              if (
+                !isMountedRef.current ||
+                ctrl.signal.aborted ||
+                cliCheckRunIdRef.current !== runId ||
+                (cliBackendEpochRef.current[b] ?? 0) !== startEpoch
+              ) {
+                return;
+              }
+              setCliCheckResults((prev) => ({
+                ...prev,
+                [b]: {
+                  backend: b,
+                  installed: true,
+                  binPath: null,
+                  resolvedPath: null,
+                  currentVersion: prev[b]?.currentVersion ?? null,
+                  latestVersion: null,
+                  updateAvailable: null,
+                  checkStatus: 'failed',
+                  upgradeCommand: BACKEND_CLI_SPECS[b].displayCommand,
+                },
+              }));
+            }
+          }),
+        );
+      } catch (err) {
+        // R17 P1-1: Never allow malformed config.json in loadConfig() to cause an unhandledRejection crash
+        if (isMountedRef.current && !ctrl.signal.aborted && cliCheckRunIdRef.current === runId) {
+          const msg = (err instanceof Error ? err.message : String(err)).replace(/\s+/g, ' ').trim();
+          showToast(msg);
+          setCliCheckResults((prev) => {
+            const next = { ...prev };
+            for (const b of checkTargets) {
+              next[b] = {
+                backend: b,
+                installed: true,
+                binPath: null,
+                resolvedPath: null,
+                currentVersion: prev[b]?.currentVersion ?? null,
+                latestVersion: null,
+                updateAvailable: null,
+                checkStatus: 'failed',
+                upgradeCommand: BACKEND_CLI_SPECS[b].displayCommand,
+              };
+            }
+            return next;
+          });
+        }
+      } finally {
+        if (isMountedRef.current && cliCheckRunIdRef.current === runId) {
+          setCliChecking(false);
+        }
+      }
+    })();
+  };
+
   const runSingleCliUpgrade = (target: BackendId) => {
     if (busyUpdate) {
       showToast(t.manageMessages.updating);
@@ -930,6 +1088,9 @@ function GatewayDashboard({
       return;
     }
     const spec = BACKEND_CLI_SPECS[target];
+    const nextEpoch = (cliBackendEpochRef.current[target] ?? 0) + 1;
+    cliBackendEpochRef.current[target] = nextEpoch;
+    cliRecheckAbortsRef.current[target]?.abort();
     setBusyCliUpgrade(target);
     const busyMsg = t.manageMessages.upgradingCli(target, spec.displayCommand);
     setCliUpgradeNote({ text: busyMsg, isError: false });
@@ -938,8 +1099,31 @@ function GatewayDashboard({
       try {
         const localCfg = loadConfig();
         const res = await upgradeBackendCli(target, localCfg);
+        if (!isMountedRef.current) return;
         if (res.currentVersion) {
           setCliVersionOverrides((prev) => ({ ...prev, [target]: res.currentVersion! }));
+          setCliCheckResults((prev) => {
+            const cur = prev[target];
+            if (!cur) return prev;
+            const newSemver = extractStrictSemver(res.currentVersion);
+            const latestSemver = extractStrictSemver(cur.latestVersion);
+            const nextAvail =
+              newSemver && latestSemver
+                ? compareSemver(latestSemver, newSemver) > 0
+                : res.status === 'up-to-date' && cur.checkStatus === 'ok'
+                  ? false
+                  : res.status === 'upgraded'
+                    ? null
+                    : cur.updateAvailable;
+            return {
+              ...prev,
+              [target]: {
+                ...cur,
+                currentVersion: res.currentVersion,
+                updateAvailable: nextAvail,
+              },
+            };
+          });
         }
         const singleLine = (
           res.status === 'upgraded'
@@ -954,12 +1138,17 @@ function GatewayDashboard({
           void triggerQuotaRefresh(baseUrl, token).catch(() => {});
         }
       } catch (err) {
+        if (!isMountedRef.current) return;
         const msg = (err instanceof Error ? err.message : String(err)).replace(/\s+/g, ' ').trim();
         const formatted = t.manageMessages.upgradeCliFailed(target, msg);
         setCliUpgradeNote({ text: formatted, isError: true });
         showToast(formatted);
       } finally {
-        setBusyCliUpgrade(null);
+        if (isMountedRef.current) {
+          setBusyCliUpgrade(null);
+          // R17 P2-1/P2-2: Refresh single row after upgrade so dropped in-flight checks or bool-only grok badges settle cleanly
+          recheckSingleCliVersion(target, nextEpoch);
+        }
       }
     })();
   };
@@ -1151,6 +1340,10 @@ function GatewayDashboard({
               ? { ...prev, cursor: Math.min(maxCursor, prev.cursor + 1) }
               : prev,
           );
+          return;
+        }
+        if (input === 'c') {
+          runCliVersionCheck(detectedBackends, { clearExisting: true });
           return;
         }
         if (key.return) {
@@ -1793,12 +1986,54 @@ function GatewayDashboard({
                   detectedBackends.map((b, idx) => {
                     const sel = idx === Math.min(dialog.cursor, detectedBackends.length - 1);
                     const st = snapshot?.backends[b];
-                    const ver = cliVersionOverrides[b] ?? st?.version ?? '-';
+                    const checkInfo = cliCheckResults[b];
+                    const rawVer = cliVersionOverrides[b] ?? checkInfo?.currentVersion ?? st?.version ?? null;
+                    const cleanVer = formatCliVersion(rawVer);
                     const spec = BACKEND_CLI_SPECS[b];
                     const isRunning = busyCliUpgrade === b;
+
+                    let statusText = '';
+                    let statusColor: 'yellow' | 'green' | 'red' | undefined;
+                    let statusDim = false;
+                    let statusBold = false;
+                    if (isRunning) {
+                      statusText = t.managePrompts.cliStatusUpgrading;
+                      statusColor = 'yellow';
+                    } else if (checkInfo?.installed === false) {
+                      statusText = t.statusMissing;
+                      statusDim = true;
+                    } else if (cliChecking && !checkInfo) {
+                      statusText = t.managePrompts.cliStatusChecking;
+                      statusDim = true;
+                    } else if (checkInfo?.checkStatus === 'ok' && checkInfo.updateAvailable === true) {
+                      statusText = t.managePrompts.cliStatusUpdate(checkInfo.latestVersion || 'new');
+                      statusColor = 'yellow';
+                      statusBold = true;
+                    } else if (checkInfo?.checkStatus === 'ok' && checkInfo.updateAvailable === false) {
+                      statusText = t.managePrompts.cliStatusLatest;
+                      statusColor = 'green';
+                    } else if (checkInfo?.checkStatus === 'ok' && checkInfo.latestVersion) {
+                      statusText = `→ ${checkInfo.latestVersion}`;
+                      statusDim = true;
+                    } else if (checkInfo?.checkStatus === 'unsupported') {
+                      statusText = t.managePrompts.cliStatusRunToCheck;
+                      statusDim = true;
+                    } else if (checkInfo?.checkStatus === 'failed') {
+                      statusText = t.managePrompts.cliStatusCheckFailed;
+                      statusDim = true;
+                    } else if (cliChecking) {
+                      statusText = t.managePrompts.cliStatusChecking;
+                      statusDim = true;
+                    }
+
+                    const isUpToDate =
+                      checkInfo?.installed === false ||
+                      (checkInfo?.checkStatus === 'ok' && checkInfo.updateAvailable === false);
+                    const verColWidth = columns >= 90 ? 18 : 14;
+                    const statusColWidth = columns >= 90 ? 24 : 20;
                     return (
                       <Box key={b} flexDirection="row" height={1} flexShrink={0} overflow="hidden">
-                        <Box width={16} flexShrink={0}>
+                        <Box width={15} flexShrink={0}>
                           <Text wrap="truncate-end">
                             <Text color={sel ? 'cyan' : undefined} bold={sel}>
                               {sel ? '▸ ' : '  '}
@@ -1809,17 +2044,34 @@ function GatewayDashboard({
                             </Text>
                           </Text>
                         </Box>
-                        {columns >= 72 ? (
-                          <Box width={24} flexShrink={0}>
+                        {columns >= 64 ? (
+                          <Box width={verColWidth} flexShrink={0}>
                             <Text dimColor wrap="truncate-end">
-                              {String(ver).slice(0, 22)}
+                              {cleanVer}
+                            </Text>
+                          </Box>
+                        ) : null}
+                        {columns >= 76 ? (
+                          <Box width={statusColWidth} flexShrink={0}>
+                            <Text color={statusColor} dimColor={statusDim} bold={statusBold} wrap="truncate-end">
+                              {statusText}
                             </Text>
                           </Box>
                         ) : null}
                         <Box flexGrow={1} overflow="hidden">
-                          <Text color={isRunning ? 'yellow' : 'green'} wrap="truncate-end">
-                            {isRunning ? 'upgrading...' : spec.displayCommand}
-                          </Text>
+                          {columns < 76 && statusText ? (
+                            <Text color={statusColor} dimColor={statusDim} bold={statusBold} wrap="truncate-end">
+                              {statusText}
+                            </Text>
+                          ) : (
+                            <Text
+                              color={isRunning ? 'yellow' : isUpToDate ? undefined : 'green'}
+                              dimColor={!isRunning && isUpToDate}
+                              wrap="truncate-end"
+                            >
+                              {spec.displayCommand}
+                            </Text>
+                          )}
                         </Box>
                       </Box>
                     );

@@ -10,7 +10,7 @@ import type { OpenCodeAdapter } from '../adapters/opencode.js';
 import { backendDisabledError, isBackendDisabled, reloadRuntimePolicy, VERSION, type AppConfig } from '../config.js';
 import type { TelemetryHub } from '../runtime/telemetry.js';
 import { assertWorkspaceAllowed } from '../security.js';
-import { GatewayError, type AgentRunInput, type AgentRunResult, type BackendId, type BackendStatus } from '../types.js';
+import { BACKEND_IDS, GatewayError, type AgentRunInput, type AgentRunResult, type BackendId, type BackendStatus } from '../types.js';
 
 export interface AgentOrchestratorDeps {
   cfg: AppConfig;
@@ -45,6 +45,28 @@ interface ActiveRunHandle {
 }
 
 const MAX_STORED_SESSIONS = 256;
+
+export function normalizeAgentModelForBackend(backend: BackendId, rawModel?: string): string | undefined {
+  if (!rawModel) return undefined;
+  const trimmed = rawModel.trim();
+  if (!trimmed) return undefined;
+  const slashIdx = trimmed.indexOf('/');
+  if (slashIdx > 0) {
+    const prefix = trimmed.slice(0, slashIdx).toLowerCase();
+    if (prefix === backend) {
+      const stripped = trimmed.slice(slashIdx + 1).trim();
+      return stripped || undefined;
+    }
+    if ((BACKEND_IDS as readonly string[]).includes(prefix)) {
+      throw new GatewayError(
+        400,
+        'invalid_model',
+        `Model "${trimmed}" targets backend "${prefix}", which does not match requested backend "${backend}"`,
+      );
+    }
+  }
+  return trimmed;
+}
 
 export class AgentDelegationService {
   private readonly deps: AgentOrchestratorDeps;
@@ -397,11 +419,13 @@ export class AgentDelegationService {
   }
 
   private async dispatch(input: AgentRunInput, signal: AbortSignal) {
-    if (input.backend === 'codex') return this.deps.codex.runAgent(input, signal);
-    if (input.backend === 'claude') return this.deps.claude.runAgent(input, signal);
-    if (input.backend === 'agy') return this.deps.agy.runAgent(input, signal);
-    if (input.backend === 'opencode') return this.deps.opencode.runAgent(input, signal);
-    if (input.backend === 'grok') return this.deps.grok.runAgent(input, signal);
+    const normalizedModel = normalizeAgentModelForBackend(input.backend, input.model);
+    const normalizedInput: AgentRunInput = normalizedModel === input.model ? input : { ...input, model: normalizedModel };
+    if (normalizedInput.backend === 'codex') return this.deps.codex.runAgent(normalizedInput, signal);
+    if (normalizedInput.backend === 'claude') return this.deps.claude.runAgent(normalizedInput, signal);
+    if (normalizedInput.backend === 'agy') return this.deps.agy.runAgent(normalizedInput, signal);
+    if (normalizedInput.backend === 'opencode') return this.deps.opencode.runAgent(normalizedInput, signal);
+    if (normalizedInput.backend === 'grok') return this.deps.grok.runAgent(normalizedInput, signal);
     throw new GatewayError(400, 'invalid_backend', `Unknown backend: ${String(input.backend)}`);
   }
 }

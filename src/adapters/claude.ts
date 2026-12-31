@@ -184,9 +184,15 @@ function parseOpenAIPartsToClaudeBlocks(content: OpenAIMessage['content']): Clau
           data: src.data,
         },
       });
-    } else if (part.type === 'file') {
+    } else if (part.type === 'file' || part.type === 'input_file') {
       const f = part.file as { file_data?: string } | undefined;
-      const fileData = typeof f?.file_data === 'string' ? f.file_data.trim() : '';
+      const rawData =
+        typeof (part as { file_data?: unknown }).file_data === 'string'
+          ? (part as { file_data: string }).file_data
+          : typeof f?.file_data === 'string'
+            ? f.file_data
+            : '';
+      const fileData = rawData.trim();
       const m = /^data:application\/pdf;base64,(.+)$/is.exec(fileData);
       if (!m || !m[1]!.replace(/\s+/g, '')) {
         throw new GatewayError(
@@ -199,9 +205,89 @@ function parseOpenAIPartsToClaudeBlocks(content: OpenAIMessage['content']): Clau
         type: 'document',
         source: { type: 'base64', media_type: 'application/pdf', data: m[1]!.replace(/\s+/g, '') },
       });
+    } else {
+      throw new GatewayError(
+        400,
+        'unsupported_content_part',
+        `Unsupported content part type "${String(part.type)}" for Claude Model API`,
+      );
     }
   }
   return blocks;
+}
+
+const READ_ONLY_DISALLOWED_CLAUDE_TOOLS = [
+  'Bash',
+  'Edit',
+  'Write',
+  'NotebookEdit',
+  'MultiEdit',
+  'TodoWrite',
+  'KillShell',
+];
+
+export function extractClaudeResultError(msg: Record<string, unknown>, fallback: string): string {
+  if (typeof msg.result === 'string' && msg.result.trim()) return msg.result.trim();
+  if (Array.isArray(msg.errors)) {
+    const joined = msg.errors
+      .filter((e): e is string => typeof e === 'string' && e.trim().length > 0)
+      .map((e) => e.trim())
+      .join('; ');
+    if (joined) return joined;
+  }
+  return fallback;
+}
+
+export function extractClaudeAgentUsage(msg: Record<string, unknown>): NormalizedUsage | undefined {
+  const modelUsage = msg.modelUsage as
+    | Record<
+        string,
+        {
+          inputTokens?: number;
+          outputTokens?: number;
+          thinkingTokens?: number;
+          cacheReadInputTokens?: number;
+          cacheCreationInputTokens?: number;
+        }
+      >
+    | undefined;
+  if (modelUsage && typeof modelUsage === 'object' && !Array.isArray(modelUsage)) {
+    const entries = Object.values(modelUsage);
+    if (entries.length > 0) {
+      let input = 0;
+      let cacheRead = 0;
+      let cacheCreate = 0;
+      let output = 0;
+      let thinking = 0;
+      for (const m of entries) {
+        if (!m || typeof m !== 'object') continue;
+        input += Number(m.inputTokens || 0);
+        cacheRead += Number(m.cacheReadInputTokens || 0);
+        cacheCreate += Number(m.cacheCreationInputTokens || 0);
+        output += Number(m.outputTokens || 0);
+        thinking += Number(m.thinkingTokens || 0);
+      }
+      const promptTokens = input + cacheRead + cacheCreate;
+      return {
+        prompt_tokens: promptTokens,
+        completion_tokens: output,
+        total_tokens: promptTokens + output,
+        ...(cacheRead > 0 ? { prompt_tokens_details: { cached_tokens: cacheRead } } : {}),
+        ...(thinking > 0 ? { completion_tokens_details: { reasoning_tokens: thinking } } : {}),
+      };
+    }
+  }
+  const u = msg.usage as Record<string, number> | undefined;
+  if (!u) return undefined;
+  const cacheRead = Number(u.cache_read_input_tokens || 0);
+  const p = Number(u.input_tokens || 0) + cacheRead + Number(u.cache_creation_input_tokens || 0);
+  const c = Number(u.output_tokens || 0);
+  return {
+    prompt_tokens: p,
+    completion_tokens: c,
+    total_tokens: p + c,
+    ...(cacheRead > 0 ? { prompt_tokens_details: { cached_tokens: cacheRead } } : {}),
+  };
 }
 
 export function buildClaudeUserContentBlocks(messages: OpenAIMessage[]): ClaudeUserContentBlock[] {
@@ -1077,7 +1163,7 @@ export class ClaudeAdapter {
             if (usage) sink?.onEvent({ type: 'usage', usage });
 
             if (msg.is_error === true) {
-              const errMsg = typeof msg.result === 'string' ? msg.result : 'claude error';
+              const errMsg = extractClaudeResultError(msg, 'claude error');
               const err = classifyClaudeError(errMsg);
               sink?.onEvent({
                 type: 'error',
@@ -1164,11 +1250,12 @@ export class ClaudeAdapter {
       const effort = normalizeClaudeEffort(input.effort);
 
       const isYolo = input.permissionMode === 'yolo';
+      const isReadOnly = input.permissionMode === 'read-only';
       const permissionMode: ClaudeOptions['permissionMode'] = isYolo
         ? 'bypassPermissions'
         : input.permissionMode === 'workspace-write'
           ? 'acceptEdits'
-          : input.permissionMode === 'read-only'
+          : isReadOnly
             ? 'plan'
             : 'default';
 
@@ -1184,6 +1271,8 @@ export class ClaudeAdapter {
           systemPrompt: { type: 'preset', preset: 'claude_code' },
           settingSources: ['user'],
           permissionMode,
+          // R18 P1-2: Enforce read-only even when user ~/.claude/settings.json has Bash/Edit allow rules
+          ...(isReadOnly ? { disallowedTools: READ_ONLY_DISALLOWED_CLAUDE_TOOLS } : {}),
           ...(isYolo ? { allowDangerouslySkipPermissions: true } : {}),
           ...(input.sessionId ? { resume: input.sessionId } : {}),
           abortController,
@@ -1228,18 +1317,10 @@ export class ClaudeAdapter {
           if (typeof msg.session_id === 'string') sessionId = msg.session_id;
           if (typeof msg.result === 'string' && !text) text = msg.result;
           if (msg.is_error === true) {
-            throw new GatewayError(502, 'agent_failed', typeof msg.result === 'string' ? msg.result : 'claude agent failed');
+            throw new GatewayError(502, 'agent_failed', extractClaudeResultError(msg, 'claude agent failed'));
           }
           stopReason = String(msg.subtype || 'success');
-          const u = msg.usage as Record<string, number> | undefined;
-          if (u) {
-            const p =
-              Number(u.input_tokens || 0) +
-              Number(u.cache_read_input_tokens || 0) +
-              Number(u.cache_creation_input_tokens || 0);
-            const c = Number(u.output_tokens || 0);
-            usage = { prompt_tokens: p, completion_tokens: c, total_tokens: p + c };
-          }
+          usage = extractClaudeAgentUsage(msg);
         }
       }
 

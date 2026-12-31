@@ -36,7 +36,7 @@ import {
   type AdvertisedModel,
   type GatewayStatusSnapshot,
 } from './client.js';
-import { detectInitialLang, TUI_STRINGS, type TuiStrings, type UiLang } from './i18n.js';
+import { detectInitialLang, MIN_TUI_COLS, MIN_TUI_ROWS, TUI_STRINGS, type TuiStrings, type UiLang } from './i18n.js';
 import { createMouseAwareStdin, type TuiMouseEvent } from './mouse.js';
 
 export interface TuiLaunchOptions {
@@ -336,7 +336,9 @@ function BackendRow({
         </Text>
       </Box>
       <Box width={13} flexShrink={0}>
-        <Text dimColor>{(isDisabled ? '-' : versionShort || (st.installed ? 'installed' : 'missing')).padEnd(12)}</Text>
+        <Text dimColor wrap="truncate-end">
+          {(isDisabled ? '-' : versionShort || (st.installed ? t.statusInstalled : t.statusMissing)).padEnd(12)}
+        </Text>
       </Box>
       <Box width={11} flexShrink={0}>
         <Text color={isDisabled ? 'gray' : accessLabel === t.accessOff ? 'red' : 'cyan'} dimColor={isDisabled}>
@@ -366,7 +368,7 @@ function BackendRow({
         ) : (
           <Text dimColor wrap="truncate-end">
             {!st.installed
-              ? 'not installed'
+              ? t.statusMissing
               : st.loggedIn
                 ? backend === 'opencode'
                   ? t.modelsViaAcp(st.modelsCount)
@@ -1565,15 +1567,17 @@ function GatewayDashboard({
   );
   const windowLogs = visibleLogs.slice(startRow, startRow + listHeight);
 
-  const tab1Label = ` ${t.tabs.monitor} `;
-  const tab2Label = ` ${t.tabs.models} `;
-  const tab3Label = ` ${t.tabs.connect} `;
-  const tab4Label = ` ${t.tabs.manage} `;
-  const langBadge = lang === 'en' ? '[EN/中文]' : '[中文/EN]';
+  // R18 P2-14: Compact tab labels on narrow terminals so right tab bar never overflows or drifts click coords
+  const compactTabs = columns < 80;
+  const tab1Label = compactTabs ? ' [1] ' : ` ${t.tabs.monitor} `;
+  const tab2Label = compactTabs ? ' [2] ' : ` ${t.tabs.models} `;
+  const tab3Label = compactTabs ? ' [3] ' : ` ${t.tabs.connect} `;
+  const tab4Label = compactTabs ? ' [4] ' : ` ${t.tabs.manage} `;
+  const langBadge = compactTabs ? (lang === 'en' ? '[EN]' : '[中]') : lang === 'en' ? '[EN/中文]' : '[中文/EN]';
 
   const mouseHandlerRef = useRef<(ev: TuiMouseEvent) => void>(() => {});
   mouseHandlerRef.current = (ev: TuiMouseEvent) => {
-    if (columns < 55 || rows < 14 || dialog) return;
+    if (columns < MIN_TUI_COLS || rows < MIN_TUI_ROWS || dialog) return;
 
     if (ev.kind === 'wheel-up') {
       if (tab === 'monitor' && visibleLogs.length > 0) {
@@ -1706,7 +1710,7 @@ function GatewayDashboard({
     return mouseBus.subscribe((ev) => mouseHandlerRef.current(ev));
   }, [mouseBus]);
 
-  if (columns < 55 || rows < 16) {
+  if (columns < MIN_TUI_COLS || rows < MIN_TUI_ROWS) {
     return (
       <Box flexDirection="column" padding={1}>
         <Text color="yellow" bold>
@@ -1801,7 +1805,7 @@ function GatewayDashboard({
     restart: {
       id: 'restart',
       label: t.manageItems.restart,
-      value: ownsServer ? t.embedded : autostart.installed ? autostart.label : 'manual',
+      value: ownsServer ? t.embedded : autostart.installed ? autostart.label : t.manageRestartManual,
       color: 'cyan',
     },
     update: {
@@ -2036,9 +2040,6 @@ function GatewayDashboard({
                     } else if (checkInfo?.checkStatus === 'ok' && checkInfo.latestVersion) {
                       statusText = `→ ${checkInfo.latestVersion}`;
                       statusDim = true;
-                    } else if (checkInfo?.checkStatus === 'unsupported') {
-                      statusText = t.managePrompts.cliStatusRunToCheck;
-                      statusDim = true;
                     } else if (checkInfo?.checkStatus === 'failed') {
                       statusText = t.managePrompts.cliStatusCheckFailed;
                       statusDim = true;
@@ -2258,7 +2259,7 @@ function GatewayDashboard({
                   {rows >= 24 && autostart.servicePath ? (
                     <Box marginTop={1} height={1} flexShrink={0} overflow="hidden">
                       <Text dimColor wrap="truncate-end">
-                        Service: {autostart.servicePath}
+                        {t.servicePathLabel}: {autostart.servicePath}
                       </Text>
                     </Box>
                   ) : null}
@@ -2301,8 +2302,9 @@ function GatewayDashboard({
                 <Text bold wrap="truncate-end">
                   {t.liveTraffic}{' '}
                   <Text dimColor>
-                    ({summary?.totalRequests ?? 0} req · {summary?.inFlightRequests ?? 0} active · {hitRate}% live ·{' '}
-                    {summary?.errorRequests ?? 0} err · in:{formatTokens(summary?.totalPromptTokens)} out:
+                    ({summary?.totalRequests ?? 0} {t.trafficSummary.req} · {summary?.inFlightRequests ?? 0}{' '}
+                    {t.trafficSummary.active} · {hitRate}% {t.trafficSummary.live} · {summary?.errorRequests ?? 0}{' '}
+                    {t.trafficSummary.err} · in:{formatTokens(summary?.totalPromptTokens)} out:
                     {formatTokens(summary?.totalCompletionTokens)} ·{' '}
                   </Text>
                   <Text color="green">
@@ -2395,19 +2397,25 @@ function GatewayDashboard({
                 {t.requestDetail} — {selectedEntry.id}
               </Text>
               <Text>
-                API: {selectedEntry.api} | Stream: {String(selectedEntry.stream)} | Target: {selectedEntry.backend}/
-                {selectedEntry.model} | Session: {selectedEntry.sessionMode} | Status: {selectedEntry.status} | Time:{' '}
+                {t.detailLabels.api}: {selectedEntry.api} | {t.detailLabels.stream}: {String(selectedEntry.stream)} |{' '}
+                {t.detailLabels.target}: {selectedEntry.backend}/{selectedEntry.model} | {t.detailLabels.session}:{' '}
+                {selectedEntry.sessionMode} | {t.detailLabels.status}: {selectedEntry.status} | {t.detailLabels.time}:{' '}
                 {formatDuration(selectedEntry.durationMs)}
               </Text>
               <Text dimColor>
-                Tokens: in={selectedEntry.promptTokens ?? 0} (cached={selectedEntry.cachedTokens ?? 0}), out=
-                {selectedEntry.completionTokens ?? 0} (reasoning={selectedEntry.reasoningTokens ?? 0}) |{' '}
+                {t.detailLabels.tokens}: in={selectedEntry.promptTokens ?? 0} ({t.detailLabels.cached}=
+                {selectedEntry.cachedTokens ?? 0}), out={selectedEntry.completionTokens ?? 0} ({t.detailLabels.reasoning}=
+                {selectedEntry.reasoningTokens ?? 0}) |{' '}
                 <Text color="green">
                   API {t.estApiValue}: {formatCostUsd(selectedEntry.estimatedCostUsd, true)}
                 </Text>{' '}
-                | finish={selectedEntry.finishReason ?? '-'}
+                | {t.detailLabels.finish}={selectedEntry.finishReason ?? '-'}
               </Text>
-              {selectedEntry.error ? <Text color="red">Error: {selectedEntry.error}</Text> : null}
+              {selectedEntry.error ? (
+                <Text color="red">
+                  {t.detailLabels.error}: {selectedEntry.error}
+                </Text>
+              ) : null}
             </Box>
           ) : null}
         </Box>
@@ -2430,7 +2438,7 @@ function GatewayDashboard({
             selectedSt && !selectedSt.disabled ? Math.max(selectedSt.modelsCount, selectedList.length) : 0;
           const selectedBinLine =
             rows >= 20 && selectedSt && (selectedSt.version || selectedSt.binPath)
-              ? `${selectedSt.version ?? (selectedSt.installed ? 'installed' : t.statusMissing)}${
+              ? `${selectedSt.version ?? (selectedSt.installed ? t.statusInstalled : t.statusMissing)}${
                   selectedSt.binPath ? ` · ${selectedSt.binPath}` : ''
                 }`
               : null;
@@ -2706,7 +2714,7 @@ function GatewayDashboard({
                 {t.defaultModel}: <Text color="white">{snapshot.default_model}</Text> |{' '}
                 {detectedBackends.length > 0 ? (
                   <>
-                    Providers:{' '}
+                    {t.providersLabel}:{' '}
                     {detectedBackends.map((b, i) => {
                       const st = snapshot.backends[b];
                       const isOff = Boolean(st?.disabled);

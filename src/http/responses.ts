@@ -676,7 +676,6 @@ export async function handleResponses(c: Context, deps: ResponsesHandlerDeps): P
       stream: isStreaming,
       status: 200,
       durationMs: Date.now() - t0,
-      usage: replayed.usage,
       finishReason: replayed.finishReason,
     });
     applyHeaders(replayed.backend, replayed.model, 'replayed', replayed.overage);

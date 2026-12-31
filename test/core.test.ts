@@ -4,12 +4,18 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { isSafeWorkspaceEditRequest, pickPermissionOption } from '../src/adapters/acp.js';
 import { parseAgyModelsOutput, parseAgyUsageOutput } from '../src/adapters/agy.js';
-import { buildClaudeUserContentBlocks, buildToolNameMapper } from '../src/adapters/claude.js';
+import {
+  buildClaudeUserContentBlocks,
+  buildToolNameMapper,
+  extractClaudeAgentUsage,
+  extractClaudeResultError,
+} from '../src/adapters/claude.js';
 import { buildCodexInjectItems } from '../src/adapters/codex.js';
 import { parseGrokModelsOutput, parseGrokUsageJson } from '../src/adapters/grok.js';
 import { parseOpenCodeModelsOutput } from '../src/adapters/opencode.js';
 import { loadConfig, reloadRuntimePolicy, saveUserConfig } from '../src/config.js';
 import { convertResponsesInputToMessages } from '../src/http/responses.js';
+import { normalizeAgentModelForBackend } from '../src/mcp/server.js';
 import {
   computeRequestHash,
   extractSystemPrompt,
@@ -27,6 +33,7 @@ import {
   buildSystemdUnit,
   compareSemver,
   detectInstallMethod,
+  extractCliSubcommand,
   extractStrictSemver,
   formatCliVersion,
   inspectBackendCliVersion,
@@ -1049,19 +1056,31 @@ describe('adapter helpers', () => {
       const makeResp = (status: number, body: string, headers: Record<string, string> = {}) =>
         new Response(body, { status, headers });
 
-      // agy has no upstream check source and makes zero network requests
-      let agyFetchCalled = false;
-      const agyCheck = await inspectBackendCliVersion('agy', fullCfgStub, {
+      // agy checks official https://antigravity.google/api/releases.json -> latest.cli.version
+      const agyUpdateCheck = await inspectBackendCliVersion('agy', fullCfgStub, {
         checkLatest: true,
-        execOverride: async () => ({ stdout: '1.6.6\n', stderr: '' }),
-        fetchOverride: (async () => {
-          agyFetchCalled = true;
-          return makeResp(200, '9.9.9');
+        execOverride: async () => ({ stdout: '1.6.5\n', stderr: '' }),
+        fetchOverride: (async (url: string | URL) => {
+          if (String(url) === 'https://antigravity.google/api/releases.json') {
+            return makeResp(200, JSON.stringify({ latest: { cli: { version: '1.6.6' } } }));
+          }
+          return makeResp(404, '');
         }) as unknown as typeof fetch,
       });
-      expect(agyFetchCalled).toBe(false);
-      expect(agyCheck.checkStatus).toBe('unsupported');
-      expect(agyCheck.updateAvailable).toBeNull();
+      expect(agyUpdateCheck.checkStatus).toBe('ok');
+      expect(agyUpdateCheck.latestVersion).toBe('1.6.6');
+      expect(agyUpdateCheck.updateAvailable).toBe(true);
+
+      // agy local ahead of published releases.json reports up-to-date
+      const agyAheadCheck = await inspectBackendCliVersion('agy', fullCfgStub, {
+        checkLatest: true,
+        execOverride: async () => ({ stdout: '1.6.7\n', stderr: '' }),
+        fetchOverride: (async () =>
+          makeResp(200, JSON.stringify({ latest: { cli: { version: '1.6.6' } } }))) as unknown as typeof fetch,
+      });
+      expect(agyAheadCheck.checkStatus).toBe('ok');
+      expect(agyAheadCheck.latestVersion).toBe('1.6.6');
+      expect(agyAheadCheck.updateAvailable).toBe(false);
 
       // claude falls back from GCS 503 to npm registry
       const claudeCheck = await inspectBackendCliVersion('claude', fullCfgStub, {
@@ -1330,5 +1349,107 @@ describe('adapter helpers', () => {
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
+  });
+
+  it('covers Round 18 audit regressions (agent model prefix, Claude parts/errors/usage, replay spend, CLI subcommand)', () => {
+    // P1-1: Coding Agent model prefix normalization
+    expect(normalizeAgentModelForBackend('codex', 'codex/gpt-6.2-sol')).toBe('gpt-6.2-sol');
+    expect(normalizeAgentModelForBackend('claude', 'claude/sonnet')).toBe('sonnet');
+    expect(normalizeAgentModelForBackend('opencode', 'opencode/anthropic/claude-sonnet-4')).toBe('anthropic/claude-sonnet-4');
+    expect(normalizeAgentModelForBackend('opencode', 'anthropic/claude-sonnet-4')).toBe('anthropic/claude-sonnet-4');
+    expect(normalizeAgentModelForBackend('codex', 'codex/')).toBeUndefined();
+    expect(() => normalizeAgentModelForBackend('codex', 'claude/sonnet')).toThrow(/does not match/);
+
+    // P2-4: Claude Model API accepts input_file PDF and rejects unsupported content part types
+    const pdfBlocks = buildClaudeUserContentBlocks([
+      {
+        role: 'user',
+        content: [
+          { type: 'input_text', text: 'summarize' },
+          { type: 'input_file', file_data: 'data:application/pdf;base64,JVBERi0xLjQ=' },
+        ],
+      },
+    ]);
+    expect(pdfBlocks).toHaveLength(2);
+    expect(pdfBlocks[1]?.type).toBe('document');
+    expect(() =>
+      buildClaudeUserContentBlocks([
+        {
+          role: 'user',
+          content: [{ type: 'input_audio', input_audio: { data: 'abc', format: 'wav' } }],
+        },
+      ]),
+    ).toThrow(/Unsupported content part type/);
+
+    // P2-5: SDKResultError falls back to errors[]
+    expect(extractClaudeResultError({ is_error: true, errors: ['quota exceeded', 'retry later'] }, 'fallback')).toBe(
+      'quota exceeded; retry later',
+    );
+    expect(extractClaudeResultError({ is_error: true, result: 'explicit error', errors: ['ignored'] }, 'fallback')).toBe(
+      'explicit error',
+    );
+
+    // P2-3: Claude agent usage prefers modelUsage with cached_tokens + reasoning_tokens
+    const fromModelUsage = extractClaudeAgentUsage({
+      modelUsage: {
+        'claude-sonnet': {
+          inputTokens: 100,
+          cacheReadInputTokens: 400,
+          cacheCreationInputTokens: 50,
+          outputTokens: 80,
+          thinkingTokens: 30,
+        },
+        'claude-haiku': {
+          inputTokens: 20,
+          cacheReadInputTokens: 0,
+          cacheCreationInputTokens: 0,
+          outputTokens: 10,
+        },
+      },
+    });
+    expect(fromModelUsage).toEqual({
+      prompt_tokens: 570,
+      completion_tokens: 90,
+      total_tokens: 660,
+      prompt_tokens_details: { cached_tokens: 400 },
+      completion_tokens_details: { reasoning_tokens: 30 },
+    });
+
+    // P2-2: Idempotent cache replays never double-count tokens or spend
+    const hub = new TelemetryHub();
+    hub.recordRequestFinish({
+      id: 'req-1',
+      api: 'chat',
+      backend: 'claude',
+      model: 'sonnet',
+      sessionMode: 'live',
+      stream: false,
+      status: 200,
+      durationMs: 120,
+      usage: { prompt_tokens: 1000, completion_tokens: 200, total_tokens: 1200 },
+    });
+    const afterLive = hub.getSummary();
+    hub.recordRequestFinish({
+      id: 'req-2',
+      api: 'chat',
+      backend: 'claude',
+      model: 'sonnet',
+      sessionMode: 'replayed',
+      stream: false,
+      status: 200,
+      durationMs: 2,
+      usage: { prompt_tokens: 1000, completion_tokens: 200, total_tokens: 1200 },
+    });
+    const afterReplay = hub.getSummary();
+    expect(afterReplay.totalRequests).toBe(2);
+    expect(afterReplay.totalPromptTokens).toBe(afterLive.totalPromptTokens);
+    expect(afterReplay.totalCompletionTokens).toBe(afterLive.totalCompletionTokens);
+    expect(afterReplay.totalEstimatedCostUsd).toBe(afterLive.totalEstimatedCostUsd);
+
+    // P2-8: CLI subcommand parser skips flag values like `--port 5000`
+    expect(extractCliSubcommand(['--port', '5000'])).toBeUndefined();
+    expect(extractCliSubcommand(['--port', '5000', '--tui'])).toBeUndefined();
+    expect(extractCliSubcommand(['--port', '5000', 'tui'])).toBe('tui');
+    expect(extractCliSubcommand(['serve', '--port', '5000'])).toBe('serve');
   });
 });

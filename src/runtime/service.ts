@@ -608,20 +608,59 @@ export interface RunningGatewayProcess {
   embeddedTui: boolean;
 }
 
+function tryRealpath(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return p;
+  }
+}
+
+const VALUE_TAKING_CLI_FLAGS = new Set(['--port', '-p', '--url', '--host']);
+
+/** Extract first positional subcommand after CLI script path, skipping flag values like `--port 5000`. */
+export function extractCliSubcommand(afterScript: string[]): string | undefined {
+  for (let i = 0; i < afterScript.length; i++) {
+    const tok = afterScript[i]!;
+    if (VALUE_TAKING_CLI_FLAGS.has(tok)) {
+      i += 1; // skip value token
+      continue;
+    }
+    if (tok.startsWith('-')) continue;
+    return tok;
+  }
+  return undefined;
+}
+
 /** Find node/bun processes actually executing llmpipe's CLI `serve` (never editors/tail). */
 export function findRunningGatewayProcesses(llmpipeHome: string, localBin: string): RunningGatewayProcess[] {
   const appCli = path.join(llmpipeHome, 'app', 'dist', 'cli.js');
   const currentLinkCli = path.join(llmpipeHome, 'current', 'cli.mjs');
   const releasesPrefix = path.join(llmpipeHome, 'releases') + path.sep;
+  const realReleasesPrefix = tryRealpath(path.join(llmpipeHome, 'releases')) + path.sep;
   const currentCli = resolveCliEntrypoint();
+  const knownPaths = new Set<string>([
+    appCli,
+    tryRealpath(appCli),
+    currentCli,
+    tryRealpath(currentCli),
+    currentLinkCli,
+    tryRealpath(currentLinkCli),
+    localBin,
+    tryRealpath(localBin),
+  ]);
   const res = spawnSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8', timeout: 3_000 });
   if (res.status !== 0 || !res.stdout) return [];
-  const matchesCliToken = (tok: string): boolean =>
-    tok === appCli ||
-    tok === currentCli ||
-    tok === currentLinkCli ||
-    tok === localBin ||
-    (tok.startsWith(releasesPrefix) && tok.endsWith(`${path.sep}cli.mjs`));
+  const matchesCliToken = (tok: string): boolean => {
+    if (knownPaths.has(tok)) return true;
+    if (tok.startsWith(releasesPrefix) && tok.endsWith(`${path.sep}cli.mjs`)) return true;
+    if (tok.startsWith(path.sep)) {
+      const real = tryRealpath(tok);
+      if (knownPaths.has(real)) return true;
+      if (real.startsWith(realReleasesPrefix) && real.endsWith(`${path.sep}cli.mjs`)) return true;
+    }
+    return false;
+  };
   const found: RunningGatewayProcess[] = [];
   for (const line of res.stdout.split(/\r?\n/)) {
     const m = line.trim().match(/^(\d+)\s+(.+)$/);
@@ -633,12 +672,12 @@ export function findRunningGatewayProcesses(llmpipeHome: string, localBin: strin
     const exe = path.basename(tokens[0] || '');
     const isJsRuntime = exe === 'node' || exe === 'bun';
     const matchesScript = isJsRuntime && tokens.some(matchesCliToken);
-    const matchesDirect = tokens[0] === localBin;
+    const matchesDirect = Boolean(tokens[0] && matchesCliToken(tokens[0]));
     if (!matchesScript && !matchesDirect) continue;
     // Ignore non-gateway subcommands like `llmpipe tui` or `llmpipe status`
     const subIdx = tokens.findIndex(matchesCliToken);
     const afterScript = subIdx >= 0 ? tokens.slice(subIdx + 1) : [];
-    const firstArg = afterScript.find((t) => !t.startsWith('-'));
+    const firstArg = extractCliSubcommand(afterScript);
     if (firstArg && firstArg !== 'serve') continue;
     found.push({
       pid,
@@ -919,15 +958,20 @@ export function parseSha256Sums(raw: string, filename: string): string | null {
 
 export async function fetchLatestGithubReleaseTag(repoSlug = 'listen-hai/llmpipe'): Promise<string> {
   // Primary: follow HTTP 302 redirect on `/releases/latest` (zero GitHub API rate-limit impact!)
-  const webRes = await fetch(`https://github.com/${repoSlug}/releases/latest`, {
-    redirect: 'manual',
-    signal: AbortSignal.timeout(15_000),
-  });
-  const location = webRes.headers.get('location') || '';
-  const tagMatch = /\/releases\/tag\/([^/?#]+)$/.exec(location);
-  if (tagMatch?.[1]) {
-    const tag = decodeURIComponent(tagMatch[1]);
-    if (RELEASE_TAG_RE.test(tag)) return tag;
+  try {
+    const webRes = await fetch(`https://github.com/${repoSlug}/releases/latest`, {
+      redirect: 'manual',
+      signal: AbortSignal.timeout(15_000),
+    });
+    const location = webRes.headers.get('location') || '';
+    await webRes.body?.cancel().catch(() => {});
+    const tagMatch = /\/releases\/tag\/([^/?#]+)$/.exec(location);
+    if (tagMatch?.[1]) {
+      const tag = decodeURIComponent(tagMatch[1]);
+      if (RELEASE_TAG_RE.test(tag)) return tag;
+    }
+  } catch {
+    // R18 P2-11: Fall through to GitHub REST API on transient primary fetch failure
   }
 
   // Fallback: GitHub REST API
@@ -1259,21 +1303,36 @@ export async function performSelfUpdate(
   }
 
   if (info.method === 'global-npm' || info.method === 'global-pnpm') {
+    const installedVersion = readInstalledReleaseVersion(info.installRoot);
+    const fetchLatestTag = opts?.releaseClientOverride?.fetchLatestTag ?? fetchLatestGithubReleaseTag;
+    log('Checking latest GitHub Release...');
+    const latestTag = await fetchLatestTag();
+    const latestVersion = latestTag.replace(/^v/i, '');
+    if (compareSemver(latestVersion, installedVersion) <= 0) {
+      return {
+        status: 'up-to-date',
+        method: info.method,
+        installRoot: info.installRoot,
+        previousVersion: installedVersion,
+        currentVersion: installedVersion,
+        message: `Already up to date (v${installedVersion})`,
+      };
+    }
     if (opts?.checkOnly) {
       return {
         status: 'update-available',
         method: info.method,
         installRoot: info.installRoot,
-        message: `Installed via ${info.method} — run \`llmpipe update\` to reinstall latest from GitHub`,
+        previousVersion: installedVersion,
+        currentVersion: latestVersion,
+        message: `Update available: v${installedVersion} → v${latestVersion} (run \`llmpipe update\`)`,
       };
     }
     const releaseLock = acquireUpdateLock(cfg.home);
     try {
       const pm = info.method === 'global-pnpm' ? 'pnpm' : 'npm';
-      const pmArgs =
-        info.method === 'global-pnpm'
-          ? ['add', '-g', 'github:listen-hai/llmpipe']
-          : ['install', '-g', 'github:listen-hai/llmpipe'];
+      const targetSpec = `github:listen-hai/llmpipe#${latestTag}`;
+      const pmArgs = info.method === 'global-pnpm' ? ['add', '-g', targetSpec] : ['install', '-g', targetSpec];
       log(`Updating via ${pm} (${pmArgs.join(' ')})...`);
       await execFileAsync(pm, pmArgs, { timeout: 180_000 });
 
@@ -1284,16 +1343,19 @@ export async function performSelfUpdate(
         await enableAutostart(cfg, { loadNow: true }).catch(() => {});
         restartedService = await restartAutostartService(cfg.host, cfg.port);
       }
+      const span = `v${installedVersion} → v${latestVersion}`;
       return {
         status: 'updated',
         method: info.method,
         installRoot: info.installRoot,
+        previousVersion: installedVersion,
+        currentVersion: latestVersion,
         restartedService,
         message: restartedService
-          ? `Updated (${info.method}) and restarted background service`
+          ? `Updated ${span} (${info.method}) and restarted background service`
           : opts?.ownsServer
-            ? `Updated (${info.method}) — quit & re-run \`llmpipe serve --tui\` to load new build`
-            : `Updated (${info.method}) — restart llmpipe to load new build`,
+            ? `Updated ${span} (${info.method}) — quit & re-run \`llmpipe serve --tui\` to load new version`
+            : `Updated ${span} (${info.method}) — restart llmpipe to load new version`,
       };
     } catch (err) {
       throw new Error(formatSingleLineError(err));
@@ -1462,6 +1524,7 @@ export async function performSelfUpdate(
 
 export type UpstreamLatestSource =
   | { kind: 'text-url'; url: string }
+  | { kind: 'json-path'; url: string; path: string[] }
   | { kind: 'npm'; packageName: string; distTag?: string }
   | { kind: 'github-release'; repoSlug: string };
 
@@ -1479,19 +1542,19 @@ export const BACKEND_CLI_SPECS: Record<BackendId, BackendCliSpec> = {
     backend: 'agy',
     versionArgs: ['--version'],
     upgradeArgs: ['update'],
+    upstreamSources: [
+      {
+        kind: 'json-path',
+        url: 'https://antigravity.google/api/releases.json',
+        path: ['latest', 'cli', 'version'],
+      },
+    ],
     displayCommand: 'agy update',
   },
   claude: {
     backend: 'claude',
     versionArgs: ['--version'],
     upgradeArgs: ['update'],
-    upstreamSources: [
-      {
-        kind: 'text-url',
-        url: 'https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/latest',
-      },
-      { kind: 'npm', packageName: '@anthropic-ai/claude-code' },
-    ],
     displayCommand: 'claude update',
   },
   codex: {
@@ -1528,7 +1591,7 @@ export interface BackendCliVersionInfo {
   currentVersion: string | null;
   latestVersion: string | null;
   updateAvailable: boolean | null;
-  checkStatus?: 'ok' | 'unsupported' | 'failed';
+  checkStatus?: 'ok' | 'failed';
   upgradeCommand: string;
 }
 
@@ -1697,6 +1760,24 @@ async function fetchLatestFromUpstreamSource(
     if (!raw) return null;
     const firstLine = raw.trim().split(/\r?\n/)[0]?.trim() ?? '';
     return extractStrictSemver(firstLine);
+  }
+  if (source.kind === 'json-path') {
+    const res = await fetchFn(source.url, {
+      headers: { accept: 'application/json', 'user-agent': `llmpipe/${VERSION}` },
+      signal: buildFetchSignal(signal),
+    });
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return null;
+    }
+    const raw = await readBoundedResponseText(res, MAX_JSON_VERSION_BYTES);
+    if (!raw) return null;
+    let cur: unknown = JSON.parse(raw);
+    for (const key of source.path) {
+      if (!cur || typeof cur !== 'object' || Array.isArray(cur)) return null;
+      cur = (cur as Record<string, unknown>)[key];
+    }
+    return typeof cur === 'string' ? extractStrictSemver(cur) : null;
   }
   if (source.kind === 'npm') {
     const tag = source.distTag || 'latest';
@@ -1887,14 +1968,18 @@ function runDetachedCliProcess(
       if (settled) return;
       settled = true;
       clearTimeout(timeoutTimer);
-      if (killTimer) clearTimeout(killTimer);
       opts.signal?.removeEventListener('abort', onAbort);
       if (err) reject(err);
       else resolve({ stdout, stderr });
     };
 
-    child.once('error', (err) => finish(err));
+    child.once('error', (err) => {
+      if (killTimer) clearTimeout(killTimer);
+      finish(err);
+    });
     child.once('close', (code, sig) => {
+      // R18 P2-6: Only cancel SIGKILL escalation once the child actually exits
+      if (killTimer) clearTimeout(killTimer);
       if (timedOut) {
         const secs = Math.round(opts.timeout / 1000);
         finish(new Error(`timed out after ${secs}s; installation may be incomplete`));
@@ -2006,7 +2091,6 @@ export async function inspectBackendCliVersion(
       currentVersion: null,
       latestVersion: null,
       updateAvailable: null,
-      ...(opts?.checkLatest ? { checkStatus: 'unsupported' as const } : {}),
       upgradeCommand: spec.displayCommand,
     };
   }
@@ -2034,7 +2118,7 @@ export async function inspectBackendCliVersion(
 
   let latestVersion: string | null = null;
   let updateAvailable: boolean | null = null;
-  let checkStatus: 'ok' | 'unsupported' | 'failed' | undefined;
+  let checkStatus: 'ok' | 'failed' | undefined;
   if (opts?.checkLatest) {
     const currentSemver = extractStrictSemver(currentVersion);
     const upstreamSources = resolveUpstreamSources(backend, spec, cfg);
@@ -2074,7 +2158,7 @@ export async function inspectBackendCliVersion(
         checkStatus = 'failed';
       }
     } else {
-      checkStatus = 'unsupported';
+      checkStatus = 'failed';
     }
   }
 

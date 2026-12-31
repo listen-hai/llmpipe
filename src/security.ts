@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Context, Next } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
 import type { AppConfig } from './config.js';
 import { GatewayError } from './types.js';
 
@@ -61,6 +62,21 @@ function hasJsonContentType(contentType: string | undefined): boolean {
 
 const MAX_JSON_BODY_BYTES = 32 * 1024 * 1024;
 
+const jsonBodyLimit = bodyLimit({
+  maxSize: MAX_JSON_BODY_BYTES,
+  onError: (c) =>
+    c.json(
+      {
+        error: {
+          message: `Request body exceeds maximum allowed size (${MAX_JSON_BODY_BYTES} bytes)`,
+          type: 'invalid_request_error',
+          code: 'payload_too_large',
+        },
+      },
+      413,
+    ),
+});
+
 export function securityMiddleware(cfg: AppConfig) {
   return async (c: Context, next: Next) => {
     const host = c.req.header('host');
@@ -80,7 +96,8 @@ export function securityMiddleware(cfg: AppConfig) {
     }
 
     const method = c.req.method.toUpperCase();
-    if ((method === 'POST' || method === 'PUT' || method === 'PATCH') && c.req.path !== '/status/refresh') {
+    const isJsonWrite = (method === 'POST' || method === 'PUT' || method === 'PATCH') && c.req.path !== '/status/refresh';
+    if (isJsonWrite) {
       if (!hasJsonContentType(c.req.header('content-type'))) {
         return c.json(
           {
@@ -128,6 +145,10 @@ export function securityMiddleware(cfg: AppConfig) {
           401,
         );
       }
+    }
+
+    if (isJsonWrite) {
+      return jsonBodyLimit(c, next);
     }
 
     return next();

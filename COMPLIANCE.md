@@ -14,7 +14,7 @@ This document explains how `llmpipe` interacts with OpenAI Codex, Anthropic Clau
 
 2. **Antigravity (`agy`), OpenCode (`opencode`), and Grok (`grok`) are Coding Agent only — never exposed as OpenAI Model API.**
    - Google Antigravity terms prohibit repurposing personal Google AI Pro/Ultra subscriptions as a generic raw-model OpenAI proxy.
-   - `llmpipe` intentionally disables `agy` and `opencode` on `/v1/chat/completions` & `/v1/responses`, exposing them exclusively through their official Agent Client Protocol (`acp`) via `/mcp` and `/v1/agents/run`.
+   - `llmpipe` intentionally disables `agy`, `opencode`, and `grok` on `/v1/chat/completions` & `/v1/responses`, exposing them exclusively through their official Agent Client Protocol (`acp`) via `/mcp` and `/v1/agents/run`.
    - If you need raw Gemini model completions, use the official Gemini API (`GEMINI_API_KEY`) or Vertex AI directly.
 
 3. **Single-operator local loopback only.**

@@ -8,7 +8,7 @@ import { BACKEND_IDS, GatewayError, type BackendId } from './types.js';
 
 declare const __LLMPIPE_BUILD_VERSION__: string | undefined;
 
-export const VERSION = typeof __LLMPIPE_BUILD_VERSION__ === 'string' ? __LLMPIPE_BUILD_VERSION__ : '1.0.3';
+export const VERSION = typeof __LLMPIPE_BUILD_VERSION__ === 'string' ? __LLMPIPE_BUILD_VERSION__ : '1.0.4';
 
 const BackendIdInputSchema = z.preprocess(
   (v) => (typeof v === 'string' ? v.trim().toLowerCase() : v),

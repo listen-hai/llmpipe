@@ -379,11 +379,13 @@ export class TelemetryHub {
   }): void {
     this.inFlight.delete(params.id);
     const isError = Boolean(params.error) || params.status >= 400;
-    const promptTokens = params.usage?.prompt_tokens;
-    const cachedTokens = params.usage?.prompt_tokens_details?.cached_tokens;
-    const completionTokens = params.usage?.completion_tokens;
-    const reasoningTokens = params.usage?.completion_tokens_details?.reasoning_tokens;
-    const estimatedCostUsd = estimateUsageCostUsd(params.backend, params.model, params.usage);
+    // R18 P2-2: Idempotent cache replays never invoke upstream, so never double-count tokens/spend
+    const billedUsage = params.sessionMode === 'replayed' ? undefined : params.usage;
+    const promptTokens = billedUsage?.prompt_tokens;
+    const cachedTokens = billedUsage?.prompt_tokens_details?.cached_tokens;
+    const completionTokens = billedUsage?.completion_tokens;
+    const reasoningTokens = billedUsage?.completion_tokens_details?.reasoning_tokens;
+    const estimatedCostUsd = estimateUsageCostUsd(params.backend, params.model, billedUsage);
 
     const entry: RequestLogEntry = {
       id: params.id,

@@ -9,6 +9,9 @@ export function detectInitialLang(env: NodeJS.ProcessEnv = process.env): UiLang 
   return 'en';
 }
 
+export const MIN_TUI_COLS = 55;
+export const MIN_TUI_ROWS = 16;
+
 export interface TuiStrings {
   tabs: { monitor: string; models: string; connect: string; manage: string };
   tooSmallTitle: (cols: number, rows: number) => string;
@@ -30,7 +33,25 @@ export interface TuiStrings {
   colModelApi: string;
   colAgent: string;
   statusReady: string;
+  statusInstalled: string;
   statusMissing: string;
+  servicePathLabel: string;
+  providersLabel: string;
+  manageRestartManual: string;
+  trafficSummary: { req: string; active: string; live: string; err: string };
+  detailLabels: {
+    api: string;
+    stream: string;
+    target: string;
+    session: string;
+    status: string;
+    time: string;
+    tokens: string;
+    cached: string;
+    reasoning: string;
+    finish: string;
+    error: string;
+  };
   modelsDetailHeader: (backend: string, count: number) => string;
   modelsMoreCount: (n: number) => string;
   noModelsAvailable: string;
@@ -100,7 +121,6 @@ export interface TuiStrings {
     cliStatusChecking: string;
     cliStatusLatest: string;
     cliStatusUpdate: (latest: string) => string;
-    cliStatusRunToCheck: string;
     cliStatusCheckFailed: string;
     cliStatusUpgrading: string;
     port: string;
@@ -177,7 +197,7 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
   en: {
     tabs: { monitor: '[1] Monitor', models: '[2] Models', connect: '[3] Connect', manage: '[4] Manage' },
     tooSmallTitle: (c, r) => `Terminal too small (${c}x${r})`,
-    tooSmallHint: 'Resize to at least 55x14 to view llmpipe TUI, or press q to quit.',
+    tooSmallHint: `Resize to at least ${MIN_TUI_COLS}x${MIN_TUI_ROWS} to view llmpipe TUI, or press q to quit.`,
     waitingGateway: (u, e) => `Waiting for gateway at ${u} (${e})...`,
     connectingGateway: (u) => `Connecting to ${u}...`,
     startHint: 'Start gateway with `llmpipe serve` or `llmpipe serve --tui`',
@@ -195,7 +215,25 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
     colModelApi: 'MODEL API',
     colAgent: 'AGENT',
     statusReady: 'ready',
+    statusInstalled: 'installed',
     statusMissing: 'missing',
+    servicePathLabel: 'Service',
+    providersLabel: 'Providers',
+    manageRestartManual: 'manual',
+    trafficSummary: { req: 'req', active: 'active', live: 'live', err: 'err' },
+    detailLabels: {
+      api: 'API',
+      stream: 'Stream',
+      target: 'Target',
+      session: 'Session',
+      status: 'Status',
+      time: 'Time',
+      tokens: 'Tokens',
+      cached: 'cached',
+      reasoning: 'reasoning',
+      finish: 'finish',
+      error: 'Error',
+    },
     modelsDetailHeader: (b, n) => `${b} — ${n} model${n === 1 ? '' : 's'}`,
     modelsMoreCount: (n) => `... (+${n} more)`,
     noModelsAvailable: 'No models available',
@@ -265,7 +303,6 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       cliStatusChecking: 'checking...',
       cliStatusLatest: '✓ latest',
       cliStatusUpdate: (v) => `↑ ${v}`,
-      cliStatusRunToCheck: '— no check; upgrades',
       cliStatusCheckFailed: '? check failed',
       cliStatusUpgrading: 'upgrading...',
       port: 'Enter new loopback port (1-65535)',
@@ -278,7 +315,7 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       confirmDisableAutostart: 'Disable login auto-start and stop the background service?',
       confirmClearWs: 'Clear all saved Coding Agent workspaces?',
       confirmRotate: 'Generate a new Agent Bearer token (old token will stop working after restart)?',
-      confirmUpdate: 'Fetch latest llmpipe from GitHub and rebuild now?',
+      confirmUpdate: 'Check & update llmpipe to the latest version now?',
       confirmReset: 'Delete config.json and rotate Agent token to factory defaults?',
       confirmUninstall: (h) => `Type "uninstall" to remove llmpipe, autostart service & ${h} (logins untouched)`,
       inputHint: '[Enter] save   [Esc] cancel',
@@ -348,7 +385,7 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
   zh: {
     tabs: { monitor: '[1] 监控', models: '[2] 模型', connect: '[3] 接入', manage: '[4] 管理' },
     tooSmallTitle: (c, r) => `终端窗口过小 (${c}x${r})`,
-    tooSmallHint: '请将终端调整至至少 55x14，或按 q 退出。',
+    tooSmallHint: `请将终端调整至至少 ${MIN_TUI_COLS}x${MIN_TUI_ROWS}，或按 q 退出。`,
     waitingGateway: (u, e) => `等待网关 ${u} (${e})...`,
     connectingGateway: (u) => `正在连接 ${u}...`,
     startHint: '请运行 `llmpipe serve` 或 `llmpipe serve --tui` 启动网关',
@@ -366,7 +403,25 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
     colModelApi: '模型接口',
     colAgent: '代理',
     statusReady: '就绪',
+    statusInstalled: '已安装',
     statusMissing: '未安装',
+    servicePathLabel: '服务文件',
+    providersLabel: '后端',
+    manageRestartManual: '手动启动',
+    trafficSummary: { req: '次请求', active: '进行中', live: '热命中', err: '错误' },
+    detailLabels: {
+      api: '接口',
+      stream: '流式',
+      target: '目标',
+      session: '会话',
+      status: '状态',
+      time: '耗时',
+      tokens: 'Token',
+      cached: '缓存',
+      reasoning: '思考',
+      finish: '结束',
+      error: '错误',
+    },
     modelsDetailHeader: (b, n) => `${b} — 共 ${n} 个模型`,
     modelsMoreCount: (n) => `...（还有 ${n} 个）`,
     noModelsAvailable: '暂无可用模型',
@@ -436,7 +491,6 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       cliStatusChecking: '检查中...',
       cliStatusLatest: '✓ 最新',
       cliStatusUpdate: (v) => `↑ ${v} 可更新`,
-      cliStatusRunToCheck: '— 无检查；直接升级',
       cliStatusCheckFailed: '? 检查失败',
       cliStatusUpgrading: '升级中...',
       port: '输入新的本地监听端口 (1-65535)',
@@ -449,7 +503,7 @@ export const TUI_STRINGS: Record<UiLang, TuiStrings> = {
       confirmDisableAutostart: '确定关闭开机自启并停止后台常驻服务？',
       confirmClearWs: '确定清空所有已保存的 Coding Agent 工作区白名单？',
       confirmRotate: '确定重新生成 Agent Token？（重启网关后旧 Token 将失效）',
-      confirmUpdate: '确定从 GitHub 拉取最新版本并重新编译？',
+      confirmUpdate: '确定检查并更新 llmpipe 到最新版本？',
       confirmReset: '确定删除 config.json 并重置 Agent Token 为出厂默认？',
       confirmUninstall: (h) => `请输入 "uninstall" 确认彻底删除 llmpipe、自启服务与 ${h}（不碰个人登录态）`,
       inputHint: '[回车] 保存   [Esc] 取消',

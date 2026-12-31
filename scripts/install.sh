@@ -225,13 +225,20 @@ resolve_release_tag() {
     return 0
   fi
 
-  local effective
-  effective="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO_SLUG}/releases/latest" 2>/dev/null || true)"
+  local meta http_code effective
+  meta="$(curl -sSLI --max-time 15 -o /dev/null -w '%{http_code} %{url_effective}' "https://github.com/${REPO_SLUG}/releases/latest" 2>/dev/null || echo "000 ")"
+  http_code="${meta%% *}"
+  effective="${meta#* }"
   local tag="${effective##*/}"
-  if [[ "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+  if [ "$http_code" = "200" ] && [[ "$effective" == *"/releases/tag/"* ]] && [[ "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
     echo "$tag"
     return 0
   fi
+  # R18 P1-3: Distinguish "no releases published yet" (return 2) from network/5xx errors (return 1)
+  if [ "$http_code" = "404" ] || { [ "$http_code" = "200" ] && [[ "$effective" == *"/releases" ]]; }; then
+    return 2
+  fi
+  echo "Error: Failed to check latest GitHub Release (HTTP ${http_code}). Check network or pass --from-source." >&2
   return 1
 }
 
@@ -310,7 +317,16 @@ install_from_source() {
     exit 1
   fi
 
+  # R18 P1-3: Never follow symlinks or hard-reset dirty repositories
+  if [ -L "$APP_DIR" ]; then
+    echo "Error: $APP_DIR is a symlink; refusing to modify external repository." >&2
+    exit 1
+  fi
   if [ -d "$APP_DIR/.git" ]; then
+    if [ -n "$(git -C "$APP_DIR" status --porcelain 2>/dev/null)" ]; then
+      echo "Error: $APP_DIR has uncommitted changes; commit/stash them or remove $APP_DIR before reinstalling." >&2
+      exit 1
+    fi
     echo "Updating existing source installation in $APP_DIR..."
     git -C "$APP_DIR" fetch --depth 1 origin "$REF"
     git -C "$APP_DIR" reset --hard FETCH_HEAD
@@ -345,16 +361,17 @@ else
     exit 1
   fi
   RESOLVED_TAG=""
-  if RESOLVED_TAG="$(resolve_release_tag)"; then
+  RESOLVE_RC=0
+  RESOLVED_TAG="$(resolve_release_tag)" || RESOLVE_RC=$?
+  if [ "$RESOLVE_RC" -eq 0 ] && [ -n "$RESOLVED_TAG" ]; then
     install_from_release "$RESOLVED_TAG"
     INSTALLED_ENTRY="${CURRENT_LINK}/cli.mjs"
-  else
-    if [ -n "$PINNED_VERSION" ]; then
-      exit 1
-    fi
+  elif [ "$RESOLVE_RC" -eq 2 ] && [ -z "$PINNED_VERSION" ]; then
     echo "No published GitHub Release found yet — falling back to source install..."
     install_from_source
     INSTALLED_ENTRY="$APP_DIR/dist/cli.js"
+  else
+    exit 1
   fi
 fi
 

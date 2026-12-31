@@ -13,6 +13,7 @@ import {
   VERSION,
 } from './config.js';
 import { createGatewayRuntime, startGatewayServer } from './http/server.js';
+import { killAllTrackedChildren } from './runtime/process.js';
 import {
   canonicalWorkspacePath,
   detectInstallMethod,
@@ -41,7 +42,7 @@ Usage:
   llmpipe stop                      Stop running background/autostart gateway cleanly
   llmpipe restart                   Restart background autostart gateway service
   llmpipe autostart <on|off|status|restart>  Manage login auto-start (launchd / systemd --user)
-  llmpipe update [--check]          Check or update llmpipe to latest main (safe on dirty repos)
+  llmpipe update [--check]          Check or update llmpipe to latest release (safe on dirty repos)
   llmpipe init                      Interactive setup (writes ~/.llmpipe/config.json)
   llmpipe provider ...              Manage providers (list | disable <name...> | enable <name...|all> | versions [--check] | upgrade <name>)
   llmpipe workspace ...             Hot-manage Coding Agent workspaces (list | add <dir|*> | remove <dir|*> | clear)
@@ -94,7 +95,7 @@ async function runInitWizard(): Promise<void> {
   const { config: existing } = loadUserConfig(cfg.home);
 
   console.log(`\nllmpipe v${VERSION} — Interactive Setup\n`);
-  console.log('Probing local backends (reusing your existing codex, claude, agy, and opencode logins)...');
+  console.log('Probing local backends (reusing your existing codex, claude, agy, grok, and opencode logins)...');
   const runtime = createGatewayRuntime(cfg);
   try {
     await runtime.probeAll();
@@ -202,10 +203,10 @@ async function runUninstall(autoYes: boolean): Promise<void> {
   if (autoSt.servicePath) {
     console.log(`  • ${autoSt.servicePath}  (autostart service, if present)`);
   }
-  console.log(`  • ${llmpipeHome}/{app,cwd,config.json,agent-token,gateway.log} (+ empty parent dir)`);
+  console.log(`  • ${llmpipeHome}/{releases,current,app,cwd,config.json,agent-token,gateway.log} (+ empty parent dir)`);
   console.log(`  • ${localBin}  (if present)`);
   console.log('  • Global npm/pnpm "llmpipe" package (if installed)');
-  console.log('\nYour personal ~/.codex, ~/.claude, Antigravity, and OpenCode logins are NEVER touched.\n');
+  console.log('\nYour personal ~/.codex, ~/.claude, Antigravity, Grok, and OpenCode logins are NEVER touched.\n');
 
   if (!autoYes) {
     if (!process.stdin.isTTY) {
@@ -239,8 +240,25 @@ async function runAutostartCommand(subArgs: string[]): Promise<void> {
   if (action === 'on' || action === 'enable') {
     const res = await enableAutostart(cfg, { loadNow: !subArgs.includes('--no-start') });
     console.log(`✓ ${res.message}`);
-    if (process.env.LLMPIPE_TOKEN) {
-      console.log('Note: LLMPIPE_TOKEN env var is not persisted to the service file; background service uses ~/.llmpipe/agent-token.');
+    const nonPersistedEnvVars = [
+      'LLMPIPE_TOKEN',
+      'LLMPIPE_PORT',
+      'LLMPIPE_MODEL',
+      'LLMPIPE_DISABLED_BACKENDS',
+      'LLMPIPE_ALLOWED_WORKSPACES',
+      'LLMPIPE_ALLOW_YOLO',
+      'LLMPIPE_DISABLE_CLAUDE_MODE_A',
+      'LLMPIPE_MCP_SERVER_NAME',
+    ].filter((name) => process.env[name] !== undefined && process.env[name] !== '');
+    if (nonPersistedEnvVars.length > 0) {
+      console.log(
+        `Note: Env var(s) not persisted into the autostart service file: ${nonPersistedEnvVars.join(', ')} (configure ~/.llmpipe/config.json instead).`,
+      );
+      if (process.env.LLMPIPE_TOKEN) {
+        console.log(
+          'Note: Without LLMPIPE_TOKEN in the background service, Model API (/v1/chat/completions, /v1/responses, /status, /v1/logs) runs unauthenticated on 127.0.0.1 while Coding Agent endpoints use ~/.llmpipe/agent-token.',
+        );
+      }
     }
     return;
   }
@@ -507,9 +525,7 @@ async function runProviderCommand(subArgs: string[]): Promise<void> {
                 : ''
           : item.checkStatus === 'failed'
             ? '  [check failed]'
-            : item.installed
-              ? `  [no check; run \`${item.upgradeCommand}\` to upgrade]`
-              : '';
+            : '';
       const offTag = isOff ? '  (disabled)' : '';
       const pathPart = item.binPath
         ? item.resolvedPath && item.resolvedPath !== item.binPath
@@ -1133,6 +1149,18 @@ async function main(): Promise<void> {
   console.error(`Unknown subcommand: ${cmd}`);
   printHelp();
   process.exit(1);
+}
+
+// R18 P2-7: Clean up detached child process groups on Ctrl+C / SIGTERM when no command-specific handler owns the signal
+for (const [sig, code] of [
+  ['SIGINT', 130],
+  ['SIGTERM', 143],
+] as const) {
+  process.on(sig, () => {
+    if (process.listenerCount(sig) > 1) return;
+    killAllTrackedChildren();
+    process.exit(code);
+  });
 }
 
 main().catch((err) => {

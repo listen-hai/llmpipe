@@ -269,7 +269,6 @@ export async function handleChatCompletions(c: Context, deps: OpenAIHandlerDeps)
       stream: isStreaming,
       status: 200,
       durationMs: Date.now() - t0,
-      usage: replayed.usage,
       finishReason: replayed.finishReason,
     });
     applyDiagnosticHeaders(c, reqId, replayed.backend, replayed.model, 'replayed', unsupported, replayed.overage);
